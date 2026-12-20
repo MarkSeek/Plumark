@@ -1,0 +1,14 @@
+[package]
+name = "rr-macros"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+# TODO: syn.workspace = true
+# TODO: quote.workspace = true
+# TODO: proc-macro2.workspace = true

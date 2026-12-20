@@ -1,0 +1,11 @@
+[package]
+name = "pl-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pl-i18n = { path = "../pl-i18n" }
+rr-core = { path = "../../RustRaster/rr-core" }
+rr-input = { path = "../../RustRaster/rr-input" }

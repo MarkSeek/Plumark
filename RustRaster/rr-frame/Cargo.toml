@@ -1,0 +1,13 @@
+[package]
+name = "rr-frame"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rr-core = { path = "../rr-core" }
+rr-font = { path = "../rr-font" }
+rr-render = { path = "../rr-render" }
+rr-text = { path = "../rr-text" }
+rr-image = { path = "../rr-image" }

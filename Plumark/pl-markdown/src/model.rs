@@ -1,0 +1,162 @@
+//! Markdown render model: blocks, inline spans, and source offsets.
+
+use std::ops::Range;
+
+/// A color value used by HTML inline styles; converting it to a draw color is the
+/// view layer's responsibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HtmlColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl HtmlColor {
+    /// Constructs a color from RGBA components.
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Constructs an opaque color from RGB components.
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self::new(r, g, b, 255)
+    }
+}
+
+/// Style flags for inline text, derived from Markdown syntax and common HTML tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpanStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub link: bool,
+    /// HTML `<sub>`: drawn with subscript glyphs.
+    pub sub: bool,
+    /// HTML `<sup>`: drawn with superscript glyphs.
+    pub sup: bool,
+    /// Foreground color specified by `<span style="color: ...">` and similar.
+    pub color: Option<HtmlColor>,
+    /// Background color specified by `<span style="background-color: ...">`.
+    pub background: Option<HtmlColor>,
+    /// A LaTeX math formula: the text is raw TeX, typeset by pl-math.
+    pub math: bool,
+}
+
+impl SpanStyle {
+    /// Plain text with no additional styling.
+    pub const PLAIN: Self = Self {
+        bold: false,
+        italic: false,
+        strike: false,
+        code: false,
+        link: false,
+        sub: false,
+        sup: false,
+        color: None,
+        background: None,
+        math: false,
+    };
+}
+
+/// A piece of drawable inline text, carrying its byte range in the source.
+#[derive(Debug, Clone)]
+pub struct InlineSpan {
+    pub text: String,
+    pub style: SpanStyle,
+    pub source: Range<usize>,
+    /// The text came from expanding a `:shortcode:`; during layout the whole span
+    /// maps back to the shortcode's source range.
+    pub emoji: bool,
+}
+
+/// The presentation type of a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    Paragraph,
+    Heading(u8),
+    ListItem {
+        ordered: bool,
+        depth: usize,
+        index: usize,
+        checked: Option<bool>,
+    },
+    Quote,
+    Code,
+    Table,
+    Image,
+    Rule,
+    Html,
+    /// A standalone block-level math formula.
+    Math,
+}
+
+/// The concrete content of a block.
+#[derive(Debug, Clone)]
+pub enum BlockContent {
+    Inlines(Vec<InlineSpan>),
+    Code {
+        lang: String,
+        lines: Vec<String>,
+    },
+    Table {
+        header: Vec<Vec<Vec<InlineSpan>>>,
+        /// Cell source ranges corresponding to `header`, for locating clicks within
+        /// the table.
+        header_sources: Vec<Vec<Range<usize>>>,
+        rows: Vec<Vec<Vec<InlineSpan>>>,
+        /// Cell source ranges corresponding to `rows`.
+        row_sources: Vec<Vec<Range<usize>>>,
+    },
+    Image {
+        alt: String,
+        dest: String,
+    },
+    /// The raw TeX source of a block-level formula.
+    Math {
+        tex: String,
+    },
+    Empty,
+}
+
+/// A render block and its range in the source.
+#[derive(Debug, Clone)]
+pub struct RenderBlock {
+    pub kind: BlockKind,
+    pub content: BlockContent,
+    pub source: Range<usize>,
+    /// The nesting depth of the enclosing quote block; 0 means not inside a quote.
+    pub quote_depth: usize,
+    /// Quote container group IDs from outermost to innermost; identical IDs indicate
+    /// the same BlockQuote.
+    pub quote_groups: Vec<usize>,
+    /// Source offset of the enclosing HTML `<details>`; `None` means not inside a
+    /// collapsible region.
+    pub details_start: Option<usize>,
+    /// This block is the summary line of a `<details>`; clicking toggles folding.
+    pub details_summary: bool,
+}
+
+/// The result of one parse, shared by drawing and hit testing.
+#[derive(Debug, Clone, Default)]
+pub struct RenderDoc {
+    pub blocks: Vec<RenderBlock>,
+}
+
+impl RenderDoc {
+    /// Whether the document has no blocks at all.
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_doc_reports_empty() {
+        assert!(RenderDoc::default().is_empty());
+    }
+}

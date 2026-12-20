@@ -1,0 +1,11 @@
+[package]
+name = "pl-i18n"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# TODO: fluent-bundle.workspace = true
+# TODO: unic-langid.workspace = true
+# TODO: sys-locale.workspace = true

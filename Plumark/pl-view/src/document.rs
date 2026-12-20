@@ -1,0 +1,323 @@
+//! WYSIWYG document rendering: draw by block, including the caret and IME pre-edit text.
+
+use pl_core::{ids, scrollbar_geometry, AppState};
+use pl_markdown::MarkdownCache;
+use pl_ui::icons::{self, Icon};
+use pl_ui::primitives::scrollbar;
+use rr_core::RectI;
+use rr_frame::Frame;
+use rr_text::TextMeasurer;
+
+use crate::wysiwyg::{self, LayoutCache};
+
+/// Side length, hit padding, and distance from the body text of the six-dot drag handle.
+const HANDLE_SIZE: i32 = 16;
+const HANDLE_HIT_PADDING: i32 = 4;
+const HANDLE_GAP: i32 = 6;
+
+/// Handle icon and hit region; the icon is vertically aligned with the block's first line in the margin left of the body text.
+fn handle_geometry(text_rect: RectI, block_top: i32) -> (RectI, RectI) {
+    let x = text_rect.x - HANDLE_SIZE - HANDLE_GAP;
+    let icon = RectI::new(x, block_top + 2, HANDLE_SIZE, HANDLE_SIZE);
+    let hit = RectI::new(
+        icon.x - HANDLE_HIT_PADDING,
+        icon.y - HANDLE_HIT_PADDING,
+        icon.width + HANDLE_HIT_PADDING * 2,
+        icon.height + HANDLE_HIT_PADDING * 2,
+    );
+    (icon, hit)
+}
+
+/// Draw the six-dot drag handle to the left of the body text and register its hit region; it is shown only for the hovered block or the block targeted by a menu.
+fn draw_block_handles(
+    frame: &mut Frame,
+    pane: RectI,
+    text_rect: RectI,
+    state: &AppState,
+    layout: &wysiwyg::DocLayout,
+) {
+    let point = state.pointer;
+    let menu_start = state.block_menu().map(|menu| menu.block_start);
+    let drag_source = state.block_drag_source();
+    for block in &layout.blocks {
+        let top = block.y - state.wysiwyg_scroll_y;
+        let bottom = top + block.height;
+        if bottom < pane.y || top > pane.bottom() {
+            continue;
+        }
+        let id = ids::block_handle(block.source.start);
+        let hovered = state.is_hovered(id);
+        let over_block =
+            point.0 >= pane.x && point.0 < pane.right() && point.1 >= top && point.1 < bottom;
+        let active = over_block
+            || hovered
+            || menu_start == Some(block.source.start)
+            || drag_source == Some((block.source.start, block.source.end));
+        if !active {
+            continue;
+        }
+        let (icon, hit) = handle_geometry(text_rect, top);
+        let color = if hovered || state.has_block_drag() {
+            pl_theme::ACCENT
+        } else {
+            pl_theme::TEXT_MUTED
+        };
+        icons::draw(frame, Icon::GripVertical, icon.x, icon.y, icon.width, color);
+        frame.hit_rect(id, hit);
+    }
+}
+
+/// Draw a horizontal indicator line at the drop position while dragging.
+fn draw_drop_indicator(
+    frame: &mut Frame,
+    pane: RectI,
+    text_rect: RectI,
+    scroll_y: i32,
+    point: (i32, i32),
+    layout: &wysiwyg::DocLayout,
+) {
+    let mut line_y = None;
+    for block in &layout.blocks {
+        let top = block.y - scroll_y;
+        let bottom = top + block.height;
+        if point.1 < top {
+            line_y = Some(top);
+            break;
+        }
+        if point.1 < bottom {
+            line_y = Some(if point.1 < top + block.height / 2 {
+                top
+            } else {
+                bottom
+            });
+            break;
+        }
+    }
+    if let Some(y) = line_y {
+        let y = y.clamp(pane.y, pane.bottom() - 1);
+        frame.line(text_rect.x, y, text_rect.right(), y, 2, pl_theme::ACCENT);
+    }
+}
+
+/// Draw a WYSIWYG document inside the given content rectangle.
+pub fn draw_document(
+    frame: &mut Frame,
+    rect: RectI,
+    state: &AppState,
+    cache: &MarkdownCache,
+    layout_cache: &LayoutCache,
+    focused: bool,
+    measurer: &mut dyn TextMeasurer,
+) {
+    let source = state.source_text();
+    let text_rect = crate::editor_text_rect(rect);
+    let layout = layout_cache.get_or_layout_with_images_and_details(
+        state.active_doc_index,
+        state.doc_revision,
+        &source,
+        text_rect,
+        cache,
+        measurer,
+        &crate::image_dirs(state),
+        state.settings.values.show_remote_images,
+        &state.collapsed_details,
+        state.details_revision,
+    );
+
+    frame.push_clip(text_rect);
+    wysiwyg::draw(
+        frame,
+        &layout,
+        text_rect,
+        -state.wysiwyg_scroll_y,
+        if focused {
+            Some(state.wysiwyg_cursor)
+        } else {
+            None
+        },
+        &state.wysiwyg_preedit,
+        state.selection_range(),
+        &state.search_matches_in_active_doc(),
+    );
+    frame.pop_clip();
+
+    // The handle is drawn outside the body's clip region, and its hit region is registered after WYSIWYG_PANE so it takes precedence over whole-block clicks.
+    draw_block_handles(frame, rect, text_rect, state, &layout);
+    if state.has_block_drag() {
+        if let Some(point) = state.block_drag_point() {
+            draw_drop_indicator(
+                frame,
+                rect,
+                text_rect,
+                state.wysiwyg_scroll_y,
+                point,
+                &layout,
+            );
+        }
+    }
+
+    // The checkbox hit region is registered after the editing area, so clicks take precedence over the whole-block WYSIWYG_PANE.
+    for checkbox in &layout.checkboxes {
+        let rect = RectI::new(
+            checkbox.rect.x,
+            checkbox.rect.y - state.wysiwyg_scroll_y,
+            checkbox.rect.width,
+            checkbox.rect.height,
+        );
+        frame.hit_rect(ids::task_checkbox(checkbox.source), rect);
+    }
+
+    // The fold toggle for a `<details>` summary line is registered after the body text, so clicks take precedence over placing the caret in the whole block.
+    for block in &layout.blocks {
+        if !block.details_summary {
+            continue;
+        }
+        let Some(start) = block.details_start else {
+            continue;
+        };
+        let rect = RectI::new(
+            text_rect.x,
+            block.y - state.wysiwyg_scroll_y,
+            block.x - text_rect.x + block.width.max(1),
+            block.height,
+        );
+        frame.hit_rect(ids::details_toggle(start), rect);
+    }
+
+    let content_height = content_height(state, cache, layout_cache, text_rect, measurer);
+    let geometry = scrollbar_geometry(rect.y, rect.height, content_height, state.wysiwyg_scroll_y);
+    if geometry.max_scroll <= 0 {
+        return;
+    }
+    scrollbar(
+        frame,
+        rect.right() - 6,
+        geometry.track_top,
+        geometry.track_height,
+        geometry.thumb_y,
+        geometry.thumb_height,
+        pl_theme::SCROLL_TRACK,
+        pl_theme::SCROLL_THUMB,
+    );
+}
+
+/// Query the rendered height of the current document, used as the scroll-wheel limit.
+pub fn content_height(
+    state: &AppState,
+    cache: &MarkdownCache,
+    layout_cache: &LayoutCache,
+    rect: RectI,
+    measurer: &mut dyn TextMeasurer,
+) -> i32 {
+    let source = state.source_text();
+    layout_cache
+        .get_or_layout_with_images_and_details(
+            state.active_doc_index,
+            state.doc_revision,
+            &source,
+            rect,
+            cache,
+            measurer,
+            &crate::image_dirs(state),
+            state.settings.values.show_remote_images,
+            &state.collapsed_details,
+            state.details_revision,
+        )
+        .height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_checkbox_registers_hit_region() {
+        let mut state = AppState::default();
+        state.lines = vec!["- [ ] task".to_owned()];
+        state.doc_revision += 1;
+        let rect = RectI::new(0, 0, 600, 400);
+        let cache = MarkdownCache::new();
+        let layout_cache = LayoutCache::new();
+        let mut measurer = rr_text::ApproxMeasurer;
+        let mut frame = Frame::new();
+
+        draw_document(
+            &mut frame,
+            rect,
+            &state,
+            &cache,
+            &layout_cache,
+            false,
+            &mut measurer,
+        );
+
+        assert!(frame
+            .hits
+            .regions()
+            .iter()
+            .any(|region| ids::task_checkbox_offset(region.id) == Some(0)));
+    }
+
+    #[test]
+    fn details_summary_registers_toggle_hit_region() {
+        let source = concat!(
+            "<details>\n",
+            "  <summary>Click to expand details</summary>\n",
+            "  content one\n",
+            "</details>\n",
+        );
+        let mut state = AppState::default();
+        state.lines = source.lines().map(str::to_owned).collect();
+        state.doc_revision += 1;
+        let rect = RectI::new(0, 0, 600, 400);
+        let cache = MarkdownCache::new();
+        let layout_cache = LayoutCache::new();
+        let mut measurer = rr_text::ApproxMeasurer;
+        let mut frame = Frame::new();
+
+        draw_document(
+            &mut frame,
+            rect,
+            &state,
+            &cache,
+            &layout_cache,
+            false,
+            &mut measurer,
+        );
+
+        let start = state.source_text().find("<details>").unwrap();
+        assert!(frame
+            .hits
+            .regions()
+            .iter()
+            .any(|region| ids::details_toggle_offset(region.id) == Some(start)));
+    }
+
+    #[test]
+    fn star_task_checkbox_registers_hit_region() {
+        let mut state = AppState::default();
+        state.lines = vec!["* [ ] task".to_owned()];
+        state.doc_revision += 1;
+        let rect = RectI::new(0, 0, 600, 400);
+        let cache = MarkdownCache::new();
+        let layout_cache = LayoutCache::new();
+        let mut measurer = rr_text::ApproxMeasurer;
+        let mut frame = Frame::new();
+
+        draw_document(
+            &mut frame,
+            rect,
+            &state,
+            &cache,
+            &layout_cache,
+            false,
+            &mut measurer,
+        );
+
+        assert!(frame
+            .hits
+            .regions()
+            .iter()
+            .any(|region| ids::task_checkbox_offset(region.id) == Some(0)));
+    }
+}

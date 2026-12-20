@@ -1,0 +1,10 @@
+[package]
+name = "pl-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pl-core = { path = "../pl-core" }
+pl-vault = { path = "../pl-vault" }

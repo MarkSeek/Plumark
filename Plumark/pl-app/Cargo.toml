@@ -1,0 +1,40 @@
+[package]
+name = "pl-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+autobins = false
+
+[[bin]]
+name = "Plumark"
+path = "src/main.rs"
+
+[dependencies]
+pl-core = { path = "../pl-core" }
+pl-agent = { path = "../pl-agent" }
+pl-config = { path = "../pl-config" }
+pl-i18n = { path = "../pl-i18n" }
+pl-doc = { path = "../pl-doc" }
+pl-vault = { path = "../pl-vault" }
+pl-markdown = { path = "../pl-markdown" }
+pl-emoji = { path = "../pl-emoji" }
+pl-edit = { path = "../pl-edit" }
+pl-highlight = { path = "../pl-highlight" }
+pl-search = { path = "../pl-search" }
+pl-command = { path = "../pl-command" }
+pl-clipboard = { path = "../pl-clipboard" }
+pl-keymap = { path = "../pl-keymap" }
+pl-view = { path = "../pl-view" }
+pl-ui = { path = "../pl-ui" }
+pl-theme = { path = "../pl-theme" }
+rr-shell = { path = "../../RustRaster/rr-shell" }
+rr-platform = { path = "../../RustRaster/rr-platform" }
+rr-core = { path = "../../RustRaster/rr-core" }
+rr-frame = { path = "../../RustRaster/rr-frame" }
+rr-input = { path = "../../RustRaster/rr-input" }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }

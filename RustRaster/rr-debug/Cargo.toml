@@ -1,0 +1,10 @@
+[package]
+name = "rr-debug"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rr-core = { path = "../rr-core" }
+rr-frame = { path = "../rr-frame" }

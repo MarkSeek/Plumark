@@ -1,0 +1,473 @@
+//! Load SVG icons from assets/icons and rasterize them into RgbaImage.
+//!
+//! The SVGs use `currentColor`; at render time the color is replaced with the target color
+//! by injecting CSS. Results are cached by (icon, color, size) to avoid re-parsing during
+//! immediate-mode drawing.
+
+use resvg::{tiny_skia, usvg};
+use rr_core::{Color, RectI};
+use rr_frame::Frame;
+use rr_image::RgbaImage;
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
+const ICONS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/icons");
+const SVG_VIEWBOX: f32 = 24.0;
+/// Rasterize at 4x resolution and let the renderer resample to the target size, so small icons stay sharp.
+const ICON_SUPERSAMPLE: u32 = 4;
+/// Icon bitmap cache limit; clear the cache once exceeded to avoid unbounded growth across color/size combinations.
+const ICON_CACHE_LIMIT: usize = 128;
+/// Maximum side length for remote SVGs, preventing malicious documents from requesting huge bitmaps.
+const MAX_SVG_SIZE: u32 = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Icon {
+    Search,
+    File,
+    Folder,
+    Agent,
+    Calendar,
+    Journals,
+    Plus,
+    More,
+    /// Six-dot drag handle to the left of a paragraph.
+    GripVertical,
+    TabClose,
+    ChatBubble,
+    Related,
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    WindowClose,
+    Send,
+    CaretDown,
+    ChevronDown,
+    ChevronRight,
+    Spark,
+    Source,
+    Blocks,
+    Split,
+    Model,
+    NewChat,
+    Edit,
+    Link,
+    Settings,
+    /// Conversation history button in the top-right of the Chat page.
+    History,
+    Copy,
+    SidebarCollapse,
+    SidebarExpand,
+    RightSidebarCollapse,
+    RightSidebarExpand,
+    TaskChecked,
+    TaskUnchecked,
+    /// Vault row actions: New File, New Folder, Refresh, Collapse All, Close Folder.
+    VaultNewFile,
+    VaultNewFolder,
+    VaultRefresh,
+    VaultCollapse,
+    VaultCloseFolder,
+}
+
+impl Icon {
+    fn file_name(self) -> &'static str {
+        match self {
+            Icon::Search => "search.svg",
+            Icon::File => "file.svg",
+            Icon::Folder => "folder.svg",
+            Icon::Agent => "agent.svg",
+            Icon::Calendar => "calendar.svg",
+            Icon::Journals => "journals.svg",
+            Icon::Plus => "plus.svg",
+            Icon::More => "more-vertical.svg",
+            Icon::GripVertical => "grip-vertical.svg",
+            Icon::TabClose => "tab_close.svg",
+            Icon::ChatBubble => "chat_bubble.svg",
+            Icon::Related => "chat_related.svg",
+            Icon::WindowMinimize => "window_minimize.svg",
+            Icon::WindowMaximize => "window_maximize.svg",
+            Icon::WindowRestore => "window_restore.svg",
+            Icon::WindowClose => "window_close.svg",
+            Icon::Send => "chat_send.svg",
+            Icon::CaretDown => "caret_down.svg",
+            Icon::ChevronDown => "chevron_down.svg",
+            Icon::ChevronRight => "chevron_right.svg",
+            Icon::Spark => "chat_mode.svg",
+            Icon::Source => "source.svg",
+            Icon::Blocks => "blocks.svg",
+            Icon::Split => "split.svg",
+            Icon::Model => "chat_model.svg",
+            Icon::NewChat => "chat_new.svg",
+            Icon::Edit => "edit.svg",
+            Icon::Link => "link-square.svg",
+            Icon::Settings => "settings.svg",
+            Icon::History => "history.svg",
+            Icon::Copy => "copy.svg",
+            Icon::SidebarCollapse => "sidebar_collapse.svg",
+            Icon::SidebarExpand => "sidebar_expand.svg",
+            Icon::RightSidebarCollapse => "right_sidebar_collapse.svg",
+            Icon::RightSidebarExpand => "right_sidebar_expand.svg",
+            Icon::TaskChecked => "task_checked.svg",
+            Icon::TaskUnchecked => "task_unchecked.svg",
+            Icon::VaultNewFile => "vault_new_file.svg",
+            Icon::VaultNewFolder => "vault_new_folder.svg",
+            Icon::VaultRefresh => "vault_refresh.svg",
+            Icon::VaultCollapse => "vault_collapse.svg",
+            Icon::VaultCloseFolder => "vault_close_folder.svg",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CacheKey {
+    icon: Icon,
+    color: u32,
+    size: u32,
+}
+
+static CACHE: OnceLock<Mutex<HashMap<CacheKey, Arc<RgbaImage>>>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<HashMap<CacheKey, Arc<RgbaImage>>> {
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Draw an SVG icon at the specified position.
+pub fn draw(frame: &mut Frame, icon: Icon, x: i32, y: i32, size: i32, color: Color) {
+    // The icon color is baked into the bitmap during rasterization, so resolve it against the theme before generating or looking up the cache.
+    let color = pl_theme::resolve_color(color);
+    let size = size.max(1) as u32;
+    let key = CacheKey {
+        icon,
+        color: color.to_rgba_u32(),
+        size,
+    };
+    if let Some(image) = cache().lock().ok().and_then(|map| map.get(&key).cloned()) {
+        frame.image_scaled(x, y, size as i32, size as i32, image);
+        return;
+    }
+    match render(icon, size, color) {
+        Ok(image) => {
+            if let Ok(mut map) = cache().lock() {
+                if map.len() >= ICON_CACHE_LIMIT {
+                    map.clear();
+                }
+                map.insert(key, image.clone());
+            }
+            frame.image_scaled(x, y, size as i32, size as i32, image);
+        }
+        Err(error) => eprintln!("Failed to load icon {}: {error}", icon.file_name()),
+    }
+}
+
+/// Draw an icon centered inside a rectangle.
+pub fn draw_centered(frame: &mut Frame, icon: Icon, rect: RectI, size: i32, color: Color) {
+    let size = size.max(1);
+    draw(
+        frame,
+        icon,
+        rect.x + (rect.width - size) / 2,
+        rect.y + (rect.height - size) / 2,
+        size,
+        color,
+    );
+}
+
+/// Task checkboxes use inline SVGs, avoiding extra asset files for the two states.
+fn task_svg(icon: Icon, color: Color) -> Vec<u8> {
+    let check = pl_theme::resolve_color(pl_theme::TASK_CHECK);
+    let svg = match icon {
+        Icon::TaskChecked => format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="1" y="1" width="22" height="22" rx="5" fill="#{:02x}{:02x}{:02x}"/><path d="M6.5 12.5 L10 16 L17.5 8" fill="none" stroke="#{:02x}{:02x}{:02x}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##,
+            color.r, color.g, color.b, check.r, check.g, check.b
+        ),
+        _ => format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="2.5" y="2.5" width="19" height="19" rx="5" fill="none" stroke="#{:02x}{:02x}{:02x}" stroke-width="2.4"/></svg>"##,
+            color.r, color.g, color.b
+        ),
+    };
+    svg.into_bytes()
+}
+
+/// Vertical offset of each Vault icon's ink within the 24×24 viewBox; after correction the ink centers all land at y=12,
+/// keeping the five button icons in the same row visually aligned on one horizontal line.
+fn vault_icon_vertical_offset(icon: Icon) -> f32 {
+    match icon {
+        Icon::VaultNewFile => 0.0,
+        Icon::VaultNewFolder => -0.5,
+        Icon::VaultRefresh => 1.0,
+        Icon::VaultCollapse => 1.5,
+        Icon::VaultCloseFolder => -0.5,
+        _ => 0.0,
+    }
+}
+
+/// Vault row action icons use inline SVGs, avoiding extra asset files for the five buttons.
+fn vault_action_svg(icon: Icon, color: Color) -> Vec<u8> {
+    let c = format!("{:02x}{:02x}{:02x}", color.r, color.g, color.b);
+    let dy = vault_icon_vertical_offset(icon);
+    let body = match icon {
+        Icon::VaultNewFile => concat!(
+            "<path d=\"M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z\"/>",
+            "<path d=\"M14 3v5h5\"/>",
+            "<path d=\"M12 12v6M9 15h6\"/>"
+        ),
+        Icon::VaultNewFolder => concat!(
+            "<path d=\"M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z\"/>",
+            "<path d=\"M12 11v6M9 14h6\"/>"
+        ),
+        Icon::VaultRefresh => concat!(
+            "<path d=\"M20 11a8 8 0 1 0-2.34 5.66\"/>",
+            "<path d=\"M20 5v6h-6\"/>"
+        ),
+        // Collapse: the foreground rounded rectangle contains a minus sign; only the exposed part of the background rectangle is stroked, with covered edges omitted.
+        Icon::VaultCollapse => concat!(
+            "<path d=\"M16 6h1a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3h-6a3 3 0 0 1-3-3\" opacity=\"0.6\"/>",
+            "<rect x=\"4\" y=\"3\" width=\"12\" height=\"12\" rx=\"3\"/>",
+            "<path d=\"M7 9h6\"/>"
+        ),
+        Icon::VaultCloseFolder => concat!(
+            "<path d=\"M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z\"/>",
+            "<path d=\"M9.5 12l5 5M14.5 12l-5 5\"/>"
+        ),
+        _ => "",
+    };
+    let body = format!("<g transform=\"translate(0 {dy})\">{body}</g>");
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"##
+    )
+    .into_bytes()
+}
+
+/// The history button uses an inline SVG, avoiding an extra asset file for a single icon.
+fn history_svg(_icon: Icon, color: Color) -> Vec<u8> {
+    let c = format!("{:02x}{:02x}{:02x}", color.r, color.g, color.b);
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/><path d="M12 8v4l3 2"/></svg>"##
+    )
+    .into_bytes()
+}
+
+/// Rasterize external SVG bytes into an RGBA bitmap, shared by remote images and local SVGs.
+pub fn decode_svg(bytes: &[u8]) -> Result<Arc<RgbaImage>, String> {
+    let options = usvg::Options::default();
+    let tree = usvg::Tree::from_data(bytes, &options).map_err(|error| error.to_string())?;
+    let size = tree.size();
+    let width = size.width().round().max(1.0) as u32;
+    let height = size.height().round().max(1.0) as u32;
+    if width > MAX_SVG_SIZE || height > MAX_SVG_SIZE {
+        return Err(format!("SVG size exceeds limit: {width}x{height}"));
+    }
+    let scale_x = width as f32 / size.width().max(f32::EPSILON);
+    let scale_y = height as f32 / size.height().max(f32::EPSILON);
+    let mut pixmap = tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| "Failed to create SVG bitmap".to_owned())?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale_x, scale_y),
+        &mut pixmap.as_mut(),
+    );
+    let rgba = unpremultiply(pixmap.data());
+    let image = RgbaImage::from_rgba(width, height, &rgba).map_err(|error| error.to_string())?;
+    Ok(Arc::new(image))
+}
+
+fn render(icon: Icon, size: u32, color: Color) -> Result<Arc<RgbaImage>, String> {
+    let path = Path::new(ICONS_DIR).join(icon.file_name());
+    let bytes = match icon {
+        Icon::TaskChecked | Icon::TaskUnchecked => task_svg(icon, color),
+        Icon::VaultNewFile
+        | Icon::VaultNewFolder
+        | Icon::VaultRefresh
+        | Icon::VaultCollapse
+        | Icon::VaultCloseFolder => vault_action_svg(icon, color),
+        Icon::History => history_svg(icon, color),
+        _ => fs::read(&path).map_err(|error| error.to_string())?,
+    };
+    let mut options = usvg::Options::default();
+    options.style_sheet = Some(format!(
+        "svg {{ color: #{:02x}{:02x}{:02x}; }}",
+        color.r, color.g, color.b
+    ));
+    let tree = usvg::Tree::from_data(&bytes, &options).map_err(|error| error.to_string())?;
+    let raster_size = (size * ICON_SUPERSAMPLE).max(1);
+    let mut pixmap = tiny_skia::Pixmap::new(raster_size, raster_size)
+        .ok_or_else(|| "Failed to create icon bitmap".to_owned())?;
+    let scale = raster_size as f32 / SVG_VIEWBOX;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let rgba = unpremultiply(pixmap.data());
+    let image =
+        RgbaImage::from_rgba(raster_size, raster_size, &rgba).map_err(|error| error.to_string())?;
+    Ok(Arc::new(image))
+}
+
+/// tiny-skia outputs premultiplied alpha, while rr-render expects straight alpha.
+fn unpremultiply(data: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(data.len());
+    for pixel in data.chunks_exact(4) {
+        let alpha = pixel[3] as u32;
+        if alpha == 0 {
+            output.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        let channel =
+            |value: u8| -> u8 { (((value as u32 * 255 + alpha / 2) / alpha).min(255)) as u8 };
+        output.extend_from_slice(&[
+            channel(pixel[0]),
+            channel(pixel[1]),
+            channel(pixel[2]),
+            pixel[3],
+        ]);
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_search_icon() {
+        let image = render(Icon::Search, 24, pl_theme::ICON).expect("search icon should render");
+        assert_eq!(image.width, 24 * ICON_SUPERSAMPLE);
+        assert_eq!(image.height, 24 * ICON_SUPERSAMPLE);
+        assert!(image.pixels.iter().any(|pixel| *pixel != 0));
+    }
+
+    #[test]
+    fn renders_more_vertical_icon() {
+        let image = render(Icon::More, 24, pl_theme::ICON).expect("more icon should render");
+        assert_eq!(image.width, 24 * ICON_SUPERSAMPLE);
+        assert_eq!(image.height, 24 * ICON_SUPERSAMPLE);
+        assert!(image.pixels.iter().any(|pixel| *pixel != 0));
+    }
+
+    #[test]
+    fn renders_grip_vertical_icon() {
+        let image =
+            render(Icon::GripVertical, 16, pl_theme::ICON).expect("grip icon should render");
+        assert_eq!(image.width, 16 * ICON_SUPERSAMPLE);
+        assert_eq!(image.height, 16 * ICON_SUPERSAMPLE);
+        assert!(image.pixels.iter().any(|pixel| *pixel != 0));
+    }
+
+    #[test]
+    fn decodes_external_svg() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4"><rect width="8" height="4" fill="red"/></svg>"##;
+        let image = decode_svg(svg).expect("external svg should decode");
+        assert_eq!((image.width, image.height), (8, 4));
+        assert!(image.to_rgba().chunks_exact(4).any(|pixel| pixel[3] > 0));
+    }
+
+    #[test]
+    fn window_control_glyphs_fill_viewbox_like_toolbar_icons() {
+        fn visible_extent(icon: Icon) -> i32 {
+            let image = render(icon, 24, pl_theme::ICON).expect("icon should render");
+            let mut min_x = image.width as i32;
+            let mut max_x = -1;
+            for y in 0..image.height {
+                for x in 0..image.width {
+                    let pixel = image.pixels[y as usize * image.width as usize + x as usize];
+                    if (pixel >> 24) as u8 > 40 {
+                        min_x = min_x.min(x as i32);
+                        max_x = max_x.max(x as i32);
+                    }
+                }
+            }
+            max_x - min_x + 1
+        }
+
+        let toolbar = visible_extent(Icon::ChatBubble);
+        for icon in [
+            Icon::WindowMinimize,
+            Icon::WindowMaximize,
+            Icon::WindowRestore,
+            Icon::WindowClose,
+        ] {
+            let extent = visible_extent(icon);
+            assert!(
+                extent * 100 >= toolbar * 85,
+                "{icon:?} graphic width {extent} is much smaller than toolbar icon {toolbar}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_task_checkbox_icons() {
+        for icon in [Icon::TaskChecked, Icon::TaskUnchecked] {
+            let image = render(icon, 16, pl_theme::TASK_CHECKED).expect("task icon should render");
+            assert_eq!(image.width, 16 * ICON_SUPERSAMPLE);
+            assert_eq!(image.height, 16 * ICON_SUPERSAMPLE);
+            assert!(image.pixels.iter().any(|pixel| *pixel != 0));
+        }
+    }
+
+    #[test]
+    fn renders_history_icon() {
+        let image = render(Icon::History, 14, pl_theme::ICON).expect("history icon should render");
+        assert_eq!(image.width, 14 * ICON_SUPERSAMPLE);
+        assert!(image.pixels.iter().any(|pixel| *pixel != 0));
+    }
+
+    #[test]
+    fn renders_vault_action_icons() {
+        for icon in [
+            Icon::VaultNewFile,
+            Icon::VaultNewFolder,
+            Icon::VaultRefresh,
+            Icon::VaultCollapse,
+            Icon::VaultCloseFolder,
+        ] {
+            let image = render(icon, 14, pl_theme::TEXT_FAINT).expect("vault icon should render");
+            assert_eq!(image.width, 14 * ICON_SUPERSAMPLE);
+            assert!(image.pixels.iter().any(|pixel| *pixel != 0));
+        }
+    }
+
+    #[test]
+    fn vault_action_icons_share_horizontal_center() {
+        fn vertical_center(icon: Icon) -> f32 {
+            let image = render(icon, 24, pl_theme::TEXT_FAINT).expect("vault icon should render");
+            let mut top = image.height as i32;
+            let mut bottom = -1;
+            for y in 0..image.height {
+                for x in 0..image.width {
+                    let pixel = image.pixels[y as usize * image.width as usize + x as usize];
+                    if (pixel >> 24) as u8 > 40 {
+                        top = top.min(y as i32);
+                        bottom = bottom.max(y as i32);
+                    }
+                }
+            }
+            (top + bottom) as f32 / (2 * ICON_SUPERSAMPLE) as f32
+        }
+
+        let centers: Vec<(Icon, f32)> = [
+            Icon::VaultNewFile,
+            Icon::VaultNewFolder,
+            Icon::VaultRefresh,
+            Icon::VaultCollapse,
+            Icon::VaultCloseFolder,
+        ]
+        .into_iter()
+        .map(|icon| (icon, vertical_center(icon)))
+        .collect();
+        let min = centers
+            .iter()
+            .map(|(_, c)| *c)
+            .fold(f32::INFINITY, f32::min);
+        let max = centers
+            .iter()
+            .map(|(_, c)| *c)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max - min <= 0.25,
+            "Vault icon ink centers are not on the same horizontal line: {centers:?}"
+        );
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "rr-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rr-core = { path = "../rr-core" }
+rr-font = { path = "../rr-font" }
+rr-image = { path = "../rr-image" }
+rr-render = { path = "../rr-render" }
+rr-util = { path = "../rr-util" }
+swash.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Graphics_DirectWrite"] }

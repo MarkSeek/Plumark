@@ -1,0 +1,11 @@
+[package]
+name = "rr-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rr-core = { path = "../rr-core" }
+rr-util = { path = "../rr-util" }
+rr-image = { path = "../rr-image" }

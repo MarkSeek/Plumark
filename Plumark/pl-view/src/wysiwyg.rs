@@ -1,0 +1,4137 @@
+//! WYSIWYG layout: arrange the render model into a table of drawable, hittable spans.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use pl_highlight::{colors_for_line, highlight};
+use pl_markdown::{
+    offset::locate_text, BlockContent, BlockKind, InlineSpan, MarkdownCache, RenderDoc, SpanStyle,
+};
+use pl_math::MathLayout;
+use rr_core::{Color, RectI};
+use rr_frame::Frame;
+use rr_image::RgbaImage;
+use rr_text::TextMeasurer;
+
+/// Visual kind of a block, used when drawing backgrounds and borders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockVisual {
+    Text,
+    Code,
+    Quote,
+    Table,
+    Image,
+    Rule,
+}
+
+/// A positioned run of inline text; consecutive characters are merged into one text draw command.
+#[derive(Debug, Clone)]
+pub struct LaidSpan {
+    pub x: i32,
+    pub baseline: i32,
+    pub width: f32,
+    pub font_size: f32,
+    pub source: Range<usize>,
+    pub text: String,
+    pub style: SpanStyle,
+    /// Code blocks are colored by syntax token; other text uses the default color from `style`.
+    pub color: Option<Color>,
+    pub chars: Vec<LaidChar>,
+    /// Pre-laid-out glyphs for a math formula; `None` for ordinary text.
+    pub math: Option<MathLayout>,
+}
+
+/// Relative position of a single character within a span, used for hit testing and caret placement.
+#[derive(Debug, Clone)]
+pub struct LaidChar {
+    pub x: f32,
+    pub width: f32,
+    pub source: Range<usize>,
+}
+
+/// Position of a blockquote bar and the quote container it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaidQuoteBar {
+    pub x: i32,
+    pub group: usize,
+}
+
+/// Positioned geometry of a task-list checkbox.
+#[derive(Debug, Clone, Copy)]
+pub struct LaidCheckbox {
+    pub rect: RectI,
+    pub checked: bool,
+    /// Byte offset of the corresponding task line in the source, used for click-to-toggle.
+    pub source: usize,
+}
+
+/// Draw position and font size of the caret at a given source offset.
+#[derive(Debug, Clone, Copy)]
+pub struct CaretPoint {
+    pub x: i32,
+    pub baseline: i32,
+    pub font_size: f32,
+}
+
+/// Caret bounds relative to the baseline, scaled by font size to fit headings and inline formatting.
+#[derive(Debug, Clone, Copy)]
+struct CaretBounds {
+    top: i32,
+    bottom: i32,
+}
+
+impl CaretBounds {
+    fn new(font_size: f32) -> Self {
+        let ascent = (font_size * 0.92).round().max(1.0) as i32;
+        let descent = (font_size * 0.16).round().max(1.0) as i32;
+        Self {
+            top: -ascent,
+            bottom: descent,
+        }
+    }
+
+    fn height(self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+/// Hit region of a table cell and its corresponding source range.
+#[derive(Debug, Clone)]
+pub struct LaidTableCell {
+    pub rect: RectI,
+    pub source: Range<usize>,
+}
+
+/// A positioned render block.
+#[derive(Debug, Clone)]
+pub struct LaidBlock {
+    pub y: i32,
+    pub height: i32,
+    pub x: i32,
+    pub width: i32,
+    pub visual: BlockVisual,
+    /// Column and row boundaries of a table (relative to the block's top-left corner); empty for non-table blocks.
+    pub grid: Vec<i32>,
+    pub row_lines: Vec<i32>,
+    /// Geometry and source ranges of table cells; empty for non-table blocks.
+    pub cells: Vec<LaidTableCell>,
+    /// Bitmap of a successfully loaded image block, scaled proportionally to the available width when drawn.
+    pub image: Option<Arc<RgbaImage>>,
+    /// Blockquote bars, from outermost to innermost; empty for non-quote blocks.
+    pub quote_bars: Vec<LaidQuoteBar>,
+    pub source: Range<usize>,
+    /// Source offset of the owning `<details>`, used for fold-toggle hits and grouping.
+    pub details_start: Option<usize>,
+    /// Whether this block is a `<details>` summary line and should draw the expand/collapse triangle.
+    pub details_summary: bool,
+    /// Whether the region owning this summary is currently collapsed.
+    pub details_collapsed: bool,
+}
+
+/// A visual blank line with only a zero-width anchor, used to map clicks to that line's source offset.
+#[derive(Debug, Clone, Copy)]
+pub struct EmptyLineHit {
+    pub y: i32,
+    pub height: i32,
+    pub offset: usize,
+}
+
+/// Result of one layout pass, reused by drawing and hit testing.
+#[derive(Debug, Clone, Default)]
+pub struct DocLayout {
+    pub spans: Vec<LaidSpan>,
+    pub checkboxes: Vec<LaidCheckbox>,
+    pub blocks: Vec<LaidBlock>,
+    pub empty_line_hits: Vec<EmptyLineHit>,
+    pub height: i32,
+}
+
+/// Chat messages also reuse this cache; its capacity must hold several replies to avoid re-laying out every frame.
+const LAYOUT_CACHE_LIMIT: usize = 32;
+/// Padding between the body baseline and the bottom of a visual line, leaving room for descenders of enlarged glyphs.
+const TEXT_BASELINE_INSET: i32 = 6;
+/// Indentation between a list bullet and the body text.
+const LIST_INDENT: i32 = 24;
+/// Indentation of a `<details>` region relative to the body text, leaving room on the left for the expand triangle.
+const DETAILS_INDENT: i32 = 18;
+/// Bullet characters for each unordered-list level, reused cyclically beyond the number of levels.
+const UNORDERED_MARKERS: [&str; 3] = ["•", "◦", "▪"];
+/// Indentation and bar spacing for each blockquote level.
+const QUOTE_INDENT: i32 = 14;
+/// Padding of the first and last quote bars relative to the block boundary, used to separate quotes from different paragraphs.
+const QUOTE_BAR_INSET: i32 = 4;
+/// Side length of a task checkbox.
+const TASK_BOX_SIZE: i32 = 16;
+/// Line height of code blocks and tables, scaled up together with the body font size.
+const CODE_LINE_HEIGHT: i32 = 26;
+const TABLE_ROW_HEIGHT: i32 = 30;
+const TABLE_CELL_PADDING: i32 = 5;
+const TABLE_BOTTOM_GAP: i32 = 12;
+/// Maximum height of an image preview; larger images are scaled down proportionally.
+const IMAGE_MAX_HEIGHT: i32 = 320;
+/// Font size of a level-one heading.
+const HEADING_1_FONT_SIZE: f32 = 30.0;
+
+/// Layout coordinates are always generated in an unscrolled state; scrolling only translates during drawing and hit testing, avoiding a full re-layout on every scroll step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LayoutKey {
+    doc_index: usize,
+    revision: u64,
+    details_revision: u64,
+    rect: RectI,
+    image_dirs: Vec<PathBuf>,
+    allow_remote: bool,
+}
+
+#[derive(Debug, Clone)]
+struct LayoutEntry {
+    key: LayoutKey,
+    layout: Rc<DocLayout>,
+}
+
+/// Cache layout results by document version, rectangle, and scroll position, avoiding repeated text measurement during drag selection.
+#[derive(Debug, Default)]
+pub struct LayoutCache {
+    entries: RefCell<Vec<LayoutEntry>>,
+}
+
+impl LayoutCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&self) {
+        self.entries.borrow_mut().clear();
+    }
+
+    /// Get the unscrolled layout; on a cache miss, lay out once with the current document version.
+    pub fn get_or_layout(
+        &self,
+        doc_index: usize,
+        revision: u64,
+        source: &str,
+        rect: RectI,
+        markdown: &MarkdownCache,
+        measurer: &mut dyn TextMeasurer,
+    ) -> Rc<DocLayout> {
+        self.get_or_layout_with_images(
+            doc_index,
+            revision,
+            source,
+            rect,
+            markdown,
+            measurer,
+            &[],
+            true,
+        )
+    }
+
+    /// Same as `get_or_layout`, but resolves relative Markdown image paths against the given directory.
+    pub fn get_or_layout_with_images(
+        &self,
+        doc_index: usize,
+        revision: u64,
+        source: &str,
+        rect: RectI,
+        markdown: &MarkdownCache,
+        measurer: &mut dyn TextMeasurer,
+        image_dirs: &[PathBuf],
+        allow_remote: bool,
+    ) -> Rc<DocLayout> {
+        self.get_or_layout_with_images_and_details(
+            doc_index,
+            revision,
+            source,
+            rect,
+            markdown,
+            measurer,
+            image_dirs,
+            allow_remote,
+            &HashSet::new(),
+            0,
+        )
+    }
+
+    /// Same as `get_or_layout_with_images`, but laid out with the specified `<details>` regions collapsed.
+    pub fn get_or_layout_with_images_and_details(
+        &self,
+        doc_index: usize,
+        revision: u64,
+        source: &str,
+        rect: RectI,
+        markdown: &MarkdownCache,
+        measurer: &mut dyn TextMeasurer,
+        image_dirs: &[PathBuf],
+        allow_remote: bool,
+        collapsed: &HashSet<usize>,
+        details_revision: u64,
+    ) -> Rc<DocLayout> {
+        let key = LayoutKey {
+            doc_index,
+            revision,
+            details_revision,
+            rect,
+            image_dirs: image_dirs.to_vec(),
+            allow_remote,
+        };
+        if let Some(layout) = self.lookup(key.clone()) {
+            return layout;
+        }
+        let laid = markdown.with_doc(doc_index, revision, source, |doc| {
+            layout_with_images(
+                doc,
+                source,
+                rect,
+                0,
+                measurer,
+                image_dirs,
+                allow_remote,
+                collapsed,
+            )
+        });
+        let shared = Rc::new(laid);
+        self.store(LayoutEntry {
+            key,
+            layout: Rc::clone(&shared),
+        });
+        shared
+    }
+
+    fn lookup(&self, key: LayoutKey) -> Option<Rc<DocLayout>> {
+        let mut entries = self.entries.borrow_mut();
+        let index = entries.iter().position(|entry| entry.key == key)?;
+        let entry = entries.remove(index);
+        entries.push(entry.clone());
+        Some(entry.layout)
+    }
+
+    fn store(&self, entry: LayoutEntry) {
+        let mut entries = self.entries.borrow_mut();
+        if let Some(index) = entries.iter().position(|cached| cached.key == entry.key) {
+            entries.remove(index);
+        }
+        entries.push(entry);
+        while entries.len() > LAYOUT_CACHE_LIMIT {
+            entries.remove(0);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PieceChar {
+    source: Range<usize>,
+    width: f32,
+}
+
+#[derive(Debug, Clone)]
+struct StyledChar {
+    text: String,
+    source: Range<usize>,
+    width: f32,
+    style: SpanStyle,
+    color: Option<Color>,
+    math: Option<MathLayout>,
+}
+
+#[derive(Debug, Clone)]
+struct Piece {
+    text: String,
+    style: SpanStyle,
+    source: Range<usize>,
+    width: f32,
+    color: Option<Color>,
+    chars: Vec<PieceChar>,
+    math: Option<MathLayout>,
+}
+
+impl Piece {
+    fn from_char(character: &StyledChar) -> Self {
+        Self {
+            text: character.text.clone(),
+            style: character.style,
+            source: character.source.clone(),
+            width: character.width,
+            color: character.color,
+            chars: vec![PieceChar {
+                source: character.source.clone(),
+                width: character.width,
+            }],
+            math: character.math.clone(),
+        }
+    }
+
+    fn push(&mut self, character: &StyledChar) {
+        self.text.push_str(&character.text);
+        self.source.end = character.source.end;
+        self.width += character.width;
+        self.color = character.color;
+        if character.math.is_some() {
+            self.math = character.math.clone();
+        }
+        self.chars.push(PieceChar {
+            source: character.source.clone(),
+            width: character.width,
+        });
+    }
+}
+
+/// Whether the last visual line of a block is empty; after Enter the caret must land on that line.
+fn ends_with_empty_line(lines: &[Vec<Piece>]) -> bool {
+    lines.last().map_or(true, |line| line.is_empty())
+}
+
+/// Number of source newlines at the end of a block that have not produced visual lines, such as the final `> ` of a quote block.
+fn trailing_source_lines(block: &pl_markdown::RenderBlock, source: &str) -> usize {
+    let end = block.source.end.min(source.len());
+    let last_text_end = match &block.content {
+        BlockContent::Inlines(spans) => spans
+            .last()
+            .map(|span| span.source.end.min(end))
+            .unwrap_or(block.source.start.min(end)),
+        _ => end,
+    };
+    let count = source[last_text_end..end]
+        .bytes()
+        .filter(|byte| *byte == b'\n')
+        .count();
+    let followed_by_blank_line = matches!(&block.content, BlockContent::Inlines(_))
+        && source
+            .get(end..)
+            .map_or(false, |rest| rest.starts_with('\n'));
+    if followed_by_blank_line {
+        count.saturating_sub(1)
+    } else {
+        count
+    }
+}
+
+/// pulldown-cmark emits no text for lines that contain only a quote marker, such as the second line in `> line1\n> \n> line2`.
+#[derive(Debug, Clone, Copy)]
+struct QuoteBlankLine {
+    /// Offset of the line start, used to determine where to insert the blank line.
+    start: usize,
+    /// Offset just after the quote marker, which is where the caret sits after pressing Enter.
+    end: usize,
+}
+
+/// Collect empty quote lines that belong to this quote block but produced no text, both inside the block and at its end.
+///
+/// The block's source range ends at the start of the first empty quote line; subsequent non-empty lines may still belong to the same quote block (as in
+/// `> line1\n> \n> line2`), or the quote may already have ended. `blank_line_offsets` handles only truly empty lines,
+/// so these lines must be added here as visual blank lines; otherwise the following text would sit on the same line as the caret.
+fn empty_quote_lines(block: &pl_markdown::RenderBlock, source: &str) -> Vec<QuoteBlankLine> {
+    if !matches!(block.kind, BlockKind::Quote) {
+        return Vec::new();
+    }
+    let content_end = match &block.content {
+        BlockContent::Inlines(spans) => spans
+            .last()
+            .map(|span| span.source.end.min(source.len()))
+            .unwrap_or(block.source.end),
+        _ => block.source.end,
+    };
+    let mut offset = block.source.start.min(source.len());
+    let mut result = Vec::new();
+    while offset < source.len() {
+        let line_end = source[offset..]
+            .find('\n')
+            .map(|index| offset + index)
+            .unwrap_or(source.len());
+        let line = source[offset..line_end].trim();
+        let blank = line.contains('>') && line.chars().all(|c| c == '>' || c.is_whitespace());
+        if blank {
+            result.push(QuoteBlankLine {
+                start: offset,
+                end: line_end,
+            });
+        } else if offset >= content_end {
+            break;
+        }
+        offset = if line_end < source.len() {
+            line_end + 1
+        } else {
+            source.len()
+        };
+    }
+    result
+}
+
+/// Number of trailing newlines at the end of a block that truly belong to an empty paragraph. A parent list item's source range includes the whole subtree,
+/// so blank lines cannot be inferred from the internal newline count; only consecutive newlines immediately at the block's end are counted.
+fn trailing_blank_lines(block: &pl_markdown::RenderBlock, source: &str) -> usize {
+    let end = block.source.end.min(source.len());
+    let mut consecutive: usize = 0;
+    let mut after_lf = false;
+    for byte in source[..end].bytes().rev() {
+        match byte {
+            b'\n' => {
+                consecutive += 1;
+                after_lf = true;
+            }
+            // In CRLF line endings, `\r` is immediately followed by `\n`; it must not break the count of consecutive newlines.
+            b'\r' if after_lf => {}
+            _ => break,
+        }
+    }
+    consecutive.saturating_sub(1)
+}
+
+/// Lay out the document within the current content rectangle; `scroll_y` affects only the vertical coordinate.
+pub fn layout(
+    doc: &RenderDoc,
+    source: &str,
+    rect: RectI,
+    scroll_y: i32,
+    measurer: &mut dyn TextMeasurer,
+) -> DocLayout {
+    layout_with_details(doc, source, rect, scroll_y, measurer, &HashSet::new())
+}
+
+/// Same as `layout`, but collapses the contents of the specified `<details>` regions.
+pub fn layout_with_details(
+    doc: &RenderDoc,
+    source: &str,
+    rect: RectI,
+    scroll_y: i32,
+    measurer: &mut dyn TextMeasurer,
+    collapsed: &HashSet<usize>,
+) -> DocLayout {
+    layout_with_images(doc, source, rect, scroll_y, measurer, &[], true, collapsed)
+}
+
+/// An ATX marker counts as a heading only when followed by whitespace; with just 1–6 `#` characters it remains body text.
+fn bare_heading_prefix(block: &pl_markdown::RenderBlock, source: &str) -> Option<Range<usize>> {
+    if !matches!(block.kind, BlockKind::Heading(_)) {
+        return None;
+    }
+    let start = block.source.start;
+    let text = source.get(start..block.source.end.min(source.len()))?;
+    let hashes = text.bytes().take_while(|byte| *byte == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &text[hashes..];
+    if rest.is_empty() || rest == "\n" || rest == "\r\n" {
+        Some(start..start + hashes)
+    } else {
+        None
+    }
+}
+
+/// Lay out the document using the given image-search directory; the directory affects only image loading and height.
+fn layout_with_images(
+    doc: &RenderDoc,
+    source: &str,
+    rect: RectI,
+    scroll_y: i32,
+    measurer: &mut dyn TextMeasurer,
+    image_dirs: &[PathBuf],
+    allow_remote: bool,
+    collapsed: &HashSet<usize>,
+) -> DocLayout {
+    let mut result = DocLayout::default();
+    let x = rect.x;
+    let max_width = rect.width.max(80) as f32;
+    let mut y = rect.y + pl_core::WYSIWYG_TOP_PADDING - scroll_y;
+    let blank_offsets = blank_line_offsets(doc, source);
+    let mut blank_index = 0;
+
+    for (block_index, block) in doc.blocks.iter().enumerate() {
+        // A collapsed `<details>` keeps only its summary line; its content blocks take no part in layout or hit testing.
+        if !block.details_summary
+            && block
+                .details_start
+                .is_some_and(|start| collapsed.contains(&start))
+        {
+            continue;
+        }
+        while blank_index < blank_offsets.len()
+            && blank_offsets[blank_index].offset < block.source.start
+        {
+            let blank = blank_offsets[blank_index];
+            if blank.visible {
+                push_empty_line(
+                    &mut result,
+                    x,
+                    &mut y,
+                    max_width.max(80.0) as i32,
+                    blank,
+                    source,
+                    measurer,
+                );
+            } else {
+                push_hidden_blank_anchor(&mut result, x, y, blank.offset);
+            }
+            blank_index += 1;
+        }
+
+        let block_y = y;
+        let quote_indent = (block.quote_depth * QUOTE_INDENT as usize) as i32;
+        let list_indent = match block.kind {
+            BlockKind::ListItem { depth, .. } => (depth * LIST_INDENT as usize) as i32,
+            _ => 0,
+        };
+        let details_indent = if block.details_start.is_some() {
+            DETAILS_INDENT
+        } else {
+            0
+        };
+        let indent = quote_indent + list_indent + details_indent;
+        let block_x = x + indent;
+        let quote_bars = block
+            .quote_groups
+            .iter()
+            .enumerate()
+            .map(|(level, &group)| LaidQuoteBar {
+                x: x + level as i32 * QUOTE_INDENT + 1,
+                group,
+            })
+            .collect::<Vec<_>>();
+        let block_width = (max_width - indent as f32).max(80.0);
+        let mut visual = BlockVisual::Text;
+        let mut grid = Vec::new();
+        let mut row_lines = Vec::new();
+        let mut cells = Vec::new();
+        let mut table_width: Option<i32> = None;
+        let mut image = None;
+
+        match &block.kind {
+            BlockKind::Heading(level) => {
+                if let Some(prefix) = bare_heading_prefix(block, source) {
+                    // No space typed yet: treat `#` as ordinary text and keep the caret at the body font size.
+                    let font = pl_theme::body_font_size();
+                    let line_height = pl_theme::wysiwyg_line_height();
+                    let lines = vec![vec![piece_from_text(
+                        &source[prefix.clone()],
+                        prefix.start,
+                        SpanStyle::PLAIN,
+                        measurer,
+                    )]];
+                    for (index, line) in lines.iter().enumerate() {
+                        push_pieces(
+                            &mut result,
+                            block_x,
+                            y + (index as i32 + 1) * line_height - TEXT_BASELINE_INSET,
+                            line,
+                            font,
+                        );
+                    }
+                    let trailing = trailing_source_lines(block, source);
+                    if trailing > 0 {
+                        push_caret_anchor(
+                            &mut result,
+                            block_x,
+                            block_y + (lines.len() + trailing) as i32 * line_height
+                                - TEXT_BASELINE_INSET,
+                            font,
+                            block.source.end.min(source.len()),
+                        );
+                    }
+                    y += (lines.len() + trailing) as i32 * line_height + 6;
+                } else {
+                    let font = match level {
+                        1 => HEADING_1_FONT_SIZE,
+                        2 => 26.0,
+                        3 => 22.0,
+                        4 => 19.0,
+                        _ => 17.0,
+                    } * pl_theme::font_scale();
+                    let lines = inlines(block, source, block_width, font, measurer);
+                    let line_height = (font + 10.0).round() as i32;
+                    for (index, line) in lines.iter().enumerate() {
+                        push_pieces(
+                            &mut result,
+                            block_x,
+                            y + (index as i32 + 1) * line_height - TEXT_BASELINE_INSET,
+                            line,
+                            font,
+                        );
+                    }
+                    let trailing = trailing_source_lines(block, source);
+                    if trailing > 0 || ends_with_empty_line(&lines) {
+                        push_caret_anchor(
+                            &mut result,
+                            block_x,
+                            block_y + (lines.len() + trailing) as i32 * line_height
+                                - TEXT_BASELINE_INSET,
+                            font,
+                            block.source.end,
+                        );
+                    }
+                    y += lines.len() as i32 * line_height + 12;
+                }
+            }
+            BlockKind::Paragraph | BlockKind::Html => {
+                let lines = inlines(
+                    block,
+                    source,
+                    block_width,
+                    pl_theme::body_font_size(),
+                    measurer,
+                );
+                for (index, line) in lines.iter().enumerate() {
+                    push_pieces(
+                        &mut result,
+                        block_x,
+                        y + (index as i32 + 1) * pl_theme::wysiwyg_line_height()
+                            - TEXT_BASELINE_INSET,
+                        line,
+                        pl_theme::body_font_size(),
+                    );
+                }
+                let trailing = trailing_source_lines(block, source);
+                if trailing > 0 || ends_with_empty_line(&lines) {
+                    push_caret_anchor(
+                        &mut result,
+                        block_x,
+                        block_y + (lines.len() + trailing) as i32 * pl_theme::wysiwyg_line_height()
+                            - TEXT_BASELINE_INSET,
+                        pl_theme::body_font_size(),
+                        block.source.end,
+                    );
+                }
+                y += lines.len() as i32 * pl_theme::wysiwyg_line_height() + 6;
+            }
+            BlockKind::ListItem {
+                ordered,
+                depth,
+                index,
+                checked,
+            } => {
+                let marker_baseline = y + pl_theme::wysiwyg_line_height() - TEXT_BASELINE_INSET;
+                if let Some(checked) = checked {
+                    result.checkboxes.push(LaidCheckbox {
+                        rect: RectI::new(
+                            block_x,
+                            marker_baseline - TASK_BOX_SIZE + 2,
+                            TASK_BOX_SIZE,
+                            TASK_BOX_SIZE,
+                        ),
+                        checked: *checked,
+                        source: block.source.start,
+                    });
+                } else {
+                    let marker = if *ordered {
+                        format!("{index}. ")
+                    } else {
+                        let glyph = UNORDERED_MARKERS[*depth % UNORDERED_MARKERS.len()];
+                        format!("{glyph} ")
+                    };
+                    let marker_width = measurer.measure(&marker, pl_theme::body_font_size(), None);
+                    result.spans.push(LaidSpan {
+                        x: block_x,
+                        baseline: marker_baseline,
+                        width: marker_width,
+                        font_size: pl_theme::body_font_size(),
+                        source: block.source.start..block.source.start,
+                        text: marker,
+                        style: SpanStyle::PLAIN,
+                        color: None,
+                        chars: vec![LaidChar {
+                            x: 0.0,
+                            width: marker_width,
+                            source: block.source.start..block.source.start,
+                        }],
+                        math: None,
+                    });
+                }
+                let lines = inlines(
+                    block,
+                    source,
+                    block_width - LIST_INDENT as f32,
+                    pl_theme::body_font_size(),
+                    measurer,
+                );
+                for (line_index, line) in lines.iter().enumerate() {
+                    push_pieces(
+                        &mut result,
+                        block_x + LIST_INDENT,
+                        y + (line_index as i32 + 1) * pl_theme::wysiwyg_line_height()
+                            - TEXT_BASELINE_INSET,
+                        line,
+                        pl_theme::body_font_size(),
+                    );
+                }
+                let trailing = trailing_source_lines(block, source);
+                // Trailing blank lines belonging to this item in the source have only two cases: separating another list, or acting as a paragraph separator.
+                // The latter (for example a new paragraph after leaving a list) should be hidden like a blank line between ordinary paragraphs, taking no extra height.
+                let followed_by_list = matches!(
+                    doc.blocks.get(block_index + 1).map(|next| &next.kind),
+                    Some(BlockKind::ListItem { .. })
+                );
+                let blank_lines = if followed_by_list {
+                    trailing_blank_lines(block, source)
+                } else {
+                    0
+                };
+                let trailing_gap = if followed_by_list { 2 } else { 6 };
+                // A list block also counts paragraph separators in its source range. If the end-of-block anchor is placed using all trailing newlines,
+                // it would land below the new paragraph, becoming a ghost caret position "after the previous list".
+                let anchor_baseline = if !followed_by_list && trailing >= 2 {
+                    block_y
+                        + (lines.len() + blank_lines) as i32 * pl_theme::wysiwyg_line_height()
+                        + trailing_gap
+                        + pl_theme::wysiwyg_line_height()
+                        - TEXT_BASELINE_INSET
+                } else {
+                    block_y + (lines.len() + trailing) as i32 * pl_theme::wysiwyg_line_height()
+                        - TEXT_BASELINE_INSET
+                };
+                if trailing > 0 || ends_with_empty_line(&lines) {
+                    push_caret_anchor(
+                        &mut result,
+                        block_x + LIST_INDENT,
+                        anchor_baseline,
+                        pl_theme::body_font_size(),
+                        block.source.end,
+                    );
+                }
+                if !followed_by_list && trailing >= 2 {
+                    // A list block's source range swallows the blank lines left when exiting it. Add anchors at those line starts,
+                    // otherwise a caret offset inside the block would have no span and would fall back to the end of the list text.
+                    let end = block.source.end.min(source.len());
+                    let last_text_end = match &block.content {
+                        BlockContent::Inlines(spans) => spans
+                            .last()
+                            .map(|span| span.source.end.min(end))
+                            .unwrap_or(block.source.start.min(end)),
+                        _ => end,
+                    };
+                    for (index, character) in source[last_text_end..end].char_indices() {
+                        if character == '\n' {
+                            let line_start = last_text_end + index + 1;
+                            if line_start < end {
+                                push_caret_anchor(
+                                    &mut result,
+                                    x,
+                                    anchor_baseline,
+                                    pl_theme::body_font_size(),
+                                    line_start,
+                                );
+                            }
+                        }
+                    }
+                }
+                y += (lines.len() + blank_lines) as i32 * pl_theme::wysiwyg_line_height()
+                    + trailing_gap;
+            }
+            BlockKind::Quote => {
+                visual = BlockVisual::Quote;
+                let mut lines = inlines(
+                    block,
+                    source,
+                    block_width - QUOTE_INDENT as f32,
+                    pl_theme::body_font_size(),
+                    measurer,
+                );
+                // Empty quote lines have no text; insert them back into the visual lines in source order so that blank lines between inline quotes push
+                // the following paragraph down, instead of only adding height at the block end and letting the caret overlap the next line.
+                let blanks = empty_quote_lines(block, source);
+                let mut anchors: Vec<Vec<usize>> = vec![Vec::new(); lines.len()];
+                for (index, blank) in blanks.iter().enumerate() {
+                    let before = lines
+                        .iter()
+                        .take_while(|line| {
+                            line.first()
+                                .map_or(false, |piece| piece.source.start < blank.start)
+                        })
+                        .count()
+                        + index;
+                    lines.insert(before, Vec::new());
+                    anchors.insert(before, vec![blank.start, blank.end]);
+                }
+                for (index, line) in lines.iter().enumerate() {
+                    let baseline = y + (index as i32 + 1) * pl_theme::wysiwyg_line_height()
+                        - TEXT_BASELINE_INSET;
+                    push_pieces(
+                        &mut result,
+                        block_x + QUOTE_INDENT,
+                        baseline,
+                        line,
+                        pl_theme::body_font_size(),
+                    );
+                    for offset in &anchors[index] {
+                        push_caret_anchor(
+                            &mut result,
+                            block_x + QUOTE_INDENT,
+                            baseline,
+                            pl_theme::body_font_size(),
+                            *offset,
+                        );
+                    }
+                    if let Some(&end) = anchors[index].last() {
+                        // A blank line has no text line to hit, so record its own hit region, avoiding a fallback to the whole quote block's
+                        // source.end (before the marker), which would insert typed text before `> `.
+                        result.empty_line_hits.push(EmptyLineHit {
+                            y: y + index as i32 * pl_theme::wysiwyg_line_height(),
+                            height: pl_theme::wysiwyg_line_height() + 6,
+                            offset: end,
+                        });
+                    }
+                }
+                let trailing = trailing_source_lines(block, source);
+                let blank_at_block_end = blanks.iter().any(|blank| blank.start == block.source.end);
+                // The empty quote line already has an anchor for the block-end offset; do not add another ghost anchor near the next line.
+                if !blank_at_block_end && (trailing > 0 || ends_with_empty_line(&lines)) {
+                    push_caret_anchor(
+                        &mut result,
+                        block_x + QUOTE_INDENT,
+                        block_y + (lines.len() + trailing) as i32 * pl_theme::wysiwyg_line_height()
+                            - TEXT_BASELINE_INSET,
+                        pl_theme::body_font_size(),
+                        block.source.end,
+                    );
+                }
+                y += lines.len() as i32 * pl_theme::wysiwyg_line_height() + 8;
+            }
+            BlockKind::Code => {
+                visual = BlockVisual::Code;
+                let lines = code_pieces(block, source, measurer);
+                for (index, line) in lines.iter().enumerate() {
+                    push_pieces(
+                        &mut result,
+                        block_x + 10,
+                        y + 22 + index as i32 * CODE_LINE_HEIGHT,
+                        line,
+                        pl_theme::body_font_size(),
+                    );
+                }
+                y += lines.len() as i32 * CODE_LINE_HEIGHT + 30;
+            }
+            BlockKind::Rule => {
+                visual = BlockVisual::Rule;
+                y += 26;
+            }
+            BlockKind::Table => {
+                visual = BlockVisual::Table;
+                let BlockContent::Table {
+                    header,
+                    header_sources,
+                    rows,
+                    row_sources,
+                } = &block.content
+                else {
+                    y += 8;
+                    continue;
+                };
+                let columns = header
+                    .first()
+                    .map(Vec::len)
+                    .or_else(|| rows.first().map(Vec::len))
+                    .unwrap_or(0);
+                if columns == 0 {
+                    y += 8;
+                    continue;
+                }
+                let font = pl_theme::body_font_size();
+                let cell_bounds = CaretBounds::new(font);
+                let cell_baseline_offset =
+                    (TABLE_ROW_HEIGHT - cell_bounds.height()).max(0) / 2 - cell_bounds.top;
+                let mut widths = vec![0.0f32; columns];
+                for row in header.iter().chain(rows.iter()) {
+                    for (index, cell) in row.iter().enumerate().take(columns) {
+                        let text: String = cell.iter().map(|span| span.text.as_str()).collect();
+                        widths[index] = widths[index].max(measurer.measure(&text, font, None));
+                    }
+                }
+                for width in &mut widths {
+                    *width = (*width + TABLE_CELL_PADDING as f32 * 2.0).max(80.0);
+                }
+                let total: f32 = widths.iter().sum();
+                if total > block_width {
+                    let ratio = block_width / total;
+                    for width in &mut widths {
+                        *width *= ratio;
+                    }
+                }
+                let mut boundary = 0;
+                for width in &widths {
+                    boundary += width.round().max(1.0) as i32;
+                    grid.push(boundary);
+                }
+                table_width = Some(boundary);
+                let mut row_y = y;
+                row_lines.push(0);
+                for (row_index, row) in header.iter().chain(rows.iter()).enumerate() {
+                    let mut wrapped = Vec::with_capacity(columns);
+                    for (index, cell) in row.iter().enumerate().take(columns) {
+                        let cell_width =
+                            (grid[index] - if index == 0 { 0 } else { grid[index - 1] }) as f32;
+                        wrapped.push(wrap_spans(
+                            cell,
+                            source,
+                            (cell_width - TABLE_CELL_PADDING as f32 * 2.0).max(1.0),
+                            font,
+                            measurer,
+                        ));
+                    }
+                    let line_count = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
+                    let row_height = line_count as i32 * TABLE_ROW_HEIGHT;
+                    for (index, lines) in wrapped.iter().enumerate() {
+                        let left = if index == 0 { 0 } else { grid[index - 1] };
+                        let cell_x = block_x + left;
+                        let cell_source = if row_index < header.len() {
+                            header_sources
+                                .get(row_index)
+                                .and_then(|sources| sources.get(index))
+                        } else {
+                            row_sources
+                                .get(row_index - header.len())
+                                .and_then(|sources| sources.get(index))
+                        }
+                        .cloned()
+                        .unwrap_or_else(|| block.source.clone());
+                        let text_x = cell_x + TABLE_CELL_PADDING;
+                        let content_height = lines.len().max(1) as i32 * TABLE_ROW_HEIGHT;
+                        let baseline =
+                            row_y + (row_height - content_height) / 2 + cell_baseline_offset;
+                        let mut has_text = false;
+                        for (line_index, line) in lines.iter().enumerate() {
+                            has_text |= !line.is_empty();
+                            push_pieces(
+                                &mut result,
+                                text_x,
+                                baseline + line_index as i32 * TABLE_ROW_HEIGHT,
+                                line,
+                                font,
+                            );
+                        }
+                        if !has_text {
+                            push_caret_anchor(
+                                &mut result,
+                                text_x,
+                                baseline,
+                                font,
+                                cell_source.start.min(source.len()),
+                            );
+                        }
+                        cells.push(LaidTableCell {
+                            rect: RectI::new(
+                                cell_x,
+                                row_y,
+                                (grid[index] - left).max(1),
+                                row_height,
+                            ),
+                            source: cell_source,
+                        });
+                    }
+                    row_y += row_height;
+                    row_lines.push(row_y - y);
+                }
+                y = row_y + TABLE_BOTTOM_GAP;
+            }
+            BlockKind::Image => {
+                visual = BlockVisual::Image;
+                let BlockContent::Image { alt, dest } = &block.content else {
+                    y += 8;
+                    continue;
+                };
+                image = crate::image_key(dest, image_dirs, allow_remote)
+                    .and_then(|key| crate::cached_image_key(&key));
+                let (_image_width, image_height) = image
+                    .as_ref()
+                    .map(|bitmap| image_draw_size(bitmap, block_width as i32))
+                    .unwrap_or((0, 0));
+                let alt_width = measurer.measure(alt, pl_theme::body_font_size(), None);
+                result.spans.push(LaidSpan {
+                    x: block_x + 10,
+                    baseline: y + image_height + 18,
+                    width: alt_width,
+                    font_size: pl_theme::body_font_size(),
+                    source: block.source.clone(),
+                    text: alt.clone(),
+                    style: SpanStyle::PLAIN,
+                    color: None,
+                    chars: vec![LaidChar {
+                        x: 0.0,
+                        width: alt_width,
+                        source: block.source.clone(),
+                    }],
+                    math: None,
+                });
+                y += if image.is_some() {
+                    image_height + 30
+                } else {
+                    56
+                };
+            }
+            BlockKind::Math => {
+                let BlockContent::Math { tex } = &block.content else {
+                    y += 8;
+                    continue;
+                };
+                let font = pl_theme::body_font_size() * 1.15;
+                let math = pl_math::layout_display(tex, font, measurer);
+                let ascent = math.ascent.ceil() as i32;
+                let descent = math.descent.ceil() as i32;
+                let baseline = y + ascent + 12;
+                let x = block_x + ((block_width - math.width) * 0.5).max(0.0).round() as i32;
+                result.spans.push(LaidSpan {
+                    x,
+                    baseline,
+                    width: math.width,
+                    font_size: font,
+                    source: block.source.clone(),
+                    text: tex.clone(),
+                    style: SpanStyle::PLAIN,
+                    color: None,
+                    chars: vec![LaidChar {
+                        x: 0.0,
+                        width: math.width,
+                        source: block.source.clone(),
+                    }],
+                    math: Some(math),
+                });
+                push_caret_anchor(
+                    &mut result,
+                    x,
+                    baseline,
+                    font,
+                    block.source.end.min(source.len()),
+                );
+                y += ascent + descent + 24;
+            }
+        }
+
+        result.blocks.push(LaidBlock {
+            y: block_y,
+            height: (y - block_y).max(1),
+            x: block_x,
+            width: table_width.unwrap_or(block_width as i32),
+            visual,
+            grid,
+            row_lines,
+            cells,
+            image,
+            quote_bars,
+            source: block.source.clone(),
+            details_start: block.details_start,
+            details_summary: block.details_summary,
+            details_collapsed: block
+                .details_start
+                .is_some_and(|start| collapsed.contains(&start)),
+        });
+    }
+
+    // CommonMark does not parse blank lines into blocks; the editor lays out only empty paragraphs as visible lines, keeping a caret anchor for paragraph separators.
+    while blank_index < blank_offsets.len() {
+        let blank = blank_offsets[blank_index];
+        if blank.visible {
+            push_empty_line(
+                &mut result,
+                x,
+                &mut y,
+                max_width.max(80.0) as i32,
+                blank,
+                source,
+                measurer,
+            );
+        } else {
+            push_hidden_blank_anchor(&mut result, x, y, blank.offset);
+        }
+        blank_index += 1;
+    }
+
+    result.height = (y - rect.y + 40).max(0);
+    result
+}
+
+/// Images are shown at their original size; they are scaled down proportionally when exceeding the available width or maximum height, never scaled up.
+fn image_draw_size(image: &RgbaImage, available_width: i32) -> (i32, i32) {
+    let natural_width = image.width.max(1) as f32;
+    let natural_height = image.height.max(1) as f32;
+    let scale = (available_width.max(1) as f32 / natural_width)
+        .min(IMAGE_MAX_HEIGHT as f32 / natural_height)
+        .min(1.0);
+    (
+        (natural_width * scale).round().max(1.0) as i32,
+        (natural_height * scale).round().max(1.0) as i32,
+    )
+}
+
+/// Source blank lines: paragraph separators take no visual height; only a trailing empty paragraph line is shown.
+#[derive(Debug, Clone, Copy)]
+struct BlankLine {
+    offset: usize,
+    end: usize,
+    visible: bool,
+}
+
+/// Collect blank lines and distinguish paragraph separators from empty paragraphs. Blank lines inside a block range are expressed by soft wrapping and are not laid out twice.
+fn blank_line_offsets(doc: &RenderDoc, source: &str) -> Vec<BlankLine> {
+    let lines: Vec<&str> = source.split('\n').collect();
+    let mut starts = Vec::with_capacity(lines.len());
+    let mut start = 0usize;
+    for line in &lines {
+        starts.push(start);
+        start += line.len() + 1;
+    }
+    let is_blank_outside_block = |index: usize| {
+        let start = starts[index];
+        lines[index].trim().is_empty()
+            && !doc
+                .blocks
+                .iter()
+                .any(|block| block.source.start <= start && start < block.source.end)
+    };
+
+    let mut result = Vec::new();
+    let mut index = 0usize;
+    while index < lines.len() {
+        if !is_blank_outside_block(index) {
+            index += 1;
+            continue;
+        }
+        let run_start = index;
+        while index < lines.len() && is_blank_outside_block(index) {
+            index += 1;
+        }
+        let count = index - run_start;
+        let followed_by_text = index < lines.len();
+        // Among consecutive blank lines, each pair represents one empty paragraph; any leftover single blank line is just a paragraph separator.
+        let mut visible_count = if followed_by_text {
+            (count - 1) / 2
+        } else {
+            (count / 2).max(1)
+        };
+        // After leaving an empty quote line, the blank line left in the source is the new paragraph holding the caret and must be shown with a placeholder;
+        // otherwise the following paragraph would sit on the same line as the caret. Blank lines between quotes are still separators and stay hidden.
+        if followed_by_text {
+            let after_quote = doc
+                .blocks
+                .iter()
+                .filter(|block| block.source.end <= starts[run_start])
+                .max_by_key(|block| block.source.end)
+                .map(|block| matches!(block.kind, BlockKind::Quote))
+                .unwrap_or(false);
+            let before_quote = doc
+                .blocks
+                .iter()
+                .find(|block| block.source.start >= starts[index])
+                .map(|block| matches!(block.kind, BlockKind::Quote))
+                .unwrap_or(false);
+            if after_quote && !before_quote {
+                visible_count = visible_count.max(1);
+            }
+        }
+        // Visible empty paragraphs fall on the second, fourth, ... line of a run of blank lines: the first blank line is only the
+        // separator of the previous paragraph, and the second blank line after the pair is the start of the new paragraph. If the run has fewer than two lines
+        // (for example an empty paragraph added after leaving a quote), fall back to the original trailing line so there is still a landing spot.
+        let mut visible_lines = vec![false; count];
+        for index_in_visible in 0..visible_count {
+            let line_index =
+                (2 * index_in_visible + 1).min(count - visible_count + index_in_visible);
+            visible_lines[line_index] = true;
+        }
+        for (line_index, &offset) in starts[run_start..index].iter().enumerate() {
+            result.push(BlankLine {
+                offset,
+                end: offset + lines[run_start + line_index].len(),
+                visible: visible_lines[line_index],
+            });
+        }
+    }
+    result
+}
+
+/// Zero-width caret anchor: allows the caret to be placed on blank lines and empty content blocks.
+fn push_caret_anchor(result: &mut DocLayout, x: i32, baseline: i32, font_size: f32, offset: usize) {
+    result.spans.push(LaidSpan {
+        x,
+        baseline,
+        width: 0.0,
+        font_size,
+        source: offset..offset,
+        text: String::new(),
+        style: SpanStyle::PLAIN,
+        color: None,
+        chars: vec![LaidChar {
+            x: 0.0,
+            width: 0.0,
+            source: offset..offset,
+        }],
+        math: None,
+    });
+}
+
+/// A paragraph separator takes no height but still provides a caret anchor for its source offset, so the caret never lands where there is no anchor.
+fn push_hidden_blank_anchor(result: &mut DocLayout, x: i32, y: i32, offset: usize) {
+    push_caret_anchor(
+        result,
+        x,
+        y + pl_theme::wysiwyg_line_height() - TEXT_BASELINE_INSET,
+        pl_theme::body_font_size(),
+        offset,
+    );
+}
+
+/// Append a blank line: the zero-width character provides the caret anchor, and the block provides hit testing and content height.
+fn push_empty_line(
+    result: &mut DocLayout,
+    x: i32,
+    y: &mut i32,
+    width: i32,
+    blank: BlankLine,
+    source: &str,
+    measurer: &mut dyn TextMeasurer,
+) {
+    let baseline = *y + pl_theme::wysiwyg_line_height() - TEXT_BASELINE_INSET;
+    // If a blank line contains real spaces, emit characters so the caret can stop at the end of those spaces.
+    if blank.end > blank.offset {
+        if let Some(text) = source.get(blank.offset..blank.end) {
+            let piece = piece_from_text(text, blank.offset, SpanStyle::PLAIN, measurer);
+            push_pieces(result, x, baseline, &[piece], pl_theme::body_font_size());
+        }
+    }
+    push_caret_anchor(
+        result,
+        x,
+        baseline,
+        pl_theme::body_font_size(),
+        blank.offset,
+    );
+    result.blocks.push(LaidBlock {
+        y: *y,
+        height: pl_theme::wysiwyg_line_height() + 6,
+        x,
+        width,
+        visual: BlockVisual::Text,
+        grid: Vec::new(),
+        row_lines: Vec::new(),
+        cells: Vec::new(),
+        image: None,
+        quote_bars: Vec::new(),
+        source: blank.offset..blank.offset,
+        details_start: None,
+        details_summary: false,
+        details_collapsed: false,
+    });
+    *y += pl_theme::wysiwyg_line_height() + 6;
+}
+
+/// The parser drops trailing spaces from inline spans, but those bytes still belong to the block's source.
+/// Emit matching zero-width styled characters so the caret can land after the spaces (otherwise no character can be hit).
+fn append_trailing_space_pieces(
+    lines: &mut Vec<Vec<Piece>>,
+    block: &pl_markdown::RenderBlock,
+    source: &str,
+    font: f32,
+    measurer: &mut dyn TextMeasurer,
+) {
+    let BlockContent::Inlines(spans) = &block.content else {
+        return;
+    };
+    if spans.is_empty() {
+        return;
+    }
+    let end = block.source.end.min(source.len());
+    let covered = lines
+        .iter()
+        .flatten()
+        .filter_map(|piece| piece.chars.last().map(|ch| ch.source.end))
+        .max()
+        .unwrap_or(block.source.start);
+    if covered >= end {
+        return;
+    }
+    let tail = &source[covered..end];
+    let space_bytes = tail
+        .bytes()
+        .take_while(|byte| *byte == b' ' || *byte == b'\t')
+        .count();
+    if space_bytes == 0 {
+        return;
+    }
+    let Some(last_line) = lines.last_mut() else {
+        return;
+    };
+    let mut chars = Vec::new();
+    for (index, ch) in tail[..space_bytes].char_indices() {
+        let text = ch.to_string();
+        chars.push(StyledChar {
+            text,
+            source: covered + index..covered + index + ch.len_utf8(),
+            width: measurer.measure(&ch.to_string(), font, None),
+            style: SpanStyle::PLAIN,
+            color: None,
+            math: None,
+        });
+    }
+    last_line.extend(group_chars(&chars));
+}
+
+fn inlines(
+    block: &pl_markdown::RenderBlock,
+    source: &str,
+    max_width: f32,
+    font: f32,
+    measurer: &mut dyn TextMeasurer,
+) -> Vec<Vec<Piece>> {
+    let mut lines = match &block.content {
+        BlockContent::Inlines(spans) => wrap_spans(spans, source, max_width, font, measurer),
+        BlockContent::Code { lang, lines } => {
+            let mut text = if lang.is_empty() {
+                String::new()
+            } else {
+                format!("{lang}\n")
+            };
+            for line in lines {
+                text.push_str(line);
+                text.push('\n');
+            }
+            let span = InlineSpan {
+                text,
+                style: SpanStyle {
+                    code: true,
+                    ..SpanStyle::PLAIN
+                },
+                source: block.source.clone(),
+                emoji: false,
+            };
+            wrap_spans(&[span], source, max_width, font, measurer)
+        }
+        _ => Vec::new(),
+    };
+    append_trailing_space_pieces(&mut lines, block, source, font, measurer);
+    // A soft wrap immediately followed by a blank line at the end of a block is only a paragraph separator and takes no visual line; empty paragraphs are handled by blank-line layout.
+    if matches!(&block.content, BlockContent::Inlines(_))
+        && source
+            .get(block.source.end..)
+            .map_or(false, |rest| rest.starts_with('\n'))
+        && ends_with_empty_line(&lines)
+    {
+        lines.pop();
+    }
+    lines
+}
+
+fn code_pieces(
+    block: &pl_markdown::RenderBlock,
+    source: &str,
+    measurer: &mut dyn TextMeasurer,
+) -> Vec<Vec<Piece>> {
+    let BlockContent::Code { lang, lines } = &block.content else {
+        return Vec::new();
+    };
+    let style = SpanStyle {
+        code: true,
+        ..SpanStyle::PLAIN
+    };
+    let mut result = Vec::new();
+    if !lang.is_empty() {
+        let offset = block.source.start + locate_text(source, &block.source, lang);
+        result.push(vec![piece_from_text(lang, offset, style, measurer)]);
+    }
+    // Highlight the whole block at once so multi-line strings and block comments can carry their lexical state across lines.
+    let tokens = highlight(&lines.join("\n"), lang);
+    let mut line_start = 0;
+    for line in lines {
+        let offset = block.source.start + locate_text(source, &block.source, line);
+        let colors = colors_for_line(&tokens, line_start, line.len());
+        result.push(pieces_from_text(line, offset, style, measurer, &colors));
+        line_start += line.len() + 1;
+    }
+    result
+}
+
+fn piece_from_text(
+    text: &str,
+    offset: usize,
+    style: SpanStyle,
+    measurer: &mut dyn TextMeasurer,
+) -> Piece {
+    pieces_from_text(text, offset, style, measurer, &[])
+        .into_iter()
+        .next()
+        .unwrap_or(Piece {
+            text: String::new(),
+            style,
+            source: offset..offset,
+            width: 0.0,
+            color: None,
+            chars: Vec::new(),
+            math: None,
+        })
+}
+
+/// Split consecutive characters where the color changes; adjacent characters of the same token are merged into one text draw command.
+fn pieces_from_text(
+    text: &str,
+    offset: usize,
+    style: SpanStyle,
+    measurer: &mut dyn TextMeasurer,
+    colors: &[Option<Color>],
+) -> Vec<Piece> {
+    let mut result = Vec::new();
+    let mut piece: Option<Piece> = None;
+    for (index, ch) in text.char_indices() {
+        let color = colors.get(index).copied().flatten();
+        if piece
+            .as_ref()
+            .map_or(false, |existing| existing.color != color)
+        {
+            if let Some(finished) = piece.take() {
+                result.push(finished);
+            }
+        }
+        let character = StyledChar {
+            text: ch.to_string(),
+            source: offset + index..offset + index + ch.len_utf8(),
+            width: measurer.measure(&ch.to_string(), pl_theme::body_font_size(), None),
+            style,
+            color,
+            math: None,
+        };
+        if let Some(existing) = piece.as_mut() {
+            existing.push(&character);
+        } else {
+            piece = Some(Piece::from_char(&character));
+        }
+    }
+    if let Some(finished) = piece {
+        result.push(finished);
+    }
+    result
+}
+
+fn wrap_spans(
+    spans: &[InlineSpan],
+    source: &str,
+    max_width: f32,
+    font: f32,
+    measurer: &mut dyn TextMeasurer,
+) -> Vec<Vec<Piece>> {
+    let mut paragraphs: Vec<Vec<StyledChar>> = vec![Vec::new()];
+    for span in spans {
+        if span.style.math {
+            let math = pl_math::layout(&span.text, font, measurer);
+            let width = math.width;
+            paragraphs
+                .last_mut()
+                .expect("paragraph exists")
+                .push(StyledChar {
+                    text: span.text.clone(),
+                    source: span.source.clone(),
+                    width,
+                    style: span.style,
+                    color: None,
+                    math: Some(math),
+                });
+            continue;
+        }
+        let base = if span.emoji {
+            span.source.start
+        } else {
+            span.source.start + locate_text(source, &span.source, &span.text)
+        };
+        for (index, character) in span.text.char_indices() {
+            if character == '\n' || character == '\r' {
+                paragraphs.push(Vec::new());
+                continue;
+            }
+            let text = character.to_string();
+            let width = measurer.measure(&text, effective_font_size(font, span.style), None);
+            let char_source = if span.emoji {
+                if index == 0 {
+                    span.source.clone()
+                } else {
+                    span.source.end..span.source.end
+                }
+            } else {
+                base + index..base + index + character.len_utf8()
+            };
+            let color = span
+                .style
+                .color
+                .map(|color| Color::new(color.r, color.g, color.b, color.a));
+            paragraphs
+                .last_mut()
+                .expect("paragraph exists")
+                .push(StyledChar {
+                    text,
+                    source: char_source,
+                    width,
+                    style: span.style,
+                    color,
+                    math: None,
+                });
+        }
+    }
+
+    let mut lines = Vec::new();
+    for paragraph in paragraphs {
+        let mut current = paragraph;
+        loop {
+            let width: f32 = current.iter().map(|character| character.width).sum();
+            if width <= max_width || current.len() <= 1 {
+                lines.push(group_chars(&current));
+                break;
+            }
+            let split = split_index(&current, max_width);
+            let tail = current.split_off(split);
+            lines.push(group_chars(&current));
+            current = tail;
+        }
+    }
+    lines
+}
+
+fn group_chars(chars: &[StyledChar]) -> Vec<Piece> {
+    let mut pieces: Vec<Piece> = Vec::new();
+    for character in chars {
+        let append = pieces.last().map_or(false, |piece| {
+            piece.math.is_none()
+                && piece.style == character.style
+                && piece.color == character.color
+                && piece.source.end == character.source.start
+        });
+        if append {
+            pieces.last_mut().expect("piece exists").push(character);
+        } else {
+            pieces.push(Piece::from_char(character));
+        }
+    }
+    pieces
+}
+
+fn split_index(chars: &[StyledChar], max_width: f32) -> usize {
+    let mut width = 0.0f32;
+    let mut last_fit_break = 0usize;
+    for (index, character) in chars.iter().enumerate() {
+        if width + character.width > max_width {
+            break;
+        }
+        width += character.width;
+        if is_break_after(&character.text) {
+            last_fit_break = index + 1;
+        }
+    }
+    if last_fit_break > 0 {
+        return last_fit_break;
+    }
+
+    let mut width = 0.0f32;
+    let mut fit = 0usize;
+    for (index, character) in chars.iter().enumerate() {
+        if width + character.width > max_width {
+            break;
+        }
+        width += character.width;
+        fit = index + 1;
+    }
+    fit.clamp(1, chars.len().saturating_sub(1)).max(1)
+}
+
+fn is_break_after(text: &str) -> bool {
+    text.chars().next().map_or(false, |character| {
+        character.is_whitespace()
+            || matches!(
+                character as u32,
+                0x2014..=0x2015 | 0x3000..=0x303f | 0x3400..=0x9fff | 0xf900..=0xfaff | 0xff00..=0xffef
+            )
+    })
+}
+
+fn push_pieces(result: &mut DocLayout, x: i32, baseline: i32, pieces: &[Piece], base_font: f32) {
+    let mut advance = 0.0f32;
+    for piece in pieces {
+        let mut char_x = 0.0f32;
+        let mut chars = Vec::with_capacity(piece.chars.len());
+        for character in &piece.chars {
+            chars.push(LaidChar {
+                x: char_x,
+                width: character.width,
+                source: character.source.clone(),
+            });
+            char_x += character.width;
+        }
+        result.spans.push(LaidSpan {
+            x: x + advance.round() as i32,
+            baseline: baseline + style_baseline_offset(piece.style, base_font),
+            width: piece.width,
+            font_size: effective_font_size(base_font, piece.style),
+            source: piece.source.clone(),
+            text: piece.text.clone(),
+            style: piece.style,
+            color: piece.color,
+            chars,
+            math: piece.math.clone(),
+        });
+        advance += piece.width;
+    }
+}
+
+fn effective_font_size(base: f32, style: SpanStyle) -> f32 {
+    let mut size = if style.sub || style.sup {
+        base * 0.72
+    } else {
+        base
+    };
+    if style.bold {
+        size += 0.5;
+    }
+    size
+}
+
+/// Offsets of HTML subscript and superscript relative to the normal baseline: subscripts sink, superscripts rise.
+fn style_baseline_offset(style: SpanStyle, base: f32) -> i32 {
+    if style.sub {
+        (base * 0.22).round() as i32
+    } else if style.sup {
+        -(base * 0.30).round() as i32
+    } else {
+        0
+    }
+}
+
+fn style_color(style: SpanStyle) -> Color {
+    if let Some(color) = style.color {
+        Color::new(color.r, color.g, color.b, color.a)
+    } else if style.link {
+        pl_theme::LINK
+    } else if style.code {
+        pl_theme::CODE
+    } else if style.bold {
+        pl_theme::TEXT
+    } else {
+        pl_theme::TEXT_SECONDARY
+    }
+}
+
+/// Draw backgrounds over positioned glyphs for a source byte range; selection and search hits share the same geometry.
+fn highlight_ranges(
+    frame: &mut Frame,
+    layout: &DocLayout,
+    ranges: &[(usize, usize)],
+    color: Color,
+    y_offset: i32,
+    visible_top: i32,
+    visible_bottom: i32,
+) {
+    let source_len = layout
+        .spans
+        .iter()
+        .map(|span| span.source.end)
+        .chain(layout.blocks.iter().map(|block| block.source.end))
+        .max()
+        .unwrap_or(0);
+    for span in &layout.spans {
+        let baseline = span.baseline + y_offset;
+        if baseline < visible_top || baseline > visible_bottom {
+            continue;
+        }
+        let bounds = CaretBounds::new(span.font_size);
+        if span.width <= 0.0 {
+            // A blank line is a zero-width anchor: when the range covers that offset, draw a space-wide background so the selection is visible.
+            let width = (span.font_size * 0.5).round().max(4.0) as i32;
+            for character in &span.chars {
+                if character.source.start != character.source.end {
+                    continue;
+                }
+                let offset = character.source.start;
+                let covered = ranges.iter().any(|&(start, end)| {
+                    end > start
+                        && start <= offset
+                        && (offset < end || (offset == source_len && offset == end))
+                });
+                if !covered {
+                    continue;
+                }
+                frame.rect(
+                    RectI::new(
+                        span.x + character.x.round() as i32,
+                        baseline + bounds.top - pl_theme::SELECTION_PADDING_Y,
+                        width,
+                        bounds.height() + pl_theme::SELECTION_PADDING_Y * 2,
+                    ),
+                    color,
+                );
+            }
+            continue;
+        }
+        if span.text.is_empty() {
+            continue;
+        }
+        for character in &span.chars {
+            if character.width <= 0.0 || character.source.start >= character.source.end {
+                continue;
+            }
+            for &(start, end) in ranges {
+                let from = character.source.start.max(start);
+                let to = character.source.end.min(end);
+                if from >= to {
+                    continue;
+                }
+                let char_len = (character.source.end - character.source.start) as f32;
+                let char_x = span.x + character.x.round() as i32;
+                let char_end = span.x + (character.x + character.width).round() as i32;
+                let x1 = char_x
+                    + (((from - character.source.start) as f32 / char_len)
+                        * (char_end - char_x) as f32)
+                        .round() as i32;
+                let x2 = char_x
+                    + (((to - character.source.start) as f32 / char_len)
+                        * (char_end - char_x) as f32)
+                        .round() as i32;
+                frame.rect(
+                    RectI::new(
+                        x1,
+                        baseline + bounds.top - pl_theme::SELECTION_PADDING_Y,
+                        (x2 - x1).max(1),
+                        bounds.height() + pl_theme::SELECTION_PADDING_Y * 2,
+                    ),
+                    color,
+                );
+            }
+        }
+    }
+}
+
+/// Draw task-list checkboxes: reuse the icon system's high-resolution rasterization to avoid jagged edges from hard-edged primitives.
+fn draw_checkbox(frame: &mut Frame, checkbox: LaidCheckbox) {
+    let rect = checkbox.rect;
+    let (icon, color) = if checkbox.checked {
+        (pl_ui::icons::Icon::TaskChecked, pl_theme::TASK_CHECKED)
+    } else {
+        (pl_ui::icons::Icon::TaskUnchecked, pl_theme::TASK_BORDER)
+    };
+    pl_ui::icons::draw(frame, icon, rect.x, rect.y, rect.width, color);
+}
+
+/// Merge adjacent blockquote bars: join them into one only when they belong to the same quote container and the blocks touch end-to-start.
+fn quote_bar_segments(layout: &DocLayout, y_offset: i32) -> Vec<(i32, i32, i32)> {
+    let mut segments: Vec<(i32, i32, i32)> = Vec::new();
+    let mut active: HashMap<usize, usize> = HashMap::new();
+    let mut previous: Option<&LaidBlock> = None;
+    for block in &layout.blocks {
+        let top = block.y + y_offset;
+        let bottom = top + block.height;
+        let adjacent = previous
+            .map(|last| last.y + last.height == block.y)
+            .unwrap_or(false);
+        let mut current_groups = Vec::new();
+        for (level, bar) in block.quote_bars.iter().enumerate() {
+            let connects = adjacent
+                && previous
+                    .and_then(|last| last.quote_bars.get(level))
+                    .map(|last| last.group == bar.group)
+                    .unwrap_or(false);
+            if connects {
+                if let Some(&index) = active.get(&bar.group) {
+                    segments[index].2 = segments[index].2.max(bottom);
+                } else {
+                    active.insert(bar.group, segments.len());
+                    segments.push((bar.x, top, bottom));
+                }
+            } else {
+                active.insert(bar.group, segments.len());
+                segments.push((bar.x, top, bottom));
+            }
+            current_groups.push(bar.group);
+        }
+        active.retain(|group, _| current_groups.contains(group));
+        previous = Some(block);
+    }
+    segments
+        .into_iter()
+        .map(|(x, top, bottom)| (x, top + QUOTE_BAR_INSET, bottom - QUOTE_BAR_INSET))
+        .collect()
+}
+
+/// Draw the document into a Frame using the unscrolled layout. `y_offset` is the vertical translation caused by scrolling;
+/// Blocks and spans outside the viewport produce no draw commands, avoiding full re-shaping of long documents every frame.
+pub fn draw(
+    frame: &mut Frame,
+    layout: &DocLayout,
+    rect: RectI,
+    y_offset: i32,
+    cursor: Option<usize>,
+    preedit: &str,
+    selection: Option<(usize, usize)>,
+    search_matches: &[(usize, usize)],
+) {
+    let visible_top = rect.y - 40;
+    let visible_bottom = rect.bottom() + 40;
+    for &(bar_x, top, bottom) in &quote_bar_segments(layout, y_offset) {
+        if bottom < visible_top || top > visible_bottom {
+            continue;
+        }
+        frame.line(bar_x, top, bar_x, bottom, 2, pl_theme::QUOTE);
+    }
+    for block in &layout.blocks {
+        let block_y = block.y + y_offset;
+        if block_y + block.height < visible_top || block_y > visible_bottom {
+            continue;
+        }
+        let width = block.width.max(80);
+        if block.details_summary {
+            let glyph = if block.details_collapsed {
+                "▸"
+            } else {
+                "▾"
+            };
+            frame.text_styled(
+                block.x - DETAILS_INDENT + 2,
+                block_y + pl_theme::wysiwyg_line_height() - TEXT_BASELINE_INSET,
+                glyph,
+                pl_theme::body_font_size(),
+                pl_theme::TEXT_MUTED,
+                None,
+                false,
+                false,
+            );
+        }
+        match block.visual {
+            BlockVisual::Code => {
+                frame.round_rect(
+                    RectI::new(block.x, block_y, width, block.height),
+                    4,
+                    pl_theme::CODE_BLOCK_BG,
+                );
+            }
+            BlockVisual::Quote => {}
+            BlockVisual::Rule => {
+                frame.line(
+                    block.x,
+                    block_y + 10,
+                    block.x + width,
+                    block_y + 10,
+                    1,
+                    pl_theme::BORDER,
+                );
+            }
+            BlockVisual::Table => {
+                let table_height = block
+                    .row_lines
+                    .last()
+                    .copied()
+                    .unwrap_or(block.height - TABLE_BOTTOM_GAP);
+                frame.rect(
+                    RectI::new(block.x, block_y, width, table_height),
+                    pl_theme::CODE_BLOCK_BG,
+                );
+                let mut left = block.x;
+                for boundary in block.grid.iter().map(|boundary| block.x + *boundary) {
+                    frame.line(
+                        left,
+                        block_y,
+                        left,
+                        block_y + table_height,
+                        1,
+                        pl_theme::TABLE_GRID,
+                    );
+                    left = boundary;
+                }
+                frame.line(
+                    left,
+                    block_y,
+                    left,
+                    block_y + table_height,
+                    1,
+                    pl_theme::TABLE_GRID,
+                );
+                for offset in &block.row_lines {
+                    let line_y = block_y + *offset;
+                    frame.line(
+                        block.x,
+                        line_y,
+                        block.x + width,
+                        line_y,
+                        1,
+                        pl_theme::TABLE_GRID,
+                    );
+                }
+            }
+            BlockVisual::Image => {
+                if let Some(image) = &block.image {
+                    let (image_width, image_height) = image_draw_size(image, width);
+                    frame.round_rect(
+                        RectI::new(block.x, block_y, image_width + 8, image_height + 8),
+                        4,
+                        pl_theme::IMAGE_PLACEHOLDER,
+                    );
+                    frame.image_scaled(
+                        block.x + 4,
+                        block_y + 4,
+                        image_width,
+                        image_height,
+                        Arc::clone(image),
+                    );
+                } else {
+                    frame.round_rect(
+                        RectI::new(block.x, block_y, width.min(rect.width), 56),
+                        4,
+                        pl_theme::IMAGE_PLACEHOLDER,
+                    );
+                }
+            }
+            BlockVisual::Text => {}
+        }
+    }
+
+    // Draw HTML inline backgrounds before the selection so selecting text does not hide the highlight background.
+    for span in &layout.spans {
+        let Some(background) = span.style.background else {
+            continue;
+        };
+        let baseline = span.baseline + y_offset;
+        if span.text.is_empty() || baseline < visible_top || baseline > visible_bottom {
+            continue;
+        }
+        let top = baseline - (span.font_size * 0.86).round() as i32;
+        let height = (span.font_size * 1.12).round().max(1.0) as i32;
+        frame.rect(
+            RectI::new(span.x, top, span.width.round().max(1.0) as i32, height),
+            Color::new(background.r, background.g, background.b, background.a),
+        );
+    }
+
+    // As in the source view: draw the hit background first, then overlay the current selection to highlight the jump target.
+    highlight_ranges(
+        frame,
+        layout,
+        search_matches,
+        pl_theme::SEARCH_HIGHLIGHT,
+        y_offset,
+        visible_top,
+        visible_bottom,
+    );
+    if let Some((start, end)) = selection {
+        highlight_ranges(
+            frame,
+            layout,
+            &[(start, end)],
+            pl_theme::SELECTION_DIM,
+            y_offset,
+            visible_top,
+            visible_bottom,
+        );
+    }
+
+    for checkbox in &layout.checkboxes {
+        let mut shifted = *checkbox;
+        shifted.rect.y += y_offset;
+        if shifted.rect.bottom() < visible_top || shifted.rect.y > visible_bottom {
+            continue;
+        }
+        draw_checkbox(frame, shifted);
+    }
+
+    for span in &layout.spans {
+        let baseline = span.baseline + y_offset;
+        if baseline < visible_top || baseline > visible_bottom {
+            continue;
+        }
+        let color = span.color.unwrap_or_else(|| style_color(span.style));
+        if let Some(math) = &span.math {
+            for glyph in &math.glyphs {
+                frame.math_text(
+                    span.x + glyph.x.round() as i32,
+                    baseline + glyph.baseline.round() as i32,
+                    glyph.text.clone(),
+                    glyph.font_size,
+                    color,
+                    glyph.italic,
+                );
+            }
+            for stroke in &math.strokes {
+                frame.smooth_line(
+                    span.x as f32 + stroke.x0,
+                    baseline as f32 + stroke.y0,
+                    span.x as f32 + stroke.x1,
+                    baseline as f32 + stroke.y1,
+                    stroke.thickness,
+                    color,
+                );
+            }
+            for rule in &math.rules {
+                frame.rect(
+                    RectI::new(
+                        span.x + rule.x.round() as i32,
+                        baseline + rule.y.round() as i32,
+                        (rule.w.round() as i32).max(1),
+                        (rule.h.round() as i32).max(1),
+                    ),
+                    color,
+                );
+            }
+            continue;
+        }
+        if span.text.is_empty() {
+            continue;
+        }
+        frame.text_styled(
+            span.x,
+            baseline,
+            span.text.clone(),
+            span.font_size,
+            color,
+            None,
+            span.style.bold,
+            span.style.italic,
+        );
+        if span.style.strike {
+            frame.line(
+                span.x,
+                baseline - 4,
+                span.x + span.width as i32,
+                baseline - 4,
+                1,
+                pl_theme::TEXT_MUTED,
+            );
+        }
+    }
+
+    if let Some(offset) = cursor {
+        if let Some(point) = offset_to_point(layout, offset) {
+            let baseline = point.baseline + y_offset;
+            if !preedit.is_empty() {
+                frame.text(
+                    point.x,
+                    baseline,
+                    preedit.to_owned(),
+                    point.font_size,
+                    pl_theme::ACCENT,
+                    None,
+                );
+            }
+            let bounds = CaretBounds::new(point.font_size);
+            let caret_top = baseline + bounds.top;
+            frame.line(
+                point.x,
+                caret_top,
+                point.x,
+                baseline + bounds.bottom,
+                1,
+                pl_theme::CURSOR,
+            );
+            frame.set_ime_cursor(RectI::new(point.x, caret_top, 1, bounds.height()));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LineHitBounds {
+    baseline: i32,
+    top: i32,
+    bottom: i32,
+    left: i32,
+    right: i32,
+    start: usize,
+    end: usize,
+}
+
+/// Merge spans of the same visual line, providing clamping bounds for clicks beyond the end or start of a line.
+fn line_hit_bounds(layout: &DocLayout) -> Vec<LineHitBounds> {
+    let mut lines: Vec<LineHitBounds> = Vec::new();
+    for span in &layout.spans {
+        if span.width <= 0.0 || span.text.is_empty() {
+            continue;
+        }
+        let bounds = CaretBounds::new(span.font_size);
+        let right = span
+            .chars
+            .last()
+            .map(|character| span.x + (character.x + character.width).round() as i32)
+            .unwrap_or(span.x);
+        let line = if let Some(line) = lines.iter_mut().find(|line| line.baseline == span.baseline)
+        {
+            line
+        } else {
+            lines.push(LineHitBounds {
+                baseline: span.baseline,
+                top: i32::MAX,
+                bottom: i32::MIN,
+                left: span.x,
+                right: span.x,
+                start: usize::MAX,
+                end: 0,
+            });
+            lines.last_mut().expect("line pushed")
+        };
+        line.top = line.top.min(span.baseline + bounds.top - 1);
+        line.bottom = line.bottom.max(span.baseline + bounds.bottom + 1);
+        line.left = line.left.min(span.x);
+        line.right = line.right.max(right);
+        for character in &span.chars {
+            if character.width <= 0.0 {
+                continue;
+            }
+            line.start = line.start.min(character.source.start);
+            line.end = line.end.max(character.source.end);
+        }
+    }
+    lines
+}
+
+/// Map clicks inside a table cell (including whitespace outside the text) to that cell's source offset.
+fn table_cell_hit_offset(
+    layout: &DocLayout,
+    source: &str,
+    cell: &LaidTableCell,
+    point: (i32, i32),
+) -> Option<usize> {
+    let spans: Vec<&LaidSpan> = layout
+        .spans
+        .iter()
+        .filter(|span| {
+            span.x >= cell.rect.x
+                && span.x <= cell.rect.right()
+                && span.baseline >= cell.rect.y
+                && span.baseline <= cell.rect.bottom()
+        })
+        .collect();
+    if spans.is_empty() {
+        return Some(cell.source.start.min(source.len()));
+    }
+    let mut baselines: Vec<i32> = spans.iter().map(|span| span.baseline).collect();
+    baselines.sort_unstable();
+    baselines.dedup();
+    let baseline = baselines
+        .into_iter()
+        .min_by_key(|baseline| (point.1 - *baseline).abs())
+        .expect("at least one baseline");
+    let line: Vec<&LaidSpan> = spans
+        .into_iter()
+        .filter(|span| span.baseline == baseline)
+        .collect();
+    let mut left = cell.rect.x + TABLE_CELL_PADDING;
+    let mut right = left;
+    let mut start = usize::MAX;
+    let mut end = 0usize;
+    for span in &line {
+        left = left.min(span.x);
+        let span_right = span
+            .chars
+            .last()
+            .map(|character| span.x + (character.x + character.width).round() as i32)
+            .unwrap_or(span.x);
+        right = right.max(span_right);
+        for character in &span.chars {
+            if character.width <= 0.0 {
+                continue;
+            }
+            start = start.min(character.source.start);
+            end = end.max(character.source.end);
+        }
+    }
+    if start == usize::MAX {
+        return Some(cell.source.start.min(source.len()));
+    }
+    if point.0 <= left {
+        return Some(start.min(source.len()));
+    }
+    if point.0 >= right {
+        return Some(end.min(source.len()));
+    }
+    for span in line {
+        for character in &span.chars {
+            if character.width <= 0.0 {
+                continue;
+            }
+            let x1 = span.x + character.x.round() as i32;
+            let x2 = span.x + (character.x + character.width).round() as i32;
+            if point.0 < x1 || point.0 > x2 {
+                continue;
+            }
+            let ratio = ((point.0 - x1) as f32 / (x2 - x1).max(1) as f32).clamp(0.0, 1.0);
+            let mut offset = character.source.start
+                + ((character.source.end - character.source.start) as f32 * ratio).round() as usize;
+            while offset > character.source.start && !source.is_char_boundary(offset) {
+                offset -= 1;
+            }
+            return Some(offset.min(source.len()));
+        }
+    }
+    Some(end.min(source.len()))
+}
+
+/// Map click coordinates to a source byte offset, locating the character boundary by the character position within the span.
+pub fn hit_to_offset(layout: &DocLayout, source: &str, point: (i32, i32)) -> Option<usize> {
+    for block in &layout.blocks {
+        if block.visual != BlockVisual::Table {
+            continue;
+        }
+        for cell in &block.cells {
+            if point.0 >= cell.rect.x
+                && point.0 < cell.rect.right()
+                && point.1 >= cell.rect.y
+                && point.1 < cell.rect.bottom()
+            {
+                return table_cell_hit_offset(layout, source, cell, point);
+            }
+        }
+    }
+    if let Some(line) = line_hit_bounds(layout)
+        .into_iter()
+        .find(|line| point.1 >= line.top && point.1 <= line.bottom)
+    {
+        if point.0 <= line.left {
+            return Some(line.start.min(source.len()));
+        }
+        if point.0 >= line.right {
+            return Some(line.end.min(source.len()));
+        }
+        for span in &layout.spans {
+            if span.baseline != line.baseline || span.width <= 0.0 || span.text.is_empty() {
+                continue;
+            }
+            for character in &span.chars {
+                if character.width <= 0.0 {
+                    continue;
+                }
+                let x1 = span.x + character.x.round() as i32;
+                let x2 = span.x + (character.x + character.width).round() as i32;
+                if point.0 < x1 || point.0 > x2 {
+                    continue;
+                }
+                let ratio = ((point.0 - x1) as f32 / (x2 - x1).max(1) as f32).clamp(0.0, 1.0);
+                let mut offset = character.source.start
+                    + ((character.source.end - character.source.start) as f32 * ratio).round()
+                        as usize;
+                while offset > character.source.start && !source.is_char_boundary(offset) {
+                    offset -= 1;
+                }
+                return Some(offset.min(source.len()));
+            }
+        }
+    }
+    // An empty quote line has only a zero-width anchor and no hittable text line; hitting its dedicated region maps to just after `> `.
+    layout
+        .empty_line_hits
+        .iter()
+        .find(|hit| point.1 >= hit.y && point.1 < hit.y + hit.height)
+        .map(|hit| hit.offset)
+        .or_else(|| {
+            layout
+                .blocks
+                .iter()
+                .find(|block| point.1 < block.y + block.height)
+                .map(|block| block.source.end)
+        })
+        .or_else(|| layout.blocks.last().map(|block| block.source.end))
+}
+
+/// Map a source byte offset to a draw position and font size, used for the caret and pre-edit text.
+pub fn offset_to_point(layout: &DocLayout, offset: usize) -> Option<CaretPoint> {
+    let mut fallback = None;
+    let mut anchor = None;
+    for span in &layout.spans {
+        for character in &span.chars {
+            if character.source.start <= offset && offset <= character.source.end {
+                if character.source.start == character.source.end {
+                    // Zero-width caret anchors can overlap at the same point: the block-end anchor and the following empty paragraph's anchor.
+                    // The anchor later in layout order represents the later paragraph and should be hit first,
+                    // otherwise the caret would stop at the list text's indentation after leaving a list.
+                    anchor = Some(CaretPoint {
+                        x: span.x + (character.x + character.width).round() as i32,
+                        baseline: span.baseline,
+                        font_size: span.font_size,
+                    });
+                } else {
+                    let char_len = character.source.end - character.source.start;
+                    let advance = (offset - character.source.start) as f32 / char_len as f32
+                        * character.width;
+                    return Some(CaretPoint {
+                        x: span.x + (character.x + advance).round() as i32,
+                        baseline: span.baseline,
+                        font_size: span.font_size,
+                    });
+                }
+            }
+            if character.source.end < offset {
+                fallback = Some(CaretPoint {
+                    x: span.x + (character.x + character.width).round() as i32,
+                    baseline: span.baseline,
+                    font_size: span.font_size,
+                });
+            }
+        }
+    }
+    anchor.or(fallback).or_else(|| {
+        layout.blocks.first().map(|block| CaretPoint {
+            x: block.x,
+            baseline: block.y + 16,
+            font_size: pl_theme::body_font_size(),
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rr_frame::DrawCommand;
+
+    #[test]
+    fn emoji_piece_maps_back_to_shortcode_source() {
+        let source = "Hi :smile:!";
+        let doc = pl_markdown::parse(source);
+        let BlockContent::Inlines(spans) = &doc.blocks[0].content else {
+            panic!("inline spans expected");
+        };
+        let lines = wrap_spans(spans, source, 400.0, 16.0, &mut rr_text::ApproxMeasurer);
+        let piece = lines
+            .iter()
+            .flatten()
+            .find(|piece| piece.text.contains('😄'))
+            .expect("emoji piece");
+        let shortcode = source.find(":smile:").expect("shortcode");
+        assert!(piece
+            .chars
+            .iter()
+            .any(|character| character.source == (shortcode..shortcode + 7)));
+    }
+
+    #[test]
+    fn table_geometry_uses_only_real_columns() {
+        let source = "| A | B |\n| - | - |\n| 1 | 2 |\n";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let block = laid
+            .blocks
+            .iter()
+            .find(|block| block.visual == BlockVisual::Table)
+            .expect("table block");
+        assert_eq!(block.grid.len(), 2);
+        assert_eq!(block.width, *block.grid.last().unwrap());
+        assert!(block.width < 600);
+        assert_eq!(
+            block.row_lines,
+            vec![0, TABLE_ROW_HEIGHT, TABLE_ROW_HEIGHT * 2]
+        );
+
+        let mut frame = Frame::new();
+        draw(
+            &mut frame,
+            &laid,
+            RectI::new(0, 0, 600, 400),
+            0,
+            None,
+            "",
+            None,
+            &[],
+        );
+        let right = block.x + block.width;
+        let lines: Vec<(i32, i32)> = frame
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                DrawCommand::Line { x0, x1, .. } => Some((*x0, *x1)),
+                _ => None,
+            })
+            .collect();
+        assert!(lines.iter().all(|(x0, x1)| *x0 <= right && *x1 <= right));
+        assert!(lines.iter().any(|(_, x1)| *x1 == right));
+    }
+
+    #[test]
+    fn empty_line_selection_draws_visible_rect() {
+        let source = "first\n\n\n\nsecond\n";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        // The visible empty paragraph falls on the second line of a run of blank lines, not the last one.
+        let blank = source.find("\n\n\n\n").expect("blank run") + 2;
+        assert!(laid
+            .blocks
+            .iter()
+            .any(|block| block.source == (blank..blank)));
+        let anchor = laid
+            .spans
+            .iter()
+            .find(|span| {
+                span.source == (blank..blank)
+                    && span
+                        .chars
+                        .iter()
+                        .any(|character| character.source == (blank..blank))
+            })
+            .expect("empty line anchor");
+
+        let mut frame = Frame::new();
+        draw(
+            &mut frame,
+            &laid,
+            RectI::new(0, 0, 600, 400),
+            0,
+            None,
+            "",
+            Some((blank, blank + 1)),
+            &[],
+        );
+        let selection_rects: Vec<_> = frame
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                DrawCommand::FillRect { rect, color } if *color == pl_theme::SELECTION_DIM => {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .collect();
+        let bounds = CaretBounds::new(anchor.font_size);
+        assert!(selection_rects.iter().any(|rect| {
+            rect.x == anchor.x
+                && rect.width >= 4
+                && rect.y == anchor.baseline + bounds.top - pl_theme::SELECTION_PADDING_Y
+        }));
+    }
+
+    #[test]
+    fn trailing_empty_line_selection_draws_visible_rect() {
+        let source = "first\n\n";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let blank = source.len();
+        let anchor = laid
+            .spans
+            .iter()
+            .find(|span| {
+                span.source == (blank..blank)
+                    && span
+                        .chars
+                        .iter()
+                        .any(|character| character.source == (blank..blank))
+            })
+            .expect("trailing empty line anchor");
+
+        let mut frame = Frame::new();
+        draw(
+            &mut frame,
+            &laid,
+            RectI::new(0, 0, 600, 400),
+            0,
+            None,
+            "",
+            Some((blank - 1, blank)),
+            &[],
+        );
+        let selection_rects: Vec<_> = frame
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                DrawCommand::FillRect { rect, color } if *color == pl_theme::SELECTION_DIM => {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .collect();
+        let bounds = CaretBounds::new(anchor.font_size);
+        assert!(selection_rects.iter().any(|rect| {
+            rect.x == anchor.x
+                && rect.width >= 4
+                && rect.y == anchor.baseline + bounds.top - pl_theme::SELECTION_PADDING_Y
+        }));
+    }
+
+    #[test]
+    fn wrapped_table_cell_expands_its_row() {
+        let source = concat!(
+            "| Col A | Col B |\n",
+            "| - | - |\n",
+            "| 1 | This is a sufficiently long table cell content string used to trigger automatic wrapping and make this row taller |\n",
+        );
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 260, 800), 0, &mut measurer);
+        let block = laid
+            .blocks
+            .iter()
+            .find(|block| block.visual == BlockVisual::Table)
+            .expect("table block");
+        assert_eq!(block.row_lines.len(), 3);
+        assert!(block.row_lines[2] - block.row_lines[1] > TABLE_ROW_HEIGHT);
+        assert!(laid
+            .spans
+            .iter()
+            .any(|span| span.baseline >= block.y + TABLE_ROW_HEIGHT * 2));
+    }
+
+    #[test]
+    fn clicking_table_cell_blank_area_keeps_caret_in_cell() {
+        let source = "| A | B |\n| - | - |\n| 1 | 2 |\n\nfollowing paragraph\n";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let table = laid
+            .blocks
+            .iter()
+            .find(|block| block.visual == BlockVisual::Table)
+            .expect("table block");
+        let one = source.find('1').expect("cell text");
+        let cell = table
+            .cells
+            .iter()
+            .find(|cell| cell.source.start <= one && one < cell.source.end)
+            .expect("cell containing 1");
+
+        for point in [
+            (cell.rect.right() - 1, cell.rect.y + TABLE_ROW_HEIGHT / 2),
+            (cell.rect.x + cell.rect.width / 2, cell.rect.bottom() - 2),
+        ] {
+            let offset = hit_to_offset(&laid, source, point).expect("cell hit");
+            assert!(offset > cell.source.start && offset <= cell.source.end);
+            assert!(offset < table.source.end);
+            let caret = offset_to_point(&laid, offset).expect("caret point");
+            assert!(caret.x >= cell.rect.x && caret.x <= cell.rect.right());
+            assert!(caret.baseline >= cell.rect.y && caret.baseline <= cell.rect.bottom());
+        }
+    }
+
+    #[test]
+    fn clicking_empty_table_cell_keeps_caret_in_cell() {
+        let source = "| A | B |\n| - | - |\n| 1 |  |\n\nfollowing paragraph\n";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let table = laid
+            .blocks
+            .iter()
+            .find(|block| block.visual == BlockVisual::Table)
+            .expect("table block");
+        let cell = table
+            .cells
+            .iter()
+            .find(|cell| source[cell.source.clone()].trim().is_empty())
+            .expect("empty cell");
+        let point = (
+            cell.rect.x + cell.rect.width / 2,
+            cell.rect.y + TABLE_ROW_HEIGHT / 2,
+        );
+
+        let offset = hit_to_offset(&laid, source, point).expect("empty cell hit");
+        assert!(cell.source.start <= offset && offset <= cell.source.end);
+        assert!(offset < table.source.end);
+        let caret = offset_to_point(&laid, offset).expect("caret point");
+        assert!(caret.x >= cell.rect.x && caret.x <= cell.rect.right());
+        assert!(caret.baseline >= cell.rect.y && caret.baseline <= cell.rect.bottom());
+    }
+
+    #[test]
+    fn table_cell_text_is_vertically_centered_in_its_row() {
+        let source = concat!(
+            "| S | L |\n",
+            "| - | - |\n",
+            "| S | This is a sufficiently long table cell content string used to trigger automatic wrapping and make this row taller |\n",
+        );
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 260, 800), 0, &mut measurer);
+        let table = laid
+            .blocks
+            .iter()
+            .find(|block| block.visual == BlockVisual::Table)
+            .expect("table block");
+        assert_eq!(table.cells.len(), 4);
+        let short = &table.cells[2];
+        let long = &table.cells[3];
+        let spans_in = |cell: &LaidTableCell| {
+            laid.spans
+                .iter()
+                .filter(|span| {
+                    span.x >= cell.rect.x
+                        && span.x < cell.rect.right()
+                        && span.baseline >= cell.rect.y
+                        && span.baseline < cell.rect.bottom()
+                })
+                .collect::<Vec<_>>()
+        };
+        let short_spans = spans_in(short);
+        let long_spans = spans_in(long);
+        assert_eq!(short_spans.len(), 1);
+        assert!(long_spans.len() > 1);
+
+        let short_baseline = short_spans[0].baseline;
+        let long_top = long_spans.iter().map(|span| span.baseline).min().unwrap();
+        let long_bottom = long_spans.iter().map(|span| span.baseline).max().unwrap();
+        assert_eq!(short_baseline, (long_top + long_bottom) / 2);
+        assert!(short_baseline > short.rect.y + TABLE_ROW_HEIGHT);
+    }
+
+    #[test]
+    fn local_image_block_draws_decoded_bitmap() {
+        crate::clear_image_cache();
+        let dir = std::env::temp_dir().join(format!("plumark-preview-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("pixel.png");
+        let bytes = rr_image::encode_png(
+            2,
+            2,
+            &[
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+            ],
+        )
+        .expect("png encode");
+        std::fs::write(&file, bytes).expect("test image");
+        let path = file.to_string_lossy().replace('\\', "/");
+        let source = format!("![pixel]({path})");
+        let doc = pl_markdown::parse(&source);
+        let layout = layout_with_images(
+            &doc,
+            &source,
+            RectI::new(0, 0, 600, 400),
+            0,
+            &mut rr_text::ApproxMeasurer,
+            &[],
+            true,
+            &HashSet::new(),
+        );
+        let block = layout
+            .blocks
+            .iter()
+            .find(|block| block.visual == BlockVisual::Image)
+            .expect("image block");
+        assert_eq!(block.image.as_ref().map(|image| image.width), Some(2));
+
+        let mut frame = Frame::new();
+        draw(
+            &mut frame,
+            &layout,
+            RectI::new(0, 0, 600, 400),
+            0,
+            None,
+            "",
+            None,
+            &[],
+        );
+        assert!(frame.commands.iter().any(|command| matches!(
+            command,
+            DrawCommand::Image {
+                width: 2,
+                height: 2,
+                ..
+            }
+        )));
+
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
+        crate::clear_image_cache();
+    }
+
+    #[derive(Default)]
+    struct CountingMeasurer {
+        calls: usize,
+    }
+
+    impl TextMeasurer for CountingMeasurer {
+        fn measure(&mut self, text: &str, font_size: f32, font_id: Option<rr_core::FontId>) -> f32 {
+            self.calls += 1;
+            rr_text::ApproxMeasurer.measure(text, font_size, font_id)
+        }
+    }
+
+    #[test]
+    fn layout_records_spans_with_source_offsets() {
+        let source = "**important**";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        assert!(laid.spans.iter().any(|span| span.text.contains("import")));
+        assert!(laid.height > 0);
+    }
+
+    #[test]
+    fn blockquote_text_shares_block_with_quote_bar() {
+        let source = "> Notes are kept in memory for this demo.";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+
+        assert_eq!(laid.blocks.len(), 1);
+        let block = &laid.blocks[0];
+        assert_eq!(block.visual, BlockVisual::Quote);
+        let span = laid
+            .spans
+            .iter()
+            .find(|span| span.text.contains("Notes"))
+            .expect("blockquote text span");
+        assert!(span.x > block.x);
+        assert!(span.baseline > block.y);
+        assert!(span.baseline < block.y + block.height);
+    }
+
+    #[test]
+    fn nested_blockquotes_draw_one_bar_per_depth() {
+        let source = "> level 1\n>\n> > level 2\n>\n> > > level 3\n";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let quotes: Vec<&LaidBlock> = laid
+            .blocks
+            .iter()
+            .filter(|block| block.visual == BlockVisual::Quote)
+            .collect();
+        assert_eq!(quotes.len(), 3);
+        assert_eq!(
+            quotes
+                .iter()
+                .map(|block| block.quote_bars.len())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(quotes[0].x < quotes[1].x && quotes[1].x < quotes[2].x);
+
+        let mut frame = Frame::new();
+        draw(
+            &mut frame,
+            &laid,
+            RectI::new(0, 0, 600, 400),
+            0,
+            None,
+            "",
+            None,
+            &[],
+        );
+        let verticals: Vec<(i32, i32, i32)> = frame
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                DrawCommand::Line {
+                    x0,
+                    x1,
+                    y0,
+                    y1,
+                    color,
+                    ..
+                } if x0 == x1 && *color == pl_theme::QUOTE => Some((*x0, *y0, *y1)),
+                _ => None,
+            })
+            .collect();
+        for (index, block) in quotes.iter().enumerate() {
+            for bar in &block.quote_bars {
+                let has_bar = verticals.iter().any(|&(x, y0, y1)| {
+                    x == bar.x
+                        && y0 <= block.y + QUOTE_BAR_INSET
+                        && y1 >= block.y + block.height - QUOTE_BAR_INSET
+                });
+                assert!(has_bar, "missing quote bar at {}", bar.x);
+                if let Some(previous) = index.checked_sub(1).map(|i| quotes[i]) {
+                    if previous.quote_bars.contains(bar) {
+                        assert_eq!(
+                            previous.y + previous.height,
+                            block.y,
+                            "quote blocks should touch"
+                        );
+                        assert!(
+                            verticals.iter().any(|&(x, y0, y1)| {
+                                x == bar.x
+                                    && y0 <= previous.y + QUOTE_BAR_INSET
+                                    && y1 >= block.y + block.height - QUOTE_BAR_INSET
+                            }),
+                            "bar {} should span both quote blocks",
+                            bar.x
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_quotes_do_not_connect_across_paragraphs() {
+        let source = "> first paragraph.\n\n> second paragraph.\n";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let quotes: Vec<&LaidBlock> = laid
+            .blocks
+            .iter()
+            .filter(|block| block.visual == BlockVisual::Quote)
+            .collect();
+        assert_eq!(quotes.len(), 2);
+        assert_ne!(quotes[0].quote_bars[0].group, quotes[1].quote_bars[0].group);
+        assert_eq!(quotes[0].y + quotes[0].height, quotes[1].y);
+
+        let mut frame = Frame::new();
+        draw(
+            &mut frame,
+            &laid,
+            RectI::new(0, 0, 600, 400),
+            0,
+            None,
+            "",
+            None,
+            &[],
+        );
+        let bar = quotes[0].quote_bars[0];
+        let ends: Vec<(i32, i32)> = frame
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                DrawCommand::Line {
+                    x0,
+                    x1,
+                    y0,
+                    y1,
+                    color,
+                    ..
+                } if x0 == x1 && *x0 == bar.x && *color == pl_theme::QUOTE => Some((*y0, *y1)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ends,
+            vec![
+                (
+                    quotes[0].y + QUOTE_BAR_INSET,
+                    quotes[0].y + quotes[0].height - QUOTE_BAR_INSET,
+                ),
+                (
+                    quotes[1].y + QUOTE_BAR_INSET,
+                    quotes[1].y + quotes[1].height - QUOTE_BAR_INSET,
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn paragraph_break_stops_bar_but_nesting_continues() {
+        let source = concat!(
+            "> This is a level-one quote.\n\n",
+            "> This is a level-one quote.\n",
+            ">\n",
+            "> > This is a nested level-two quote.\n",
+            "> >\n",
+            "> > > This is a nested level-three quote.\n",
+        );
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let quotes: Vec<&LaidBlock> = laid
+            .blocks
+            .iter()
+            .filter(|block| block.visual == BlockVisual::Quote)
+            .collect();
+        assert_eq!(quotes.len(), 4);
+        let groups: Vec<Vec<usize>> = quotes
+            .iter()
+            .map(|block| block.quote_bars.iter().map(|bar| bar.group).collect())
+            .collect();
+        assert_ne!(groups[0][0], groups[1][0]);
+        assert_eq!(groups[1][0], groups[2][0]);
+        assert_eq!(groups[2][0], groups[3][0]);
+        assert_eq!(groups[2][1], groups[3][1]);
+
+        let mut frame = Frame::new();
+        draw(
+            &mut frame,
+            &laid,
+            RectI::new(0, 0, 600, 400),
+            0,
+            None,
+            "",
+            None,
+            &[],
+        );
+        let bar_x = quotes[1].quote_bars[0].x;
+        let segments: Vec<(i32, i32)> = frame
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                DrawCommand::Line {
+                    x0,
+                    x1,
+                    y0,
+                    y1,
+                    color,
+                    ..
+                } if x0 == x1 && *x0 == bar_x && *color == pl_theme::QUOTE => Some((*y0, *y1)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            segments,
+            vec![
+                (
+                    quotes[0].y + QUOTE_BAR_INSET,
+                    quotes[0].y + quotes[0].height - QUOTE_BAR_INSET,
+                ),
+                (
+                    quotes[1].y + QUOTE_BAR_INSET,
+                    quotes[3].y + quotes[3].height - QUOTE_BAR_INSET,
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn adjacent_characters_share_one_draw_run() {
+        let source = "text";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let run = laid.spans.iter().find(|span| span.text == "text").unwrap();
+        assert_eq!(run.chars.len(), 4);
+    }
+
+    #[test]
+    fn word_wrap_keeps_latin_words_intact() {
+        let source = "abcd efgh ijkl mnop";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 50, 400), 0, &mut measurer);
+        let lines: Vec<&str> = laid.spans.iter().map(|span| span.text.trim()).collect();
+        assert_eq!(lines, vec!["abcd efgh", "ijkl mnop"]);
+    }
+
+    #[test]
+    fn hit_and_offset_roundtrip() {
+        let source = "text";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let run = laid.spans.iter().find(|span| span.text == "text").unwrap();
+        let first = run.chars.first().unwrap();
+        let point = (run.x + first.x.round() as i32 + 1, run.baseline);
+        assert_eq!(
+            hit_to_offset(&laid, source, point),
+            Some(first.source.start)
+        );
+        assert!(offset_to_point(&laid, first.source.start).is_some());
+    }
+
+    #[test]
+    fn caret_bounds_scale_with_font_size() {
+        let body = CaretBounds::new(pl_theme::body_font_size());
+        let heading = CaretBounds::new(24.0);
+        assert!(heading.height() > body.height());
+        assert!(heading.top < body.top);
+        assert!(heading.bottom > body.bottom);
+    }
+
+    #[test]
+    fn caret_point_uses_current_span_font_size() {
+        let source = "# Title\n\nBody";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let heading = laid
+            .spans
+            .iter()
+            .find(|span| span.text.contains("Title"))
+            .unwrap();
+        let body = laid
+            .spans
+            .iter()
+            .find(|span| span.text.contains("Body"))
+            .unwrap();
+        let heading_offset = heading.chars.first().unwrap().source.start;
+        let body_offset = body.chars.first().unwrap().source.start;
+
+        assert_eq!(
+            offset_to_point(&laid, heading_offset).unwrap().font_size,
+            HEADING_1_FONT_SIZE
+        );
+        assert_eq!(
+            offset_to_point(&laid, body_offset).unwrap().font_size,
+            pl_theme::body_font_size()
+        );
+        assert_eq!(
+            hit_to_offset(
+                &laid,
+                source,
+                (
+                    heading.x + 1,
+                    heading.baseline + CaretBounds::new(24.0).top + 1
+                )
+            ),
+            Some(heading_offset)
+        );
+    }
+
+    #[test]
+    fn bare_hash_prefix_keeps_body_caret_until_space() {
+        for source in ["#", "##", "###"] {
+            let doc = pl_markdown::parse(source);
+            let mut measurer = rr_text::ApproxMeasurer;
+            let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+            assert!(
+                laid.spans.iter().any(|span| {
+                    span.text == source && span.font_size == pl_theme::body_font_size()
+                }),
+                "expected literal {source}"
+            );
+            let caret = offset_to_point(&laid, source.len()).expect("caret at line end");
+            assert_eq!(
+                caret.font_size,
+                pl_theme::body_font_size(),
+                "source: {source}"
+            );
+        }
+
+        for source in ["# ", "## "] {
+            let doc = pl_markdown::parse(source);
+            let mut measurer = rr_text::ApproxMeasurer;
+            let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+            let caret = offset_to_point(&laid, source.len()).expect("caret after space");
+            assert!(
+                caret.font_size > pl_theme::body_font_size(),
+                "source: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn layout_cache_reuses_measurement_for_same_key() {
+        let source = "text";
+        let markdown = MarkdownCache::new();
+        let cache = LayoutCache::new();
+        let rect = RectI::new(0, 0, 600, 400);
+        let mut measurer = CountingMeasurer::default();
+
+        let first = cache.get_or_layout(0, 1, source, rect, &markdown, &mut measurer);
+        let after_first = measurer.calls;
+        assert!(after_first > 0);
+
+        let second = cache.get_or_layout(0, 1, source, rect, &markdown, &mut measurer);
+        assert_eq!(measurer.calls, after_first);
+        assert_eq!(second.height, first.height);
+
+        let revised = cache.get_or_layout(0, 2, source, rect, &markdown, &mut measurer);
+        assert!(measurer.calls > after_first);
+        assert_eq!(revised.height, first.height);
+    }
+
+    #[test]
+    fn draw_skips_spans_outside_viewport() {
+        let source = (0..80)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let doc = pl_markdown::parse(&source);
+        let rect = RectI::new(0, 0, 600, 200);
+        let laid = layout(&doc, &source, rect, 0, &mut rr_text::ApproxMeasurer);
+        let mut frame = Frame::new();
+        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+        let drawn = frame
+            .commands
+            .iter()
+            .filter(|command| matches!(command, DrawCommand::Text { .. }))
+            .count();
+        assert!(
+            drawn > 0,
+            "there should be text commands inside the viewport"
+        );
+        assert!(
+            drawn < laid.spans.len(),
+            "spans outside the viewport should not generate draw commands"
+        );
+    }
+
+    #[test]
+    fn draw_passes_bold_style_to_text_commands() {
+        let source = "plain **bold** text";
+        let doc = pl_markdown::parse(source);
+        let rect = RectI::new(0, 0, 600, 200);
+        let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
+        let mut frame = Frame::new();
+        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+
+        let has_bold = frame.commands.iter().any(|command| {
+            matches!(
+                command,
+                DrawCommand::Text { text, bold: true, .. } if text.contains("bold")
+            )
+        });
+        let has_regular = frame.commands.iter().any(|command| {
+            matches!(
+                command,
+                DrawCommand::Text { text, bold: false, .. } if text.contains("plain")
+            )
+        });
+        assert!(has_bold, "bold span should emit a bold text command");
+        assert!(has_regular, "plain span should not be marked bold");
+    }
+
+    #[test]
+    fn draw_passes_italic_style_to_text_commands() {
+        let source = "plain *italic* text";
+        let doc = pl_markdown::parse(source);
+        let rect = RectI::new(0, 0, 600, 200);
+        let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
+        let mut frame = Frame::new();
+        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+
+        let has_italic = frame.commands.iter().any(|command| {
+            matches!(
+                command,
+                DrawCommand::Text {
+                    text,
+                    italic: true,
+                    ..
+                } if text.contains("italic")
+            )
+        });
+        let has_regular = frame.commands.iter().any(|command| {
+            matches!(
+                command,
+                DrawCommand::Text {
+                    text,
+                    italic: false,
+                    ..
+                } if text.contains("plain")
+            )
+        });
+        assert!(has_italic, "italic span should emit an italic text command");
+        assert!(has_regular, "plain span should not be marked italic");
+    }
+
+    #[test]
+    fn inline_math_layouts_and_draws_glyphs() {
+        let source = "Equation $E = mc^2$ holds";
+        let doc = pl_markdown::parse(source);
+        let rect = RectI::new(0, 0, 600, 200);
+        let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
+        let math = laid
+            .spans
+            .iter()
+            .find(|span| span.math.is_some())
+            .expect("math span");
+        assert_eq!(&source[math.source.clone()], "$E = mc^2$");
+        assert!(math.width > 0.0);
+        assert!(
+            math.chars.len() == 1,
+            "the whole formula maps back to its source range"
+        );
+
+        let mut frame = Frame::new();
+        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+        let has_glyph = frame.commands.iter().any(
+            |command| matches!(command, DrawCommand::Text { text, math: true, .. } if text == "E"),
+        );
+        assert!(
+            has_glyph,
+            "formula glyphs should emit draw commands with the math font"
+        );
+    }
+
+    #[test]
+    fn math_variables_are_italic_math_glyphs() {
+        let source = "$E = mc^2$";
+        let doc = pl_markdown::parse(source);
+        let rect = RectI::new(0, 0, 600, 200);
+        let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
+        let mut frame = Frame::new();
+        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+
+        let variable = frame.commands.iter().find_map(|command| match command {
+            DrawCommand::Text {
+                text,
+                math: true,
+                italic,
+                ..
+            } if text == "m" => Some(*italic),
+            _ => None,
+        });
+        assert_eq!(
+            variable,
+            Some(true),
+            "formula variables should use serif italic glyphs"
+        );
+
+        let operator = frame.commands.iter().find_map(|command| match command {
+            DrawCommand::Text {
+                text,
+                math: true,
+                italic,
+                ..
+            } if text == "=" => Some(*italic),
+            _ => None,
+        });
+        assert_eq!(
+            operator,
+            Some(false),
+            "formula operators should use serif upright glyphs"
+        );
+    }
+
+    #[test]
+    fn greek_math_variables_draw_as_italic_math_glyphs() {
+        let source = "$\\alpha + \\omega = \\sum$";
+        let doc = pl_markdown::parse(source);
+        let rect = RectI::new(0, 0, 600, 200);
+        let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
+        let mut frame = Frame::new();
+        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+
+        let alpha_italic = frame.commands.iter().find_map(|command| match command {
+            DrawCommand::Text {
+                text,
+                math: true,
+                italic,
+                ..
+            } if text == "α" => Some(*italic),
+            _ => None,
+        });
+        assert_eq!(
+            alpha_italic,
+            Some(true),
+            "Greek letters should be drawn with serif italic"
+        );
+
+        let sum_italic = frame.commands.iter().find_map(|command| match command {
+            DrawCommand::Text {
+                text,
+                math: true,
+                italic,
+                ..
+            } if text == "∑" => Some(*italic),
+            _ => None,
+        });
+        assert_eq!(
+            sum_italic,
+            Some(false),
+            "large operators should stay upright"
+        );
+    }
+
+    #[test]
+    fn display_math_emits_rule_and_taller_block() {
+        let source = "$$\n\\frac{a+b}{c+d}\n$$\n";
+        let doc = pl_markdown::parse(source);
+        let rect = RectI::new(0, 0, 600, 400);
+        let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
+        let math_block = laid
+            .blocks
+            .iter()
+            .find(|block| block.source.start == 0)
+            .expect("math block");
+        assert!(
+            math_block.height > pl_theme::wysiwyg_line_height(),
+            "a block formula should be taller than a normal line"
+        );
+        let mut frame = Frame::new();
+        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+        let has_rule = frame
+            .commands
+            .iter()
+            .any(|command| matches!(command, DrawCommand::FillRect { .. }));
+        assert!(has_rule, "the fraction bar should emit a rectangle command");
+    }
+
+    #[test]
+    fn html_sub_sup_shrink_font_and_shift_baseline() {
+        let source = "H<sub>2</sub>O E = mc<sup>2</sup>";
+        let doc = pl_markdown::parse(source);
+        let rect = RectI::new(0, 0, 600, 200);
+        let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
+        let plain = laid
+            .spans
+            .iter()
+            .find(|span| span.text == "H")
+            .expect("plain span");
+        let sub = laid
+            .spans
+            .iter()
+            .find(|span| span.style.sub)
+            .expect("sub span");
+        let sup = laid
+            .spans
+            .iter()
+            .find(|span| span.style.sup)
+            .expect("sup span");
+        assert!(sub.font_size < plain.font_size);
+        assert!(sup.font_size < plain.font_size);
+        assert!(sub.baseline > plain.baseline, "subscript should sit lower");
+        assert!(
+            sup.baseline < plain.baseline,
+            "superscript should sit higher"
+        );
+    }
+
+    #[test]
+    fn html_span_colors_and_backgrounds_reach_draw_commands() {
+        let source = concat!(
+            "<span style=\"color: red;\">red text</span>\n",
+            "<span style=\"background-color: yellow;\">yellow background text</span>\n",
+        );
+        let doc = pl_markdown::parse(source);
+        let rect = RectI::new(0, 0, 600, 200);
+        let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
+        let mut frame = Frame::new();
+        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+
+        let red = frame.commands.iter().any(|command| {
+            matches!(
+                command,
+                DrawCommand::Text { text, color, .. }
+                    if text.contains("red text") && *color == Color::rgb(255, 0, 0)
+            )
+        });
+        assert!(red, "CSS color should reach the text draw command");
+        let yellow = frame.commands.iter().any(|command| {
+            matches!(
+                command,
+                DrawCommand::FillRect { color, .. } if *color == Color::rgb(255, 255, 0)
+            )
+        });
+        assert!(yellow, "CSS background-color should draw a background");
+    }
+
+    #[test]
+    fn crlf_html_layout_keeps_char_boundaries() {
+        let source = concat!(
+            "<div>\r\n",
+            "  <p>This is an HTML paragraph. </p>\r\n",
+            "</div>\r\n",
+        );
+        let doc = pl_markdown::parse(source);
+        let rect = RectI::new(0, 0, 600, 400);
+        let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
+        assert!(laid.height > 0);
+        for span in &laid.spans {
+            assert!(
+                source.is_char_boundary(span.source.start),
+                "span start {:?} {:?}",
+                span.source,
+                span.text
+            );
+            assert!(
+                source.is_char_boundary(span.source.end),
+                "span end {:?} {:?}",
+                span.source,
+                span.text
+            );
+        }
+    }
+
+    #[test]
+    fn collapsed_details_hides_content_and_draws_triangle() {
+        let source = concat!(
+            "<details>\n",
+            "  <summary>Expand title</summary>\n",
+            "  content one\n",
+            "  content two\n",
+            "</details>\n",
+        );
+        let doc = pl_markdown::parse(source);
+        let start = source.find("<details>").unwrap();
+        let rect = RectI::new(0, 0, 600, 400);
+        let expanded = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
+        let collapsed_set = HashSet::from([start]);
+        let collapsed = layout_with_details(
+            &doc,
+            source,
+            rect,
+            0,
+            &mut rr_text::ApproxMeasurer,
+            &collapsed_set,
+        );
+        assert!(expanded.blocks.len() > collapsed.blocks.len());
+        assert!(collapsed
+            .blocks
+            .iter()
+            .any(|block| block.details_summary && block.details_collapsed));
+        assert!(collapsed
+            .spans
+            .iter()
+            .any(|span| span.text.contains("Expand title")));
+        assert!(!collapsed
+            .spans
+            .iter()
+            .any(|span| span.text.contains("content one")));
+
+        let mut frame = Frame::new();
+        draw(&mut frame, &collapsed, rect, 0, None, "", None, &[]);
+        let triangle = frame
+            .commands
+            .iter()
+            .any(|command| matches!(command, DrawCommand::Text { text, .. } if text == "▸"));
+        assert!(
+            triangle,
+            "collapsed state should draw a right-pointing triangle"
+        );
+    }
+
+    #[test]
+    fn html_table_draws_grid_and_cells() {
+        let source = concat!(
+            "<table><tr><th>Name</th><th>Type</th></tr>",
+            "<tr><td>HTML</td><td>markup language</td></tr></table>",
+        );
+        let doc = pl_markdown::parse(source);
+        assert!(doc
+            .blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::Table));
+        let rect = RectI::new(0, 0, 600, 300);
+        let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
+        let table = laid
+            .blocks
+            .iter()
+            .find(|block| block.visual == BlockVisual::Table)
+            .expect("table visual");
+        assert_eq!(table.grid.len(), 2);
+        assert_eq!(table.cells.len(), 4);
+    }
+
+    #[test]
+    fn code_block_uses_limn_token_colors() {
+        let source = "```rust\nfn main() { let n = 42; } // note\n```";
+        let doc = pl_markdown::parse(source);
+        let rect = RectI::new(0, 0, 600, 400);
+        let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
+
+        let colored: Vec<&LaidSpan> = laid
+            .spans
+            .iter()
+            .filter(|span| span.text != "rust" && span.color.is_some())
+            .collect();
+        let code: String = colored.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(code, "fn main() { let n = 42; } // note");
+        let mut colors: Vec<Color> = Vec::new();
+        for span in &colored {
+            let color = span.color.unwrap();
+            if !colors.contains(&color) {
+                colors.push(color);
+            }
+        }
+        assert!(
+            colors.len() >= 3,
+            "keywords, numbers, and comments should use different colors"
+        );
+
+        let mut frame = Frame::new();
+        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+        let keyword_color = frame.commands.iter().find_map(|command| match command {
+            DrawCommand::Text { text, color, .. } if text == "fn" => Some(*color),
+            _ => None,
+        });
+        assert!(keyword_color.is_some_and(|color| color != pl_theme::CODE));
+    }
+
+    #[test]
+    fn trailing_newline_adds_visual_line_and_caret_anchor() {
+        let source = "body\n";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let body = laid
+            .spans
+            .iter()
+            .find(|span| span.text == "body")
+            .expect("body span");
+        let caret = offset_to_point(&laid, source.len()).expect("trailing caret anchor");
+
+        assert!(caret.baseline > body.baseline);
+        assert_eq!(laid.blocks.last().unwrap().source.end, source.len());
+    }
+
+    #[test]
+    fn empty_document_has_caret_anchor() {
+        let doc = pl_markdown::parse("");
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, "", RectI::new(0, 0, 600, 400), 0, &mut measurer);
+
+        assert_eq!(laid.blocks.len(), 1);
+        assert!(offset_to_point(&laid, 0).unwrap().baseline > 0);
+    }
+
+    #[test]
+    fn paragraph_separator_is_hidden_but_keeps_caret_anchor() {
+        let source = "a\n\n";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+
+        assert_eq!(laid.blocks.len(), 2);
+        let separator = offset_to_point(&laid, 2).expect("separator caret anchor");
+        let paragraph = offset_to_point(&laid, 3).expect("new paragraph caret anchor");
+        assert_eq!(separator.baseline, paragraph.baseline);
+        let body = laid
+            .spans
+            .iter()
+            .find(|span| span.text == "a")
+            .expect("body span");
+        assert!(paragraph.baseline > body.baseline);
+    }
+
+    #[test]
+    fn hard_break_stays_in_the_same_paragraph() {
+        let source = "first line  \nsecond line";
+        let laid = laid(source);
+        assert_eq!(laid.blocks.len(), 1);
+        let first = caret_baseline(source, 0);
+        let second = caret_baseline(source, source.find("second line").unwrap());
+        assert!(second > first);
+    }
+
+    #[test]
+    fn unordered_list_markers_vary_by_depth() {
+        let source = "- apple\n  - red orange\n    - small mandarin\n      - level four";
+        let laid = laid(source);
+        let markers = laid
+            .spans
+            .iter()
+            .filter(|span| span.source.is_empty() && !span.text.is_empty())
+            .map(|span| span.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(markers, ["• ", "◦ ", "▪ ", "• "]);
+    }
+
+    #[test]
+    fn separate_unordered_lists_keep_a_visual_gap() {
+        let source = "* item A\r\n* item B\r\n\r\n+ item C\r\n+ item D\r\n";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let baseline = |text: &str| {
+            laid.spans
+                .iter()
+                .find(|span| span.text == text)
+                .unwrap_or_else(|| panic!("missing span: {text}"))
+                .baseline
+        };
+        let gap_inside = baseline("item B") - baseline("item A");
+        let gap_between = baseline("item C") - baseline("item B");
+        assert!(
+            gap_between > gap_inside,
+            "gap between separate lists should exceed gap inside one list: {gap_inside} vs {gap_between}"
+        );
+    }
+
+    #[test]
+    fn nested_list_parent_does_not_gain_blank_line_height() {
+        let source =
+            "- apple\n- banana\n- orange\n  - red orange\n  - sweet orange\n    - small sweet orange\n    - large sweet orange\n- grapes\n";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let baseline = |text: &str| {
+            laid.spans
+                .iter()
+                .find(|span| span.text == text)
+                .unwrap_or_else(|| panic!("missing span: {text}"))
+                .baseline
+        };
+        let sibling_gap = baseline("banana") - baseline("apple");
+        let parent_to_child_gap = baseline("red orange") - baseline("orange");
+        assert_eq!(
+            parent_to_child_gap, sibling_gap,
+            "nested children should follow the parent with normal item spacing"
+        );
+    }
+
+    #[test]
+    fn list_marker_and_first_line_share_baseline() {
+        let source = "- Block-based editing";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+
+        assert_eq!(laid.blocks.len(), 1);
+        let marker = laid
+            .spans
+            .iter()
+            .find(|span| span.text == "• ")
+            .expect("bullet marker");
+        let text = laid
+            .spans
+            .iter()
+            .find(|span| span.text.contains("Block-based"))
+            .expect("item text");
+        assert_eq!(marker.baseline, text.baseline);
+        assert!(text.x > marker.x);
+    }
+
+    fn caret_baseline(source: &str, offset: usize) -> i32 {
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        offset_to_point(&laid, offset)
+            .expect("caret anchor")
+            .baseline
+    }
+
+    #[test]
+    fn caret_advances_past_trailing_space() {
+        let source = "body ";
+        let laid = laid(source);
+        let caret = offset_to_point(&laid, source.len()).expect("caret after space");
+        let before = offset_to_point(&laid, "body".len()).expect("caret before space");
+        assert!(
+            caret.x > before.x,
+            "caret should advance past the trailing space: {} vs {}",
+            caret.x,
+            before.x
+        );
+    }
+
+    #[test]
+    fn caret_advances_past_space_only_line() {
+        let source = " ";
+        let laid = laid(source);
+        let start = offset_to_point(&laid, 0).expect("caret at start");
+        let end = offset_to_point(&laid, source.len()).expect("caret after space");
+        assert!(
+            end.x > start.x,
+            "caret should advance past the space: {} vs {}",
+            end.x,
+            start.x
+        );
+    }
+
+    #[test]
+    fn paragraph_after_list_uses_normal_paragraph_spacing() {
+        let source = "- list item\n\nnew paragraph";
+        let list_layout = laid(source);
+        let baseline = |text: &str| {
+            list_layout
+                .spans
+                .iter()
+                .find(|span| span.text == text)
+                .unwrap_or_else(|| panic!("missing span: {text}"))
+                .baseline
+        };
+        let list_gap = baseline("new paragraph") - baseline("list item");
+
+        let plain = "first paragraph\n\nsecond paragraph";
+        let plain_laid = laid(plain);
+        let plain_baseline = |text: &str| {
+            plain_laid
+                .spans
+                .iter()
+                .find(|span| span.text == text)
+                .unwrap_or_else(|| panic!("missing span: {text}"))
+                .baseline
+        };
+        let paragraph_gap = plain_baseline("second paragraph") - plain_baseline("first paragraph");
+
+        assert_eq!(
+            list_gap, paragraph_gap,
+            "paragraph after a list should not carry an extra blank line of spacing: {list_gap} vs {paragraph_gap}"
+        );
+    }
+
+    #[test]
+    fn caret_after_empty_list_exit_starts_at_paragraph_origin() {
+        let source = "- item\n\n";
+        let laid = laid(source);
+        let point = offset_to_point(&laid, source.len()).expect("caret anchor");
+        assert_eq!(
+            point.x, 0,
+            "caret should sit at the new paragraph's left edge"
+        );
+    }
+
+    #[test]
+    fn list_trailing_blank_offsets_keep_paragraph_anchors() {
+        let source = "* list item\n\n\nnext paragraph";
+        let laid = laid(source);
+        let separator = offset_to_point(&laid, 12).expect("separator anchor");
+        let blank_paragraph = offset_to_point(&laid, 13).expect("blank paragraph anchor");
+        let paragraph = laid
+            .spans
+            .iter()
+            .find(|span| span.text == "next paragraph")
+            .expect("following paragraph");
+
+        assert_eq!(separator.x, 0);
+        assert_eq!(blank_paragraph.x, paragraph.x);
+        assert_eq!(blank_paragraph.baseline, paragraph.baseline);
+    }
+
+    #[test]
+    fn list_trailing_anchor_stays_on_new_paragraph_line() {
+        let source = "* list item\n\n";
+        let laid = laid(source);
+        let baselines: Vec<_> = laid
+            .spans
+            .iter()
+            .filter(|span| span.source == (source.len()..source.len()))
+            .map(|span| span.baseline)
+            .collect();
+        assert!(
+            baselines.len() >= 2,
+            "list end and new paragraph should both provide anchors"
+        );
+        assert!(
+            baselines.windows(2).all(|pair| pair[0] == pair[1]),
+            "list trailing anchor must not sit below the new paragraph: {baselines:?}"
+        );
+    }
+
+    #[test]
+    fn interior_blank_line_is_a_hidden_paragraph_separator() {
+        let source = "a\n\nb";
+        let first = caret_baseline(source, 1);
+        let separator = caret_baseline(source, 2);
+        let last = caret_baseline(source, 3);
+        assert_eq!(separator, last);
+        assert!(last > first);
+    }
+
+    #[test]
+    fn ordered_list_enter_places_caret_on_new_item() {
+        let source = "1. first\n2. ";
+        let first = caret_baseline(source, source.find("first").unwrap());
+        let caret = caret_baseline(source, source.len());
+        assert!(caret > first);
+    }
+
+    #[test]
+    fn quote_enter_places_caret_on_new_quote_line() {
+        let source = "> quote\n> ";
+        let first = caret_baseline(source, source.find("quote").unwrap());
+        let caret = caret_baseline(source, source.len());
+        assert!(caret > first);
+    }
+
+    #[test]
+    fn quote_trailing_line_takes_height_and_extends_bar() {
+        let source = "> quote\n> \nnext paragraph";
+        let laid = laid(source);
+        let quote = &laid.blocks[0];
+        let following = &laid.blocks[1];
+        assert_eq!(quote.visual, BlockVisual::Quote);
+        assert!(
+            quote.height >= 2 * pl_theme::wysiwyg_line_height(),
+            "empty quote line must take vertical space: {}",
+            quote.height
+        );
+        assert_eq!(quote.y + quote.height, following.y);
+
+        let mut frame = Frame::new();
+        draw(
+            &mut frame,
+            &laid,
+            RectI::new(0, 0, 600, 400),
+            0,
+            None,
+            "",
+            None,
+            &[],
+        );
+        let bar = quote.quote_bars[0];
+        let covers = frame.commands.iter().any(|command| match command {
+            DrawCommand::Line {
+                x0,
+                x1,
+                y0,
+                y1,
+                color,
+                ..
+            } => {
+                x0 == x1
+                    && *x0 == bar.x
+                    && *color == pl_theme::QUOTE
+                    && *y0 <= quote.y + QUOTE_BAR_INSET
+                    && *y1 >= quote.y + quote.height - QUOTE_BAR_INSET
+            }
+            _ => false,
+        });
+        assert!(covers, "quote bar must extend onto the empty line");
+    }
+
+    #[test]
+    fn quote_exit_blank_line_pushes_following_paragraph_down() {
+        let source = "> quote\n\nnext paragraph";
+        let laid = laid(source);
+        assert_eq!(laid.blocks.len(), 3);
+        let quote = &laid.blocks[0];
+        let blank = &laid.blocks[1];
+        let paragraph = &laid.blocks[2];
+        assert_eq!(quote.visual, BlockVisual::Quote);
+        assert!(blank.y > quote.y);
+        assert!(paragraph.y > blank.y);
+
+        let blank_offset = source.find('\n').unwrap() + 1;
+        let paragraph_offset = source.find("next paragraph").unwrap();
+        let blank_caret = offset_to_point(&laid, blank_offset).expect("blank caret anchor");
+        let paragraph_caret =
+            offset_to_point(&laid, paragraph_offset).expect("paragraph caret anchor");
+        assert!(blank_caret.baseline < paragraph_caret.baseline);
+    }
+
+    #[test]
+    fn quote_exit_does_not_pull_following_paragraph_up() {
+        let before_exit = laid("> quote\n> \nnext paragraph");
+        let after_exit = laid("> quote\n\nnext paragraph");
+        let before = before_exit.blocks.last().expect("paragraph before exit");
+        let after = after_exit.blocks.last().expect("paragraph after exit");
+        assert!(
+            after.y >= before.y,
+            "exiting the empty quote line must not pull the next paragraph onto the caret"
+        );
+    }
+
+    #[test]
+    fn nested_quote_exit_blank_line_pushes_following_paragraph_down() {
+        let source = "> > level 2\n\nnext paragraph";
+        let laid = laid(source);
+        assert_eq!(laid.blocks.len(), 3);
+        assert_eq!(laid.blocks[0].quote_bars.len(), 2);
+        assert!(laid.blocks[2].y > laid.blocks[1].y);
+    }
+
+    #[test]
+    fn nested_quote_trailing_line_takes_height() {
+        let source = "> > level 2\n> > \nnext paragraph";
+        let laid = laid(source);
+        let quote = &laid.blocks[0];
+        assert_eq!(quote.quote_bars.len(), 2);
+        assert!(
+            quote.height >= 2 * pl_theme::wysiwyg_line_height(),
+            "empty nested quote line must take vertical space: {}",
+            quote.height
+        );
+        assert_eq!(quote.y + quote.height, laid.blocks[1].y);
+    }
+
+    #[test]
+    fn task_list_enter_places_caret_on_new_item() {
+        let source = "- [ ] task\n- [ ] ";
+        let first = caret_baseline(source, source.find("task").unwrap());
+        let caret = caret_baseline(source, source.len());
+        assert!(caret > first);
+    }
+
+    #[test]
+    fn repeated_ordered_enter_advances_each_item() {
+        let source = "1. a\n2. b\n3. ";
+        let first = caret_baseline(source, source.find("a").unwrap());
+        let second = caret_baseline(source, source.find("b").unwrap());
+        let caret = caret_baseline(source, source.len());
+        assert!(second > first);
+        assert!(caret > second);
+    }
+
+    fn laid(source: &str) -> DocLayout {
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer)
+    }
+
+    #[test]
+    fn empty_quote_line_between_text_pushes_following_line_down() {
+        let source = "> line 1\n> \n> line 2";
+        let laid = laid(source);
+        let quote = &laid.blocks[0];
+        assert_eq!(quote.visual, BlockVisual::Quote);
+        assert!(quote.height >= 3 * pl_theme::wysiwyg_line_height());
+
+        let blank_start = source.find("> \n").expect("empty quote marker") + 1;
+        let caret = caret_baseline(source, blank_start + 1);
+        let following = caret_baseline(source, source.find("line 2").expect("following line"));
+        assert_eq!(
+            caret,
+            quote.y + 2 * pl_theme::wysiwyg_line_height() - TEXT_BASELINE_INSET
+        );
+        assert_eq!(
+            following,
+            quote.y + 3 * pl_theme::wysiwyg_line_height() - TEXT_BASELINE_INSET
+        );
+        assert!(caret < following);
+    }
+
+    #[test]
+    fn nested_empty_quote_line_between_text_pushes_following_line_down() {
+        let source = "> > level2 first\n> > \n> > level2 second";
+        let caret = caret_baseline(
+            source,
+            source.find("> > \n").expect("empty nested quote") + 4,
+        );
+        let following = caret_baseline(
+            source,
+            source.find("level2 second").expect("following line"),
+        );
+        assert!(caret < following);
+    }
+
+    #[test]
+    fn enter_between_two_quote_paragraphs_keeps_caret_on_new_quote_line() {
+        let source = "> quote para 1\n> \n\n> quote para 2";
+        let blank_start = source.find("> \n").expect("new quote line");
+        let blank_end = blank_start + 2;
+        let blank_start_baseline = caret_baseline(source, blank_start);
+        let blank_end_baseline = caret_baseline(source, blank_end);
+        let following_baseline = caret_baseline(source, source.find("quote para 2").unwrap());
+        assert_eq!(blank_start_baseline, blank_end_baseline);
+        assert!(blank_end_baseline < following_baseline);
+    }
+
+    #[test]
+    fn clicking_empty_quote_line_places_caret_after_marker() {
+        let source = "> line 1\n> \n> line 2";
+        let laid = laid(source);
+        let caret = offset_to_point(&laid, source.find("> \n").unwrap() + 2).unwrap();
+        let hit = hit_to_offset(&laid, source, (caret.x, caret.baseline - 5));
+        assert_eq!(hit, Some(source.find("> \n").unwrap() + 2));
+    }
+
+    #[test]
+    fn multiple_empty_quote_lines_each_take_a_visual_line() {
+        let source = "> line 1\n> \n> line 2\n> \n> line 3";
+        let laid = laid(source);
+        assert!(laid.blocks[0].height >= 5 * pl_theme::wysiwyg_line_height());
+        let first = caret_baseline(source, source.find("> \n").expect("first blank") + 2);
+        let second = caret_baseline(source, source.rfind("> \n").expect("second blank") + 2);
+        let third = caret_baseline(source, source.find("line 3").expect("last line"));
+        assert!(first < second && second < third);
+    }
+
+    #[test]
+    fn bare_marker_without_space_renders_as_text_instead_of_bullet() {
+        let plain = laid("-");
+        assert!(!plain.spans.iter().any(|span| span.text.contains('•')));
+        assert!(plain.spans.iter().any(|span| span.text == "-"));
+
+        let list = laid("- ");
+        assert!(list.spans.iter().any(|span| span.text.contains('•')));
+    }
+
+    #[test]
+    fn task_list_uses_checkbox_geometry_instead_of_glyphs() {
+        let source = "- [x] checked\n- [ ] unchecked";
+        let laid = laid(source);
+
+        assert_eq!(laid.checkboxes.len(), 2);
+        assert!(laid.checkboxes[0].checked);
+        assert!(!laid.checkboxes[1].checked);
+        assert_eq!(laid.checkboxes[0].source, 0);
+        assert_eq!(laid.checkboxes[1].source, source.find("- [ ]").unwrap());
+        assert!(!laid
+            .spans
+            .iter()
+            .any(|span| span.text.contains('☑') || span.text.contains('☐')));
+
+        let checked = laid
+            .spans
+            .iter()
+            .find(|span| span.text == "checked")
+            .expect("checked label");
+        assert!(checked.x >= laid.checkboxes[0].rect.x + laid.checkboxes[0].rect.width);
+        assert_eq!(
+            checked.baseline - laid.checkboxes[0].rect.y,
+            TASK_BOX_SIZE - 2
+        );
+    }
+
+    #[test]
+    fn task_checkboxes_draw_as_antialiased_icons() {
+        let laid = laid("- [x] checked\n- [ ] unchecked");
+        let mut frame = Frame::new();
+        draw(
+            &mut frame,
+            &laid,
+            RectI::new(0, 0, 600, 400),
+            0,
+            None,
+            "",
+            None,
+            &[],
+        );
+
+        let images: Vec<_> = frame
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                DrawCommand::Image { width, height, .. }
+                    if *width == TASK_BOX_SIZE && *height == TASK_BOX_SIZE =>
+                {
+                    Some((*width, *height))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 2);
+    }
+
+    #[test]
+    fn click_right_of_line_end_stays_on_that_line() {
+        let source = "first line\nsecond line";
+        let laid = laid(source);
+        let span = laid
+            .spans
+            .iter()
+            .find(|span| span.text.contains("first line"))
+            .expect("first line span");
+        let point = (span.x + span.width.round() as i32 + 80, span.baseline);
+        assert_eq!(
+            hit_to_offset(&laid, source, point),
+            Some(source.find('\n').unwrap())
+        );
+    }
+
+    #[test]
+    fn click_right_of_last_line_stays_at_end() {
+        let source = "only line";
+        let laid = laid(source);
+        let span = laid
+            .spans
+            .iter()
+            .find(|span| span.text.contains("only line"))
+            .expect("line span");
+        let point = (span.x + span.width.round() as i32 + 80, span.baseline);
+        assert_eq!(hit_to_offset(&laid, source, point), Some(source.len()));
+    }
+
+    #[test]
+    fn click_right_of_list_item_stays_on_item() {
+        let source = "- task\n- next";
+        let laid = laid(source);
+        let span = laid
+            .spans
+            .iter()
+            .find(|span| span.text.contains("task"))
+            .expect("item text span");
+        let point = (span.x + span.width.round() as i32 + 80, span.baseline);
+        assert_eq!(
+            hit_to_offset(&laid, source, point),
+            Some(source.find('\n').unwrap())
+        );
+    }
+
+    #[test]
+    fn click_left_of_line_start_stays_at_start() {
+        let source = "first line";
+        let laid = laid(source);
+        let span = laid
+            .spans
+            .iter()
+            .find(|span| span.text.contains("first line"))
+            .expect("line span");
+        let point = (span.x - 50, span.baseline);
+        assert_eq!(hit_to_offset(&laid, source, point), Some(0));
+    }
+
+    #[test]
+    fn click_empty_paragraph_lands_on_second_blank_line() {
+        let source = "A\n\n\n\nB";
+        let laid = laid(source);
+        let second_blank = source.find("\n\n\n\n").unwrap() + 2;
+        let empty_block = laid
+            .blocks
+            .iter()
+            .find(|block| block.source == (second_blank..second_blank))
+            .expect("visible empty paragraph block");
+        let point = (empty_block.x + 5, empty_block.y + empty_block.height / 2);
+        assert_eq!(hit_to_offset(&laid, source, point), Some(second_blank));
+    }
+
+    #[test]
+    fn click_empty_paragraphs_use_second_and_fourth_blank_lines() {
+        let source = "A\n\n\n\n\n\nB";
+        let laid = laid(source);
+        let run = source.find("\n\n\n\n\n\n").unwrap();
+        let expected: Vec<usize> = [run + 2, run + 4].to_vec();
+        let mut empty_blocks: Vec<_> = laid
+            .blocks
+            .iter()
+            .filter(|block| block.source.start == block.source.end)
+            .filter(|block| block.source.start > run && block.source.end < source.len())
+            .collect();
+        empty_blocks.sort_by_key(|block| block.y);
+        let offsets: Vec<Option<usize>> = empty_blocks
+            .iter()
+            .map(|block| hit_to_offset(&laid, source, (block.x + 5, block.y + block.height / 2)))
+            .collect();
+        assert_eq!(offsets, expected.into_iter().map(Some).collect::<Vec<_>>());
+    }
+}

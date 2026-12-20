@@ -1,0 +1,14 @@
+[package]
+name = "rr-widget"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rr-core = { path = "../rr-core" }
+rr-frame = { path = "../rr-frame" }
+rr-layout = { path = "../rr-layout" }
+rr-style = { path = "../rr-style" }
+rr-input = { path = "../rr-input" }
+rr-text = { path = "../rr-text" }

@@ -1,0 +1,69 @@
+[workspace]
+resolver = "2"
+members = [
+    "RustRaster/rr-core",
+    "RustRaster/rr-util",
+    "RustRaster/rr-shell",
+    "RustRaster/rr-platform",
+    "RustRaster/rr-render",
+    "RustRaster/rr-image",
+    "RustRaster/rr-font",
+    "RustRaster/rr-text",
+    "RustRaster/rr-frame",
+    "RustRaster/rr-layout",
+    "RustRaster/rr-style",
+    "RustRaster/rr-input",
+    "RustRaster/rr-widget",
+    "RustRaster/rr-examples",
+    "RustRaster/rr-macros",
+    "RustRaster/rr-debug",
+    "RustRaster/rr-anim",
+    "Plumark/pl-core",
+    "Plumark/pl-config",
+    "Plumark/pl-i18n",
+    "Plumark/pl-doc",
+    "Plumark/pl-vault",
+    "Plumark/pl-markdown",
+    "Plumark/pl-edit",
+    "Plumark/pl-highlight",
+    "Plumark/pl-search",
+    "Plumark/pl-clipboard",
+    "Plumark/pl-command",
+    "Plumark/pl-keymap",
+    "Plumark/pl-view",
+    "Plumark/pl-ui",
+    "Plumark/pl-theme",
+    "Plumark/pl-app",
+    "Plumark/pl-emoji",
+    "Plumark/pl-math",
+    "Plumark/pl-plugin",
+    "Plumark/pl-sync",
+    "Plumark/pl-agent"
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# External dependency versions are pinned here; member crates use `xxx.workspace = true`.
+winit = "0.30"
+softbuffer = "0.4"
+swash = "0.2"
+# Official bindings to the system dwrite.dll on Windows; only rr-text enables this under cfg(windows).
+windows = "0.58"
+memmap2 = "0.9"
+resvg = "0.45.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# unicode-linebreak = "0.1"
+ureq = "3"
+# ropey = "1.6"
+pulldown-cmark = "0.12"
+limn-hl = { version = "0.9", default-features = false, features = ["all-langs", "detect"] }
+# fluent-bundle = "0.15"
+# unic-langid = "0.9"
+# sys-locale = "0.3"
+arboard = "3"
+serde_json = "1"

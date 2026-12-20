@@ -1,0 +1,11 @@
+[package]
+name = "pl-theme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pl-core = { path = "../pl-core" }
+rr-core = { path = "../../RustRaster/rr-core" }
+rr-style = { path = "../../RustRaster/rr-style" }

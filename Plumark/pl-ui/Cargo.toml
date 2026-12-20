@@ -1,0 +1,18 @@
+[package]
+name = "pl-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pl-core = { path = "../pl-core" }
+pl-i18n = { path = "../pl-i18n" }
+pl-emoji = { path = "../pl-emoji" }
+pl-theme = { path = "../pl-theme" }
+rr-core = { path = "../../RustRaster/rr-core" }
+rr-widget = { path = "../../RustRaster/rr-widget" }
+rr-frame = { path = "../../RustRaster/rr-frame" }
+rr-image = { path = "../../RustRaster/rr-image" }
+rr-text = { path = "../../RustRaster/rr-text" }
+resvg.workspace = true

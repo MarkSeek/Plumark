@@ -1,0 +1,12 @@
+[package]
+name = "pl-math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rr-text = { path = "../../RustRaster/rr-text" }
+
+[dev-dependencies]
+rr-core = { path = "../../RustRaster/rr-core" }

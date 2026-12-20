@@ -1,0 +1,10 @@
+[package]
+name = "rr-image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rr-core = { path = "../rr-core" }
+image.workspace = true
