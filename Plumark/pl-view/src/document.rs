@@ -67,6 +67,64 @@ fn draw_block_handles(
     }
 }
 
+/// Draw the language selector and hover-only copy button of each visible code block.
+/// The full-block hit region keeps hover repaints local to the code block while clicks
+/// still fall through to WYSIWYG text editing through `ids::code_block_hover`.
+fn draw_code_controls(
+    frame: &mut Frame,
+    pane: RectI,
+    state: &AppState,
+    layout: &wysiwyg::DocLayout,
+) {
+    let source = state.source_text();
+    let menu_block = state.code_language_menu().map(|menu| menu.block_start);
+    for block in &layout.blocks {
+        if block.visual != wysiwyg::BlockVisual::Code {
+            continue;
+        }
+        let top = block.y - state.wysiwyg_scroll_y;
+        let bottom = top + block.height;
+        if bottom < pane.y || top > pane.bottom() {
+            continue;
+        }
+        let start = block.source.start;
+        let language =
+            wysiwyg::code_block_language(&source, start).unwrap_or_else(|| "text".into());
+        let text_width = pl_ui::primitives::approx_text_width(&language, pl_theme::FONT_HINT)
+            .round()
+            .max(1.0) as i32;
+        let language_rect = RectI::new(
+            block.x + 4,
+            top + 2,
+            (text_width + 30).min(block.width.saturating_sub(8)).max(24),
+            24,
+        );
+        let copy_rect = RectI::new(block.x + block.width - 30, top + 4, 24, 20);
+        let language_id = ids::code_language_toggle(start);
+        let copy_id = ids::code_copy(start);
+        let hovered = state.is_hovered(ids::code_block_hover(start))
+            || state.is_hovered(language_id)
+            || state.is_hovered(copy_id);
+
+        frame.hit_rect(
+            ids::code_block_hover(start),
+            RectI::new(block.x, top, block.width, block.height),
+        );
+        pl_ui::draw_language_button(
+            frame,
+            language_rect,
+            &language,
+            state.is_hovered(language_id),
+            menu_block == Some(start),
+        );
+        frame.hit_rect(language_id, language_rect);
+        if hovered {
+            pl_ui::draw_copy_button(frame, copy_rect, state.is_hovered(copy_id));
+            frame.hit_rect(copy_id, copy_rect);
+        }
+    }
+}
+
 /// Draw a horizontal indicator line at the drop position while dragging.
 fn draw_drop_indicator(
     frame: &mut Frame,
@@ -140,6 +198,8 @@ pub fn draw_document(
         &state.search_matches_in_active_doc(),
     );
     frame.pop_clip();
+
+    draw_code_controls(frame, text_rect, state, &layout);
 
     // The handle is drawn outside the body's clip region, and its hit region is registered after WYSIWYG_PANE so it takes precedence over whole-block clicks.
     draw_block_handles(frame, rect, text_rect, state, &layout);
@@ -256,6 +316,56 @@ mod tests {
             .regions()
             .iter()
             .any(|region| ids::task_checkbox_offset(region.id) == Some(0)));
+    }
+
+    #[test]
+    fn code_block_controls_register_hits_only_when_hovered() {
+        let source = "```rust\nfn main() {}\n```\n";
+        let mut state = AppState::default();
+        state.lines = source.lines().map(str::to_owned).collect();
+        state.doc_revision += 1;
+        let rect = RectI::new(0, 0, 600, 400);
+        let cache = MarkdownCache::new();
+        let layout_cache = LayoutCache::new();
+        let mut measurer = rr_text::ApproxMeasurer;
+
+        let mut frame = Frame::new();
+        draw_document(
+            &mut frame,
+            rect,
+            &state,
+            &cache,
+            &layout_cache,
+            false,
+            &mut measurer,
+        );
+        assert!(frame
+            .hits
+            .regions()
+            .iter()
+            .any(|region| ids::code_language_toggle_offset(region.id) == Some(0)));
+        assert!(frame
+            .hits
+            .regions()
+            .iter()
+            .all(|region| ids::code_copy_offset(region.id).is_none()));
+
+        state.set_hovered(Some(ids::code_block_hover(0)));
+        let mut frame = Frame::new();
+        draw_document(
+            &mut frame,
+            rect,
+            &state,
+            &cache,
+            &layout_cache,
+            false,
+            &mut measurer,
+        );
+        assert!(frame
+            .hits
+            .regions()
+            .iter()
+            .any(|region| ids::code_copy_offset(region.id) == Some(0)));
     }
 
     #[test]

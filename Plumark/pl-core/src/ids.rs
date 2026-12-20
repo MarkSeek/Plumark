@@ -309,6 +309,19 @@ const DETAILS_TOGGLE_BASE: u64 = 400_000;
 const DETAILS_TOGGLE_END: u64 = 500_000;
 /// Id range for drag handles on the left of blocks, with the offset being the block's starting byte position in the source.
 const BLOCK_HANDLE_BASE: u64 = 500_000;
+const BLOCK_HANDLE_END: u64 = 600_000;
+/// Id range for code-block language selectors, with the offset being the block's starting byte position in the source.
+const CODE_LANGUAGE_BASE: u64 = 600_000;
+const CODE_LANGUAGE_END: u64 = 700_000;
+/// Id range for code-block copy buttons, with the offset being the block's starting byte position in the source.
+const CODE_COPY_BASE: u64 = 700_000;
+const CODE_COPY_END: u64 = 800_000;
+/// Id range for code-block language menu items, indexed in the same order as `pl_ui::code_block::LANGUAGES`.
+const CODE_LANGUAGE_MENU_BASE: u64 = 800_000;
+const CODE_LANGUAGE_MENU_END: u64 = 810_000;
+/// Id range for hovering the body of a code block; clicks still edit the WYSIWYG document.
+const CODE_BLOCK_HOVER_BASE: u64 = 900_000;
+const CODE_BLOCK_HOVER_END: u64 = 1_000_000;
 
 pub fn sidebar_doc(index: usize) -> WidgetId {
     WidgetId::new(SIDEBAR_BASE + index as u64)
@@ -416,6 +429,26 @@ pub fn details_toggle(source: usize) -> WidgetId {
 /// Generate a stable drag-handle Id from a block's starting source offset.
 pub fn block_handle(source: usize) -> WidgetId {
     WidgetId::new(BLOCK_HANDLE_BASE + source as u64)
+}
+
+/// Generate a stable language-selector Id from a code block's starting source offset.
+pub fn code_language_toggle(source: usize) -> WidgetId {
+    WidgetId::new(CODE_LANGUAGE_BASE + source as u64)
+}
+
+/// Generate a stable copy-button Id from a code block's starting source offset.
+pub fn code_copy(source: usize) -> WidgetId {
+    WidgetId::new(CODE_COPY_BASE + source as u64)
+}
+
+/// Generate the Id of a language menu item from its index.
+pub fn code_language_menu(index: usize) -> WidgetId {
+    WidgetId::new(CODE_LANGUAGE_MENU_BASE + index as u64)
+}
+
+/// Generate a stable hover Id from a code block's starting source offset.
+pub fn code_block_hover(source: usize) -> WidgetId {
+    WidgetId::new(CODE_BLOCK_HOVER_BASE + source as u64)
 }
 
 fn parse_index(id: WidgetId, base: u64, end: u64) -> Option<usize> {
@@ -535,7 +568,30 @@ pub fn details_toggle_offset(id: WidgetId) -> Option<usize> {
 
 /// Parse the source offset corresponding to a block handle from a stable Id.
 pub fn block_handle_offset(id: WidgetId) -> Option<usize> {
-    (id.0 >= BLOCK_HANDLE_BASE).then(|| (id.0 - BLOCK_HANDLE_BASE) as usize)
+    (id.0 >= BLOCK_HANDLE_BASE && id.0 < BLOCK_HANDLE_END)
+        .then(|| (id.0 - BLOCK_HANDLE_BASE) as usize)
+}
+
+/// Parse the source offset corresponding to a code-block language selector from a stable Id.
+pub fn code_language_toggle_offset(id: WidgetId) -> Option<usize> {
+    (id.0 >= CODE_LANGUAGE_BASE && id.0 < CODE_LANGUAGE_END)
+        .then(|| (id.0 - CODE_LANGUAGE_BASE) as usize)
+}
+
+/// Parse the source offset corresponding to a code-block copy button from a stable Id.
+pub fn code_copy_offset(id: WidgetId) -> Option<usize> {
+    (id.0 >= CODE_COPY_BASE && id.0 < CODE_COPY_END).then(|| (id.0 - CODE_COPY_BASE) as usize)
+}
+
+/// Parse the index of a code-block language menu item from a stable Id.
+pub fn code_language_menu_index(id: WidgetId) -> Option<usize> {
+    parse_index(id, CODE_LANGUAGE_MENU_BASE, CODE_LANGUAGE_MENU_END)
+}
+
+/// Parse the source offset of a hovered code block from a stable Id.
+pub fn code_block_hover_offset(id: WidgetId) -> Option<usize> {
+    (id.0 >= CODE_BLOCK_HOVER_BASE && id.0 < CODE_BLOCK_HOVER_END)
+        .then(|| (id.0 - CODE_BLOCK_HOVER_BASE) as usize)
 }
 
 /// Parse a block-menu item index from a stable Id.
@@ -640,6 +696,18 @@ mod tests {
         assert_eq!(details_toggle_offset(details_toggle(120)), Some(120));
         assert_eq!(details_toggle_offset(block_handle(120)), None);
         assert_eq!(details_toggle_offset(WYSIWYG_PANE), None);
+        assert_eq!(
+            code_language_toggle_offset(code_language_toggle(120)),
+            Some(120)
+        );
+        assert_eq!(code_copy_offset(code_copy(120)), Some(120));
+        assert_eq!(code_language_menu_index(code_language_menu(4)), Some(4));
+        assert_eq!(code_block_hover_offset(code_block_hover(120)), Some(120));
+        assert_eq!(code_block_hover_offset(code_language_toggle(120)), None);
+        assert_eq!(code_language_toggle_offset(block_handle(120)), None);
+        assert_eq!(block_handle_offset(code_language_toggle(120)), None);
+        assert_eq!(code_copy_offset(code_language_toggle(120)), None);
+        assert_eq!(code_language_menu_index(code_copy(120)), None);
         assert_eq!(block_menu_index(BLOCK_MENU_ADD_BELOW), Some(3));
         assert_eq!(block_menu_index(BLOCK_CONVERT_PARAGRAPH), None);
         assert_eq!(block_convert_index(BLOCK_CONVERT_CODE), Some(8));

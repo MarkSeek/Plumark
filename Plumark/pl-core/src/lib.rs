@@ -612,6 +612,13 @@ pub struct ChatModeMenuState {
     pub anchor: (i32, i32),
 }
 
+/// Code-block language menu, recording its popup anchor and the source offset of the target block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeLanguageMenuState {
+    pub anchor: (i32, i32),
+    pub block_start: usize,
+}
+
 /// Tab context menu, recording its popup anchor and the tab it applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TabContextMenuState {
@@ -729,6 +736,7 @@ pub struct AppState {
     tree_menu: Option<TreeMenuState>,
     tab_menu: Option<TabMenuState>,
     chat_mode_menu: Option<ChatModeMenuState>,
+    code_language_menu: Option<CodeLanguageMenuState>,
     tab_context_menu: Option<TabContextMenuState>,
     tab_drag: Option<TabDrag>,
     pub tree_edit: Option<TreeEdit>,
@@ -879,6 +887,7 @@ impl AppState {
             tree_menu: None,
             tab_menu: None,
             chat_mode_menu: None,
+            code_language_menu: None,
             tab_context_menu: None,
             tab_drag: None,
             tree_edit: None,
@@ -1101,6 +1110,7 @@ impl AppState {
         self.close_link_toolbar();
         self.close_link_edit();
         self.close_chat_mode_menu();
+        self.close_code_language_menu();
         self.context_menu = Some(ContextMenuState { target, anchor });
     }
 
@@ -1170,6 +1180,7 @@ impl AppState {
         self.tab_context_menu = None;
         self.tree_menu = None;
         self.close_chat_mode_menu();
+        self.close_code_language_menu();
         self.block_menu = Some(BlockMenuState {
             anchor,
             block_start: start,
@@ -1274,12 +1285,40 @@ impl AppState {
         self.tree_menu = None;
         self.tab_menu = None;
         self.tab_context_menu = None;
+        self.close_code_language_menu();
         self.chat_mode_menu = Some(ChatModeMenuState { anchor });
     }
 
     /// Close the chat mode selection menu.
     pub fn close_chat_mode_menu(&mut self) {
         self.chat_mode_menu = None;
+    }
+
+    /// Currently open code-block language menu.
+    pub fn code_language_menu(&self) -> Option<CodeLanguageMenuState> {
+        self.code_language_menu
+    }
+
+    /// Open the code-block language menu, closing other overlays at the same time.
+    pub fn open_code_language_menu(&mut self, anchor: (i32, i32), block_start: usize) {
+        self.close_context_menu();
+        self.close_selection_toolbar();
+        self.close_block_menu();
+        self.close_link_toolbar();
+        self.close_link_edit();
+        self.tree_menu = None;
+        self.tab_menu = None;
+        self.tab_context_menu = None;
+        self.close_chat_mode_menu();
+        self.code_language_menu = Some(CodeLanguageMenuState {
+            anchor,
+            block_start,
+        });
+    }
+
+    /// Close the code-block language menu.
+    pub fn close_code_language_menu(&mut self) {
+        self.code_language_menu = None;
     }
 
     /// Currently open tab context menu.
@@ -2305,6 +2344,7 @@ impl AppState {
         self.text_drag = None;
         self.close_selection_toolbar();
         self.close_block_menu();
+        self.close_code_language_menu();
         self.editor_preedit.clear();
         self.wysiwyg_preedit.clear();
     }
@@ -4147,6 +4187,7 @@ impl AppState {
         self.click_tracker = None;
         self.close_selection_toolbar();
         self.close_block_menu();
+        self.close_code_language_menu();
         self.editor_preedit.clear();
         self.wysiwyg_preedit.clear();
         self.doc_scroll_y = 0;
@@ -5940,6 +5981,21 @@ mod tests {
         assert!(state.block_menu().unwrap().convert_open);
         state.close_block_menu();
         assert!(state.block_menu().is_none());
+    }
+
+    #[test]
+    fn code_language_menu_tracks_anchor_and_block() {
+        let mut state = AppState::default();
+        assert!(state.code_language_menu().is_none());
+
+        state.open_code_language_menu((52, 96), 128);
+        let menu = state.code_language_menu().expect("menu should be open");
+        assert_eq!(menu.anchor, (52, 96));
+        assert_eq!(menu.block_start, 128);
+        assert!(state.block_menu().is_none());
+
+        state.close_code_language_menu();
+        assert!(state.code_language_menu().is_none());
     }
 
     #[test]

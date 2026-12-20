@@ -7,6 +7,7 @@ pub mod block_handle;
 pub mod chat;
 pub mod chat_history;
 pub mod chrome;
+pub mod code_block;
 pub mod context_menu;
 pub mod emoji_picker;
 pub mod icons;
@@ -30,6 +31,9 @@ pub use chat_history::{
 pub use chrome::{
     draw_tab_bar, draw_tab_context_menu, draw_tab_menu, draw_window_controls,
     tab_context_menu_rect, tab_drop_index, tab_menu_rect,
+};
+pub use code_block::{
+    draw_copy_button, draw_language_button, draw_language_menu, language_menu_rect, LANGUAGES,
 };
 pub use context_menu::draw_context_menu;
 pub use emoji_picker::{dialog_rect as emoji_dialog_rect, draw as draw_emoji_picker};

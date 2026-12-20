@@ -1460,6 +1460,17 @@ fn draw_layout(
     if let Some(rect) = block_menu_rect(state) {
         pl_ui::block_handle::draw(frame, state, rect, block_convert_menu_rect(state));
     }
+    if let Some(menu) = state.code_language_menu() {
+        let source = state.source_text();
+        let language = wysiwyg::code_block_language(&source, menu.block_start)
+            .unwrap_or_else(|| "text".to_owned());
+        pl_ui::draw_language_menu(
+            frame,
+            state,
+            pl_ui::language_menu_rect(state, menu.anchor),
+            &language,
+        );
+    }
     if let Some(menu) = state.tree_menu() {
         let rect = pl_ui::tree_menu::menu_rect(state, menu.anchor);
         pl_ui::tree_menu::draw_tree_menu(frame, state, rect);

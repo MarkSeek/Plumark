@@ -442,6 +442,7 @@ fn text_target(id: WidgetId) -> Option<TextTarget> {
         ids::EDITOR => Some(TextTarget::Source),
         ids::WYSIWYG_PANE => Some(TextTarget::Wysiwyg),
         ids::CHAT_INPUT => Some(TextTarget::Chat),
+        _ if ids::code_block_hover_offset(id).is_some() => Some(TextTarget::Wysiwyg),
         _ => ids::chat_message_index(id).map(TextTarget::ChatMessage),
     }
 }
@@ -1109,6 +1110,18 @@ impl PlumarkApp {
                         self.handle_block_convert_action(index, focus);
                         return;
                     }
+                    if let Some(index) = hit.and_then(ids::code_language_menu_index) {
+                        let Some(language) = pl_ui::LANGUAGES.get(index).copied() else {
+                            return;
+                        };
+                        let Some(start) =
+                            self.state.code_language_menu().map(|menu| menu.block_start)
+                        else {
+                            return;
+                        };
+                        self.set_code_language(start, language);
+                        return;
+                    }
                     self.state.close_selection_toolbar();
                     if hit.and_then(ids::link_toolbar_index).is_none() {
                         self.state.close_link_toolbar();
@@ -1121,14 +1134,18 @@ impl PlumarkApp {
                         || hit.and_then(ids::tree_menu_index).is_some()
                         || hit.and_then(ids::tab_menu_index).is_some()
                         || hit.and_then(ids::tab_context_menu_index).is_some()
-                        || hit.and_then(ids::chat_mode_menu_index).is_some();
+                        || hit.and_then(ids::chat_mode_menu_index).is_some()
+                        || hit.and_then(ids::code_language_menu_index).is_some()
+                        || hit.and_then(ids::code_language_toggle_offset).is_some()
+                        || hit.and_then(ids::code_copy_offset).is_some();
                     if !on_menu
                         && (self.state.context_menu().is_some()
                             || self.state.block_menu().is_some()
                             || self.state.tree_menu().is_some()
                             || self.state.tab_menu().is_some()
                             || self.state.tab_context_menu().is_some()
-                            || self.state.chat_mode_menu().is_some())
+                            || self.state.chat_mode_menu().is_some()
+                            || self.state.code_language_menu().is_some())
                     {
                         self.state.close_context_menu();
                         self.state.close_block_menu();
@@ -1136,6 +1153,7 @@ impl PlumarkApp {
                         self.state.close_tab_menu();
                         self.state.close_tab_context_menu();
                         self.state.close_chat_mode_menu();
+                        self.state.close_code_language_menu();
                         return;
                     }
                     if hit != Some(ids::TREE_EDIT) && self.state.tree_edit.is_some() {
@@ -1306,6 +1324,7 @@ impl PlumarkApp {
                 self.state.close_link_toolbar();
                 self.state.close_link_edit();
                 self.state.close_chat_mode_menu();
+                self.state.close_code_language_menu();
                 if self.state.emoji_picker.open {
                     let dialog = pl_ui::emoji_dialog_rect(&self.state);
                     let max = pl_ui::emoji_picker::max_scroll(&self.state, dialog);
@@ -3244,6 +3263,23 @@ impl PlumarkApp {
             ids::LINK_DIALOG => return,
             _ => {}
         }
+        if let Some(start) = ids::code_language_toggle_offset(id) {
+            if self
+                .state
+                .code_language_menu()
+                .is_some_and(|menu| menu.block_start == start)
+            {
+                self.state.close_code_language_menu();
+            } else {
+                let anchor = pl_view::viewport_to_design(&self.state, self.state.pointer);
+                self.state.open_code_language_menu(anchor, start);
+            }
+            return;
+        }
+        if let Some(start) = ids::code_copy_offset(id) {
+            self.copy_code_block(start);
+            return;
+        }
         if let Some(start) = ids::details_toggle_offset(id) {
             self.state.toggle_details(start);
             return;
@@ -3789,6 +3825,26 @@ impl PlumarkApp {
         focus.focus(ids::WYSIWYG_PANE);
     }
 
+    /// Replace a fenced code block's info string with the selected language.
+    fn set_code_language(&mut self, start: usize, language: &str) {
+        let source = self.state.source_text();
+        let Some(range) = pl_view::wysiwyg::code_block_language_range(&source, start) else {
+            self.state.close_code_language_menu();
+            return;
+        };
+        self.state
+            .replace_document_bytes(range.start, range.end, language);
+        self.state.close_code_language_menu();
+    }
+
+    /// Copy the plain text of a fenced code block, excluding its fence and info line.
+    fn copy_code_block(&mut self, start: usize) {
+        let source = self.state.source_text();
+        if let Some(text) = pl_view::wysiwyg::code_block_text(&source, start) {
+            pl_clipboard::write_text(&text);
+        }
+    }
+
     /// Execute a block-menu item; "Convert to" only expands the submenu, while other actions take effect immediately.
     fn handle_block_menu_action(&mut self, index: usize, focus: &mut FocusState) {
         let Some(menu) = self.state.block_menu() else {
@@ -4173,6 +4229,10 @@ impl PlumarkApp {
             }
             if self.state.context_menu().is_some() {
                 self.state.close_context_menu();
+                return;
+            }
+            if self.state.code_language_menu().is_some() {
+                self.state.close_code_language_menu();
                 return;
             }
             if self.state.link_toolbar().is_some() {
@@ -7129,6 +7189,34 @@ mod tests {
         app.handle_click(Some(ids::details_toggle(start)), &mut focus, &mut measurer);
         assert!(!app.state.is_details_collapsed(start));
         assert_eq!(app.state.details_revision, before + 2);
+    }
+
+    #[test]
+    fn code_language_selector_switches_fence_language() {
+        let mut app = test_app();
+        app.state.lines = vec![
+            "```rust".to_owned(),
+            "fn main() {}".to_owned(),
+            "```".to_owned(),
+        ];
+        app.state.doc_revision += 1;
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+
+        app.handle_click(
+            Some(ids::code_language_toggle(0)),
+            &mut focus,
+            &mut measurer,
+        );
+        assert_eq!(
+            app.state.code_language_menu().map(|menu| menu.block_start),
+            Some(0)
+        );
+
+        app.set_code_language(0, "python");
+        assert_eq!(app.state.lines[0], "```python");
+        assert!(app.state.code_language_menu().is_none());
+        assert_eq!(app.state.lines[1], "fn main() {}");
     }
 
     #[test]

@@ -43,6 +43,8 @@ pub struct LaidSpan {
     pub chars: Vec<LaidChar>,
     /// Pre-laid-out glyphs for a math formula; `None` for ordinary text.
     pub math: Option<MathLayout>,
+    /// Code-block language lines are kept for caret mapping but drawn by the language selector instead.
+    pub hidden: bool,
 }
 
 /// Relative position of a single character within a span, used for hit testing and caret placement.
@@ -737,6 +739,7 @@ fn layout_with_images(
                             source: block.source.start..block.source.start,
                         }],
                         math: None,
+                        hidden: false,
                     });
                 }
                 let lines = inlines(
@@ -898,6 +901,8 @@ fn layout_with_images(
             BlockKind::Code => {
                 visual = BlockVisual::Code;
                 let lines = code_pieces(block, source, measurer);
+                let language_range = code_block_language_range(source, block.source.start);
+                let first_span = result.spans.len();
                 for (index, line) in lines.iter().enumerate() {
                     push_pieces(
                         &mut result,
@@ -906,6 +911,18 @@ fn layout_with_images(
                         line,
                         pl_theme::body_font_size(),
                     );
+                }
+                // The language is drawn by the selector in `document.rs`, but its spans remain
+                // in the layout so offsets on the info line still map to a caret position.
+                if let Some(range) = language_range {
+                    for span in &mut result.spans[first_span..] {
+                        if !span.source.is_empty()
+                            && span.source.start >= range.start
+                            && span.source.end <= range.end
+                        {
+                            span.hidden = true;
+                        }
+                    }
                 }
                 y += lines.len() as i32 * CODE_LINE_HEIGHT + 30;
             }
@@ -1059,6 +1076,7 @@ fn layout_with_images(
                         source: block.source.clone(),
                     }],
                     math: None,
+                    hidden: false,
                 });
                 y += if image.is_some() {
                     image_height + 30
@@ -1092,6 +1110,7 @@ fn layout_with_images(
                         source: block.source.clone(),
                     }],
                     math: Some(math),
+                    hidden: false,
                 });
                 push_caret_anchor(
                     &mut result,
@@ -1262,6 +1281,7 @@ fn push_caret_anchor(result: &mut DocLayout, x: i32, baseline: i32, font_size: f
             source: offset..offset,
         }],
         math: None,
+        hidden: false,
     });
 }
 
@@ -1414,6 +1434,76 @@ fn inlines(
         lines.pop();
     }
     lines
+}
+
+/// Byte range of the info string on a fenced code block's opening line.
+pub fn code_block_language_range(source: &str, block_start: usize) -> Option<Range<usize>> {
+    let start = block_start.min(source.len());
+    let line_start = source[..start].rfind('\n').map_or(0, |index| index + 1);
+    let line_end = source[line_start..]
+        .find('\n')
+        .map_or(source.len(), |index| line_start + index);
+    let line = &source[line_start..line_end];
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with("```") && !trimmed.starts_with("~~~") {
+        return None;
+    }
+    let marker_start = line_start + (line.len() - trimmed.len());
+    let info_start = marker_start + 3;
+    let info = &source[info_start..line_end];
+    Some(info_start..info_start + info.trim_end().len())
+}
+
+/// Display language of a fenced code block; blocks without an info string use `text`.
+pub fn code_block_language(source: &str, block_start: usize) -> Option<String> {
+    let range = code_block_language_range(source, block_start)?;
+    let language = source[range]
+        .split_whitespace()
+        .next()
+        .unwrap_or("text")
+        .to_owned();
+    Some(language)
+}
+
+/// Plain text of a fenced code block, excluding the fence lines and language info string.
+pub fn code_block_text(source: &str, block_start: usize) -> Option<String> {
+    let range = code_block_language_range(source, block_start)?;
+    let line_start = source[..range.start]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let opening_end = source[line_start..]
+        .find('\n')
+        .map_or(source.len(), |index| line_start + index);
+    let opening = &source[line_start..opening_end];
+    let marker = if opening.trim_start().starts_with("~~~") {
+        "~~~"
+    } else {
+        "```"
+    };
+    let body_start = (opening_end + 1).min(source.len());
+    let mut body_end = source.len();
+    let mut offset = body_start;
+    while offset <= source.len() {
+        let line_end = source[offset..]
+            .find('\n')
+            .map_or(source.len(), |index| offset + index);
+        let line = source[offset..line_end].trim();
+        if line.starts_with(marker) && line[marker.len()..].trim().is_empty() {
+            body_end = offset;
+            break;
+        }
+        if line_end == source.len() {
+            break;
+        }
+        offset = line_end + 1;
+    }
+    let body = source.get(body_start..body_end)?;
+    let text = body
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(text.trim_end_matches('\n').to_owned())
 }
 
 fn code_pieces(
@@ -1667,6 +1757,7 @@ fn push_pieces(result: &mut DocLayout, x: i32, baseline: i32, pieces: &[Piece], 
             color: piece.color,
             chars,
             math: piece.math.clone(),
+            hidden: false,
         });
         advance += piece.width;
     }
@@ -1727,6 +1818,9 @@ fn highlight_ranges(
         .max()
         .unwrap_or(0);
     for span in &layout.spans {
+        if span.hidden {
+            continue;
+        }
         let baseline = span.baseline + y_offset;
         if baseline < visible_top || baseline > visible_bottom {
             continue;
@@ -1982,6 +2076,9 @@ pub fn draw(
 
     // Draw HTML inline backgrounds before the selection so selecting text does not hide the highlight background.
     for span in &layout.spans {
+        if span.hidden {
+            continue;
+        }
         let Some(background) = span.style.background else {
             continue;
         };
@@ -2029,6 +2126,9 @@ pub fn draw(
     }
 
     for span in &layout.spans {
+        if span.hidden {
+            continue;
+        }
         let baseline = span.baseline + y_offset;
         if baseline < visible_top || baseline > visible_bottom {
             continue;
@@ -3511,6 +3611,36 @@ mod tests {
             _ => None,
         });
         assert!(keyword_color.is_some_and(|color| color != pl_theme::CODE));
+        assert!(
+            laid.spans
+                .iter()
+                .any(|span| span.text == "rust" && span.hidden),
+            "language text must stay mapped but be replaced by the selector"
+        );
+    }
+
+    #[test]
+    fn code_block_info_can_be_read_and_copied() {
+        let source = "```rust title=demo\nfn main() {}\n```\n";
+        let start = source.find("```").unwrap();
+        let range = code_block_language_range(source, start).expect("language range");
+        assert_eq!(&source[range.clone()], "rust title=demo");
+        assert_eq!(code_block_language(source, start).as_deref(), Some("rust"));
+        assert_eq!(
+            code_block_text(source, start).as_deref(),
+            Some("fn main() {}")
+        );
+
+        let untagged = "```\nline one\nline two\n```";
+        let start = untagged.find("```").unwrap();
+        assert_eq!(
+            code_block_language(untagged, start).as_deref(),
+            Some("text")
+        );
+        assert_eq!(
+            code_block_text(untagged, start).as_deref(),
+            Some("line one\nline two")
+        );
     }
 
     #[test]
