@@ -759,11 +759,18 @@ fn layout_with_images(
                 let trailing = trailing_source_lines(block, source);
                 // Trailing blank lines belonging to this item in the source have only two cases: separating another list, or acting as a paragraph separator.
                 // The latter (for example a new paragraph after leaving a list) should be hidden like a blank line between ordinary paragraphs, taking no extra height.
+                let next_block = doc.blocks.get(block_index + 1);
                 let followed_by_list = matches!(
-                    doc.blocks.get(block_index + 1).map(|next| &next.kind),
+                    next_block.map(|next| &next.kind),
                     Some(BlockKind::ListItem { .. })
                 );
-                let blank_lines = if followed_by_list {
+                // A parent item's source range includes its nested children and any blank line after them.
+                // When the next rendered block starts inside that range, the trailing blank line belongs
+                // to the document after the whole subtree, not to the parent item, so it must not add
+                // a visual line before the children.
+                let child_follows =
+                    next_block.is_some_and(|next| next.source.start < block.source.end);
+                let blank_lines = if followed_by_list && !child_follows {
                     trailing_blank_lines(block, source)
                 } else {
                     0
@@ -3615,6 +3622,27 @@ mod tests {
         assert_eq!(
             parent_to_child_gap, sibling_gap,
             "nested children should follow the parent with normal item spacing"
+        );
+    }
+
+    #[test]
+    fn nested_list_after_blank_line_keeps_parent_spacing() {
+        let source = "1. Ordered item one\n2. Ordered item two\n   - Nested item\n   - Another nested item\n\n- [x] A completed task\n";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let baseline = |text: &str| {
+            laid.spans
+                .iter()
+                .find(|span| span.text == text)
+                .unwrap_or_else(|| panic!("missing span: {text}"))
+                .baseline
+        };
+        let sibling_gap = baseline("Ordered item two") - baseline("Ordered item one");
+        let parent_to_child_gap = baseline("Nested item") - baseline("Ordered item two");
+        assert_eq!(
+            parent_to_child_gap, sibling_gap,
+            "a blank line after a nested subtree must not add a line before its first child"
         );
     }
 
