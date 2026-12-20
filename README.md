@@ -22,6 +22,28 @@ Plumark is a cross-platform desktop Markdown editor and note-taking application 
 - **Localization** — English source strings with a Chinese translation table, switchable at runtime in Settings.
 - **Undo/redo** with a memory budget for long documents.
 
+## Screenshots
+
+**AI chat — Q&A mode answering a cross-note task search**
+
+![Plumark AI chat panel answering which notes mention tasks](Screenshots/plumark-ai-agent-qa-task-search.png)
+
+**Calendar — monthly overview with per-day tasks**
+
+![Plumark calendar month view with per-day task checkboxes](Screenshots/plumark-calendar-tasks-overview.png)
+
+**Journals — daily notes with tasks, wiki links, and the chat panel**
+
+![Plumark journals page showing daily notes and the chat panel](Screenshots/plumark-journals-daily-notes-chat.png)
+
+**Related panel — outline and tasks aggregated across daily notes**
+
+![Plumark journals page with the Related panel showing outline and tasks](Screenshots/plumark-journals-related-outline-tasks.png)
+
+**WYSIWYG — Markdown table rendering in the Reading List note**
+
+![Plumark WYSIWYG view rendering a Markdown table](Screenshots/plumark-reading-list-table.png)
+
 ## Architecture
 
 The Cargo workspace has 37 members in two layers. Dependencies flow one way: `pl-*` crates may depend on `rr-*` crates, never the reverse.

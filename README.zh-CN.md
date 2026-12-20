@@ -22,6 +22,28 @@ Plumark 是一个跨平台的桌面 Markdown 编辑器与笔记应用，完全�
 - **本地化**——以英文为源语言，提供中文翻译表，可在设置中运行时切换。
 - **撤销/重做**——带内存预算，避免长文档占用过多内存。
 
+## 界面预览
+
+**AI 聊天——Q&A 模式下的跨笔记任务检索**
+
+![Plumark AI 聊天面板回答哪些笔记提到了任务](Screenshots/plumark-ai-agent-qa-task-search.png)
+
+**日历——带每日任务的月度视图**
+
+![Plumark 日历月视图，日期格中显示任务复选框](Screenshots/plumark-calendar-tasks-overview.png)
+
+**日志——每日笔记、任务、双链与聊天面板**
+
+![Plumark 日志页面，展示每日笔记和聊天面板](Screenshots/plumark-journals-daily-notes-chat.png)
+
+**关联面板——汇总每日笔记的大纲与任务**
+
+![Plumark 日志页面的关联面板，显示大纲与任务](Screenshots/plumark-journals-related-outline-tasks.png)
+
+**所见即所得——阅读清单笔记中的 Markdown 表格渲染**
+
+![Plumark WYSIWYG 视图渲染 Markdown 表格](Screenshots/plumark-reading-list-table.png)
+
 ## 架构
 
 Cargo 工作区包含 37 个成员，分为两层。依赖方向是单向的：`pl-*` 可以依赖 `rr-*`，反之不行。
