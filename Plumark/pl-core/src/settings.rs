@@ -527,6 +527,40 @@ impl TextField {
         });
         self.cursor = self.text.len();
     }
+
+    /// Place the caret at a byte offset, optionally keeping the current selection anchor.
+    pub fn set_cursor(&mut self, offset: usize, extend: bool) {
+        let offset = clamp_char_boundary(&self.text, offset);
+        if extend {
+            let anchor = self
+                .selection
+                .map(|value| value.anchor)
+                .unwrap_or(self.cursor);
+            self.selection = Some(TextSelection {
+                anchor,
+                head: offset,
+            });
+        } else {
+            self.selection = None;
+        }
+        self.cursor = offset;
+    }
+
+    /// Select an ordered byte range and leave the caret at its end.
+    pub fn select_range(&mut self, start: usize, end: usize) {
+        let start = clamp_char_boundary(&self.text, start);
+        let end = clamp_char_boundary(&self.text, end.max(start));
+        self.selection = Some(TextSelection {
+            anchor: start,
+            head: end,
+        });
+        self.cursor = end;
+    }
+
+    /// Word boundaries around a byte offset, used by double-click selection.
+    pub fn word_range_at(&self, offset: usize) -> (usize, usize) {
+        super::word_range_in(&self.text, offset)
+    }
 }
 
 /// Persisted settings values that can be applied to the UI.
@@ -868,6 +902,8 @@ pub struct SettingsState {
     pub llm_model: TextField,
     /// Currently focused AI text input; the search box focus is managed by the shell's FocusState.
     pub focused_input: Option<SettingId>,
+    /// AI text input currently being drag-selected.
+    pub dragging_input: Option<SettingId>,
     /// Number of value changes, used by the app layer for persistence.
     pub revision: u64,
 }
@@ -887,6 +923,7 @@ impl Default for SettingsState {
             llm_api_key: TextField::new(String::new()),
             llm_model: TextField::new("gpt-4o-mini".to_owned()),
             focused_input: None,
+            dragging_input: None,
             revision: 0,
         }
     }
@@ -907,6 +944,7 @@ impl SettingsState {
         self.open = false;
         self.preedit.clear();
         self.focused_input = None;
+        self.dragging_input = None;
         self.llm_base_url.preedit.clear();
         self.llm_api_key.preedit.clear();
         self.llm_model.preedit.clear();
@@ -1173,6 +1211,38 @@ mod tests {
         field.select_all();
         field.insert_text("x");
         assert_eq!(field.text, "x");
+    }
+
+    #[test]
+    fn text_field_click_and_drag_update_cursor_and_selection() {
+        let mut field = TextField::new("deepseek-chat".to_owned());
+        field.set_cursor(6, false);
+        assert_eq!(field.cursor, 6);
+        assert_eq!(field.selection, None);
+
+        field.set_cursor(2, true);
+        assert_eq!(field.cursor, 2);
+        assert_eq!(field.selection_range(), Some((2, 6)));
+        field.set_cursor(9, true);
+        assert_eq!(field.selection_range(), Some((6, 9)));
+        field.set_cursor(4, false);
+        assert_eq!(field.selection, None);
+
+        field.select_range(1, 5);
+        assert_eq!(field.selection_range(), Some((1, 5)));
+        assert_eq!(field.cursor, 5);
+        assert_eq!(field.word_range_at(6), (0, 8));
+    }
+
+    #[test]
+    fn text_field_clamps_click_offsets_to_utf8_boundaries() {
+        let mut field = TextField::new("é€".to_owned());
+        field.set_cursor(2, false);
+        assert_eq!(field.cursor, 2);
+        field.set_cursor(3, false);
+        assert_eq!(field.cursor, 2);
+        field.select_range(1, 3);
+        assert_eq!(field.selection_range(), Some((0, 2)));
     }
 
     #[test]

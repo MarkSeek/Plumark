@@ -1500,7 +1500,12 @@ fn draw_layout(
         pl_ui::draw_search_dialog(frame, state, focus.is_focused(ids::SEARCH_INPUT));
     }
     if state.settings.open {
-        pl_ui::draw_settings_dialog(frame, state, focus.is_focused(ids::SETTINGS_SEARCH_INPUT));
+        pl_ui::draw_settings_dialog(
+            frame,
+            state,
+            focus.is_focused(ids::SETTINGS_SEARCH_INPUT),
+            measurer,
+        );
     }
     if state.emoji_picker.open {
         pl_ui::draw_emoji_picker(frame, state, focus.is_focused(ids::EMOJI_SEARCH_INPUT));

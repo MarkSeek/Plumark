@@ -560,6 +560,10 @@ impl App for PlumarkApp {
                     | Some(ids::WYSIWYG_PANE)
                     | Some(ids::CHAT_INPUT)
                     | Some(ids::JOURNALS_PANE)
+                    | Some(ids::SETTINGS_LLM_BASE_URL)
+                    | Some(ids::SETTINGS_LLM_API_KEY)
+                    | Some(ids::SETTINGS_LLM_MODEL)
+                    | Some(ids::SETTINGS_SEARCH_INPUT)
             )
         {
             CursorKind::Text
@@ -584,7 +588,8 @@ impl App for PlumarkApp {
             || self.state.dragging_text().is_some()
             || self.state.dragging_scroll().is_some()
             || self.state.dragging_splitter().is_some()
-            || self.state.dragging_chat_input_resize();
+            || self.state.dragging_chat_input_resize()
+            || self.state.settings.dragging_input.is_some();
         let pointer_move = matches!(event, Event::PointerMove { .. });
         let hovered = self.state.hovered();
         // Pure hovering does not change the journal body; skipping the projection avoids copying the whole source on every move.
@@ -948,7 +953,19 @@ impl PlumarkApp {
             Event::PointerMove { x, y } => {
                 self.state.pointer = (x, y);
                 self.state.set_hovered(hit);
-                if self.state.has_tab_drag() {
+                if let Some(field) = self.state.settings.dragging_input {
+                    self.state.set_resize_cursor(false);
+                    let design_point = pl_view::viewport_to_design(&self.state, (x, y));
+                    let offset = pl_ui::settings_dialog::llm_input_offset_at(
+                        &self.state,
+                        field,
+                        design_point,
+                        measurer,
+                    );
+                    if let Some(text_field) = self.state.settings.text_field_mut(field) {
+                        text_field.set_cursor(offset, true);
+                    }
+                } else if self.state.has_tab_drag() {
                     self.state.set_resize_cursor(false);
                     let design_point = pl_view::viewport_to_design(&self.state, (x, y));
                     let insert_at = pl_ui::tab_drop_index(
@@ -1055,7 +1072,7 @@ impl PlumarkApp {
                 }
                 if self.state.settings.open {
                     if button == rr_input::PointerButton::Left {
-                        self.handle_settings_click(hit, focus, (x, y));
+                        self.handle_settings_click(hit, focus, (x, y), measurer);
                     }
                     return;
                 }
@@ -1244,6 +1261,9 @@ impl PlumarkApp {
             }
             Event::PointerUp { x, y, .. } => {
                 self.state.pointer = (x, y);
+                if let Some(field) = self.state.settings.dragging_input.take() {
+                    self.state.settings.commit_text_field(field);
+                }
                 if let Some((from, moved, insert_at)) = self.state.finish_tab_drag() {
                     if moved {
                         self.state.reorder_tab(from, insert_at);
@@ -1776,6 +1796,7 @@ impl PlumarkApp {
         hit: Option<WidgetId>,
         focus: &mut FocusState,
         point: (i32, i32),
+        measurer: &mut dyn TextMeasurer,
     ) {
         let Some(id) = hit else {
             return;
@@ -1800,6 +1821,18 @@ impl PlumarkApp {
             };
             self.state.settings.focused_input = Some(field);
             focus.focus(id);
+            let design_point = pl_view::viewport_to_design(&self.state, point);
+            let offset = pl_ui::settings_dialog::llm_input_offset_at(
+                &self.state,
+                field,
+                design_point,
+                measurer,
+            );
+            let extend = self.state.modifiers.shift;
+            if let Some(text_field) = self.state.settings.text_field_mut(field) {
+                text_field.set_cursor(offset, extend);
+            }
+            self.state.settings.dragging_input = Some(field);
             return;
         }
         if let Some(index) = ids::settings_category_index(id) {
@@ -5731,10 +5764,20 @@ mod tests {
         assert_eq!(rows[0].id, SettingId::FontSize);
         assert_eq!(app.state.settings.query, "font");
 
-        app.handle_settings_click(Some(ids::settings_row(0)), &mut focus, (0, 0));
+        app.handle_settings_click(
+            Some(ids::settings_row(0)),
+            &mut focus,
+            (0, 0),
+            &mut rr_shell::ApproxMeasurer,
+        );
         assert_eq!(app.state.settings.values.font_size, 17);
         assert_eq!(pl_theme::body_font_size(), 17.0);
-        app.handle_settings_click(Some(ids::settings_step_minus(0)), &mut focus, (0, 0));
+        app.handle_settings_click(
+            Some(ids::settings_step_minus(0)),
+            &mut focus,
+            (0, 0),
+            &mut rr_shell::ApproxMeasurer,
+        );
         assert_eq!(app.state.settings.values.font_size, 16);
         assert!(app.state.settings.revision > 0);
 
@@ -5755,7 +5798,12 @@ mod tests {
             .position(|row| row.id == SettingId::Theme)
             .unwrap();
 
-        app.handle_settings_click(Some(ids::settings_row(theme_index)), &mut focus, (0, 0));
+        app.handle_settings_click(
+            Some(ids::settings_row(theme_index)),
+            &mut focus,
+            (0, 0),
+            &mut rr_shell::ApproxMeasurer,
+        );
         assert_eq!(app.state.settings.values.theme, 1);
         assert_eq!(pl_theme::current_theme(), pl_theme::Theme::Light);
         assert_eq!(
@@ -5763,7 +5811,12 @@ mod tests {
             pl_theme::light::WINDOW
         );
 
-        app.handle_settings_click(Some(ids::settings_row(theme_index)), &mut focus, (0, 0));
+        app.handle_settings_click(
+            Some(ids::settings_row(theme_index)),
+            &mut focus,
+            (0, 0),
+            &mut rr_shell::ApproxMeasurer,
+        );
         assert_eq!(pl_theme::current_theme(), pl_theme::Theme::Dark);
         assert_eq!(pl_theme::resolve_color(pl_theme::WINDOW), pl_theme::WINDOW);
 
@@ -5781,9 +5834,80 @@ mod tests {
             .position(|row| row.id == SettingId::ShowSidebar)
             .unwrap();
         assert!(!app.state.sidebar_collapsed);
-        app.handle_settings_click(Some(ids::settings_row(sidebar_index)), &mut focus, (0, 0));
+        app.handle_settings_click(
+            Some(ids::settings_row(sidebar_index)),
+            &mut focus,
+            (0, 0),
+            &mut rr_shell::ApproxMeasurer,
+        );
         assert!(!app.state.settings.values.show_sidebar);
         assert!(app.state.sidebar_collapsed);
+    }
+
+    #[test]
+    fn settings_llm_input_click_positions_caret_and_drag_selects() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+        press_ctrl(&mut app, ",", &mut focus);
+        app.state.settings.select_category(SettingsCategory::Ai);
+        app.state.settings.values.llm.model = "deepseek-chat".to_owned();
+        app.state.settings.sync_llm_fields();
+
+        let input = pl_ui::settings_dialog::llm_input_rect(&app.state, SettingId::LlmModel)
+            .expect("model input rect");
+        let click = (input.x + 8 + 40, input.y + 14);
+        app.handle_settings_click(
+            Some(ids::settings_llm_input(SettingId::LlmModel)),
+            &mut focus,
+            click,
+            &mut measurer,
+        );
+        assert_eq!(app.state.settings.focused_input, Some(SettingId::LlmModel));
+        assert_eq!(app.state.settings.dragging_input, Some(SettingId::LlmModel));
+        let clicked = app
+            .state
+            .settings
+            .text_field(SettingId::LlmModel)
+            .unwrap()
+            .cursor;
+        assert!(
+            clicked > 0 && clicked < "deepseek-chat".len(),
+            "click landed at byte {clicked}"
+        );
+
+        let later = (input.x + 8 + 90, input.y + 14);
+        app.dispatch_event(
+            Event::PointerMove {
+                x: later.0,
+                y: later.1,
+            },
+            &mut focus,
+            Some(ids::settings_llm_input(SettingId::LlmModel)),
+            &mut measurer,
+        );
+        let (start, end) = app
+            .state
+            .settings
+            .text_field(SettingId::LlmModel)
+            .unwrap()
+            .selection_range()
+            .expect("drag selection");
+        assert_eq!(start, clicked);
+        assert!(end > clicked);
+
+        app.dispatch_event(
+            Event::PointerUp {
+                x: later.0,
+                y: later.1,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            None,
+            &mut measurer,
+        );
+        assert_eq!(app.state.settings.dragging_input, None);
+        assert_eq!(app.state.settings.values.llm.model, "deepseek-chat");
     }
 
     #[test]

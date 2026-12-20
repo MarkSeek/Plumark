@@ -4494,7 +4494,7 @@ fn next_word_offset(value: &str, offset: usize) -> usize {
 }
 
 /// Expand outward from the clicked byte offset to select a word made of characters of the same kind.
-fn word_range_in(value: &str, offset: usize) -> (usize, usize) {
+pub(crate) fn word_range_in(value: &str, offset: usize) -> (usize, usize) {
     let offset = clamp_char_boundary(value, offset);
     let Some(category) = value[offset..]
         .chars()
