@@ -20,9 +20,9 @@ pub mod sidebar;
 pub mod tree_menu;
 
 pub use chat::{
-    chat_input_rect, chat_input_resize_rect, chat_input_text_rect, chat_input_visible_lines,
-    chat_mode_menu_rect, draw_chat_mode_menu, draw_chat_panel, draw_chat_panel_with_markdown,
-    ChatMarkdownRenderer,
+    chat_input_rect, chat_input_resize_rect, chat_input_style, chat_input_text_rect,
+    chat_input_visible_lines, chat_mode_menu_rect, draw_chat_mode_menu, draw_chat_panel,
+    draw_chat_panel_with_markdown, ChatMarkdownRenderer,
 };
 pub use chat_history::{
     draw as draw_chat_history, max_scroll as max_chat_history_scroll,

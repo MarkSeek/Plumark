@@ -3,7 +3,8 @@
 //! The data itself lives in `pl-emoji`; this crate holds only the mutable state shared with UI events,
 //! avoiding a reverse dependency from `pl-core` on higher-level crates.
 
-use super::{clamp_char_boundary, AppState, TextSelection};
+use super::AppState;
+use rr_core::text::TextInput;
 
 /// Which input box receives the shortcode after the picker closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,12 +25,8 @@ impl Default for EmojiTarget {
 pub struct EmojiPickerState {
     pub open: bool,
     pub target: EmojiTarget,
-    pub query: String,
-    /// Query caret, as a byte offset.
-    pub cursor: usize,
-    pub selection: Option<TextSelection>,
-    /// IME pre-edit text, not added to `query` until committed.
-    pub preedit: String,
+    /// Query text box, including caret, selection, and IME pre-edit.
+    pub input: TextInput,
     /// Index of the currently selected result.
     pub selected: usize,
     /// Scroll offset of the results grid, in logical pixels.
@@ -37,131 +34,62 @@ pub struct EmojiPickerState {
 }
 
 impl EmojiPickerState {
+    pub fn query(&self) -> &str {
+        &self.input.text
+    }
+
     pub fn open(&mut self, target: EmojiTarget) {
         self.open = true;
         self.target = target;
-        self.query.clear();
-        self.cursor = 0;
-        self.selection = None;
-        self.preedit.clear();
+        self.input.set_text("");
         self.selected = 0;
         self.scroll_y = 0;
     }
 
     pub fn close(&mut self) {
         self.open = false;
-        self.preedit.clear();
-        self.selection = None;
+        self.input.clear_preedit();
+        self.input.clear_selection();
     }
 
     pub fn query_selection_range(&self) -> Option<(usize, usize)> {
-        self.selection
-            .map(|selection| (selection.start(), selection.end()))
+        self.input.selection_range()
     }
 
     pub fn insert_text(&mut self, value: &str) {
-        if value.is_empty() {
-            return;
-        }
-        let (start, end) = self
-            .query_selection_range()
-            .unwrap_or((self.cursor, self.cursor));
-        let start = clamp_char_boundary(&self.query, start);
-        let end = clamp_char_boundary(&self.query, end);
-        self.query.replace_range(start..end, value);
-        self.cursor = start + value.len();
-        self.selection = None;
+        self.input.insert_text(value);
         self.selected = 0;
     }
 
     pub fn backspace(&mut self) {
-        if let Some((start, end)) = self.query_selection_range() {
-            self.query.replace_range(start..end, "");
-            self.cursor = start;
-            self.selection = None;
-            self.selected = 0;
-            return;
-        }
-        if self.cursor == 0 {
-            return;
-        }
-        let start = self.query[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map(|(index, _)| index)
-            .unwrap_or(0);
-        self.query.replace_range(start..self.cursor, "");
-        self.cursor = start;
+        self.input.backspace();
         self.selected = 0;
     }
 
     pub fn delete_forward(&mut self) {
-        if let Some((start, end)) = self.query_selection_range() {
-            self.query.replace_range(start..end, "");
-            self.cursor = start;
-            self.selection = None;
-            self.selected = 0;
-            return;
-        }
-        if self.cursor >= self.query.len() {
-            return;
-        }
-        let end = self.query[self.cursor..]
-            .char_indices()
-            .nth(1)
-            .map(|(index, _)| self.cursor + index)
-            .unwrap_or(self.query.len());
-        self.query.replace_range(self.cursor..end, "");
+        self.input.delete_forward();
         self.selected = 0;
     }
 
     pub fn move_cursor(&mut self, delta: isize) {
-        self.selection = None;
-        if delta >= 0 {
-            for _ in 0..delta {
-                if self.cursor >= self.query.len() {
-                    break;
-                }
-                self.cursor += self.query[self.cursor..]
-                    .chars()
-                    .next()
-                    .map(char::len_utf8)
-                    .unwrap_or(1);
-            }
-        } else {
-            for _ in 0..(-delta) {
-                if self.cursor == 0 {
-                    break;
-                }
-                self.cursor -= self.query[..self.cursor]
-                    .chars()
-                    .next_back()
-                    .map(char::len_utf8)
-                    .unwrap_or(1);
-            }
-        }
+        self.input.move_cursor(delta as i32, false);
     }
 
     pub fn move_cursor_edge(&mut self, end: bool) {
-        self.selection = None;
-        self.cursor = if end { self.query.len() } else { 0 };
+        self.input.move_cursor_document(end, false);
     }
 
     pub fn select_all(&mut self) {
-        self.selection = Some(TextSelection {
-            anchor: 0,
-            head: self.query.len(),
-        });
-        self.cursor = self.query.len();
+        self.input.select_all();
     }
 
     pub fn set_preedit(&mut self, text: String) {
-        self.preedit = text;
+        self.input.set_preedit(text);
     }
 
     pub fn commit_preedit(&mut self, text: &str) {
         self.insert_text(text);
-        self.preedit.clear();
+        self.input.clear_preedit();
     }
 
     pub fn select(&mut self, index: usize, count: usize) {
@@ -174,13 +102,7 @@ impl EmojiPickerState {
 
     /// Append the pre-edit text to the query for drawing the input box.
     pub fn displayed_query(&self) -> String {
-        let cursor = clamp_char_boundary(&self.query, self.cursor);
-        format!(
-            "{}{}{}",
-            &self.query[..cursor],
-            self.preedit,
-            &self.query[cursor..]
-        )
+        self.input.displayed_text()
     }
 }
 
@@ -213,13 +135,13 @@ mod tests {
         let mut picker = EmojiPickerState::default();
         picker.insert_text("fire");
         picker.backspace();
-        assert_eq!(picker.query, "fir");
+        assert_eq!(picker.query(), "fir");
         picker.move_cursor(-1);
         picker.insert_text("x");
-        assert_eq!(picker.query, "fixr");
+        assert_eq!(picker.query(), "fixr");
         picker.select_all();
         picker.insert_text("cat");
-        assert_eq!(picker.query, "cat");
+        assert_eq!(picker.query(), "cat");
     }
 
     #[test]
@@ -232,7 +154,7 @@ mod tests {
         state.close_emoji_picker();
         assert!(!state.emoji_picker.open);
         state.open_emoji_picker(EmojiTarget::Source);
-        assert_eq!(state.emoji_picker.query, "");
+        assert_eq!(state.emoji_picker.query(), "");
         assert_eq!(state.emoji_picker.target, EmojiTarget::Source);
     }
 }

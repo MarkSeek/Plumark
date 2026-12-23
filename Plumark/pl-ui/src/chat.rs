@@ -12,12 +12,13 @@ use pl_core::{
 };
 use rr_core::{RectI, WidgetId};
 use rr_frame::Frame;
+use rr_widget::{paint_text_input, TextInputMode, TextInputStyle};
 
 use crate::chrome::draw_window_controls;
 use crate::icons::{self, Icon};
 use crate::primitives::{
-    approx_text_width, caret, chat_icon, hover_background, outlined_panel, panel, related_icon,
-    scrollbar, send_icon, text, top_bar_y,
+    approx_text_width, chat_icon, hover_background, outlined_panel, panel, related_icon, scrollbar,
+    send_icon, text, top_bar_y,
 };
 
 /// Icon sizes and baseline compensation for the top Chat/Related tabs: the visible center of the glyphs is about 5px above the baseline.
@@ -109,6 +110,31 @@ pub fn chat_input_text_rect(rect: RectI, height: i32) -> RectI {
 /// Maximum number of wrapped lines that can be fully displayed in the input text area.
 pub fn chat_input_visible_lines(rect: RectI, height: i32) -> i32 {
     (chat_input_text_rect(rect, height).height / CHAT_INPUT_LINE_HEIGHT).max(1)
+}
+
+/// Shared visual style of the Chat composer, used for both drawing and pointer hit testing.
+pub fn chat_input_style(placeholder: String) -> TextInputStyle {
+    TextInputStyle {
+        font_size: pl_theme::FONT_HINT,
+        line_height: CHAT_INPUT_LINE_HEIGHT,
+        padding: 0,
+        radius: 0,
+        mode: TextInputMode::Wrapped,
+        secret: false,
+        placeholder: Some(placeholder),
+        fill: None,
+        border: None,
+        text_color: pl_theme::TEXT,
+        selection_color: pl_theme::SELECTION_DIM,
+        selection_text_color: pl_theme::SELECTION_TEXT,
+        caret_color: pl_theme::CURSOR,
+        placeholder_color: pl_theme::TEXT_MUTED,
+        baseline_offset: Some(17),
+        caret_inset: 0,
+        caret_height: CHAT_INPUT_LINE_HEIGHT,
+        left_inset: 0,
+        right_inset: 0,
+    }
 }
 
 /// Hidden drag region along the top edge of the Chat input box, with its lower edge flush against the top of the input box.
@@ -428,7 +454,7 @@ fn draw_chat_content(
     frame.hit_rect(ids::CHAT_HISTORY, chat_history);
 
     if state.chat_history.open {
-        crate::chat_history::draw(frame, state, rect);
+        crate::chat_history::draw(frame, state, rect, &mut rr_text::ApproxMeasurer);
         return;
     }
 
@@ -713,116 +739,33 @@ fn draw_chat_content(
         pl_theme::BORDER,
     );
     let text_rect = chat_input_text_rect(rect, input_height);
-    frame.hit_rect(ids::CHAT_INPUT, text_rect);
-    state.chat_input_wrap_width.set(text_rect.width as f32);
-
-    let display = state.chat_display_text();
-    let lines = state.chat_input_line_ranges();
-    let content_height = lines.len() as i32 * CHAT_INPUT_LINE_HEIGHT;
-    let max_scroll = (content_height - text_rect.height).max(0);
-    let display_cursor = state.chat_input_to_display_offset(state.chat_cursor);
-    let caret_line = lines
-        .iter()
-        .position(|&(start, end)| display_cursor >= start && display_cursor <= end)
-        .unwrap_or(0);
-    let mut scroll = state.chat_input_scroll_y.get().clamp(0, max_scroll);
-    let caret_top = caret_line as i32 * CHAT_INPUT_LINE_HEIGHT;
-    if caret_top < scroll {
-        scroll = caret_top;
-    } else if caret_top + CHAT_INPUT_LINE_HEIGHT > scroll + text_rect.height {
-        scroll = caret_top + CHAT_INPUT_LINE_HEIGHT - text_rect.height;
-    }
-    scroll = scroll.clamp(0, max_scroll);
-    state.chat_input_scroll_y.set(scroll);
-
-    let selection = state.chat_selection_range().map(|(start, end)| {
-        (
-            state.chat_input_to_display_offset(start),
-            state.chat_input_to_display_offset(end),
-        )
-    });
-
-    frame.push_clip(text_rect);
-    if display.is_empty() {
-        let placeholder = match state.chat_mode {
-            ChatMode::Qa => pl_i18n::tr("Q&A mode: questions only read notes"),
-            ChatMode::Agent => pl_i18n::tr("Agent mode: questions may modify notes"),
-        };
-        text(
-            frame,
-            text_rect.x,
-            text_rect.y + 17,
-            placeholder,
-            pl_theme::FONT_HINT,
-            pl_theme::TEXT_MUTED,
+    let placeholder = match state.chat_mode {
+        ChatMode::Qa => pl_i18n::tr("Q&A mode: questions only read notes"),
+        ChatMode::Agent => pl_i18n::tr("Agent mode: questions may modify notes"),
+    };
+    let style = chat_input_style(placeholder);
+    let layout = state.chat_input.layout.get();
+    let layout = if layout.lines.is_empty() {
+        let layout = rr_widget::layout_text_input(
+            &state.chat_input,
+            &style,
+            text_rect,
+            &mut rr_text::ApproxMeasurer,
         );
+        state.chat_input.layout.set(layout.clone());
+        layout
     } else {
-        for (index, &(start, end)) in lines.iter().enumerate() {
-            let line_top = text_rect.y + index as i32 * CHAT_INPUT_LINE_HEIGHT - scroll;
-            if line_top + CHAT_INPUT_LINE_HEIGHT < text_rect.y || line_top > text_rect.bottom() {
-                continue;
-            }
-            let line_base = state.chat_input_prefix_width(start);
-            if let Some((sel_start, sel_end)) = selection {
-                let from = start.max(sel_start).min(end);
-                let to = sel_end.min(end).max(from);
-                if to > from {
-                    let left =
-                        text_rect.x + (state.chat_input_prefix_width(from) - line_base) as i32;
-                    let width = (state.chat_input_prefix_width(to)
-                        - state.chat_input_prefix_width(from))
-                    .max(1.0) as i32;
-                    frame.rect(
-                        RectI::new(left, line_top, width, CHAT_INPUT_LINE_HEIGHT - 2),
-                        pl_theme::SELECTION_DIM,
-                    );
-                }
-            }
-            text(
-                frame,
-                text_rect.x,
-                line_top + 17,
-                &display[start..end],
-                pl_theme::FONT_HINT,
-                pl_theme::TEXT,
-            );
-            if let Some((sel_start, sel_end)) = selection {
-                let from = start.max(sel_start).min(end);
-                let to = sel_end.min(end).max(from);
-                if to > from {
-                    let left =
-                        text_rect.x + (state.chat_input_prefix_width(from) - line_base) as i32;
-                    text(
-                        frame,
-                        left,
-                        line_top + 17,
-                        &display[from..to],
-                        pl_theme::FONT_HINT,
-                        pl_theme::SELECTION_TEXT,
-                    );
-                }
-            }
-        }
-    }
-    if input_focused {
-        let caret_line_start = lines
-            .get(caret_line.min(lines.len().saturating_sub(1)))
-            .map(|&(start, _)| start)
-            .unwrap_or(0);
-        let caret_x = text_rect.x
-            + (state.chat_input_prefix_width(display_cursor.min(display.len()))
-                - state.chat_input_prefix_width(caret_line_start)) as i32;
-        let caret_top = text_rect.y + caret_line as i32 * CHAT_INPUT_LINE_HEIGHT - scroll;
-        caret(
-            frame,
-            caret_x,
-            caret_top,
-            caret_top + CHAT_INPUT_LINE_HEIGHT,
-            pl_theme::CURSOR,
-        );
-        frame.set_ime_cursor(RectI::new(caret_x, caret_top, 1, CHAT_INPUT_LINE_HEIGHT));
-    }
-    frame.pop_clip();
+        layout
+    };
+    paint_text_input(
+        frame,
+        &state.chat_input,
+        ids::CHAT_INPUT,
+        text_rect,
+        &style,
+        input_focused,
+        &layout,
+    );
 
     // Bottom action row: the mode toggle is to the right of "+", and the send button is at the far right.
     let action_y = input_bottom - 34;
@@ -1302,16 +1245,18 @@ mod tests {
     #[test]
     fn long_chat_input_draws_wrapped_lines_within_composer() {
         let mut state = AppState::default();
-        state.chat_input =
-            "Based on the vault contents I listed, the top-level folders include Journals, MEMORY, and Projects; the detailed list is below"
-                .to_owned();
-        state.chat_cursor = state.chat_input.len();
+        state.chat_input.set_text(
+            "Based on the vault contents I listed, the top-level folders include Journals, MEMORY, and Projects; the detailed list is below",
+        );
         let rect = RectI::new(0, 0, 270, 600);
         let mut frame = Frame::new();
         draw_chat_panel(&mut frame, rect, &state, false);
 
         let input = chat_input_text_rect(rect, state.chat_input_height);
-        let lines = state.chat_input_line_ranges();
+        let (lines, visible) = state
+            .chat_input
+            .layout
+            .with(|layout| (layout.lines.clone(), layout.visible.clone()));
         assert!(
             lines.len() > 1,
             "long input should wrap into multiple lines"
@@ -1343,18 +1288,22 @@ mod tests {
             "with the caret at the end, at least the last two lines should be drawn, got {} lines",
             drawn.len()
         );
-        let visible = &lines[lines.len() - drawn.len()..];
+        let wrapped: Vec<&str> = lines
+            .iter()
+            .map(|&(start, end)| &visible[start..end])
+            .collect();
+        let expected = &wrapped[wrapped.len().saturating_sub(drawn.len())..];
         assert_eq!(
             drawn,
-            visible
+            expected
                 .iter()
-                .map(|&(start, end)| state.chat_input[start..end].to_owned())
+                .map(|line| line.to_string())
                 .collect::<Vec<_>>()
         );
-        for (line, command) in visible.iter().zip(drawn.iter()) {
+        for (line, command) in expected.iter().zip(drawn.iter()) {
             assert!(
                 approx_text_width(command, pl_theme::FONT_HINT) <= input.width as f32 + 1.0,
-                "wrapped line exceeds input width: {command}, range {line:?}"
+                "wrapped line exceeds input width: {command}, line {line:?}"
             );
         }
     }

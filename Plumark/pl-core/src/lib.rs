@@ -23,6 +23,13 @@ use std::{
 use journals::{JournalDate, JournalState};
 use vault::{FileNode, TreeRow};
 
+pub(crate) use rr_core::text::{
+    clamp_char_boundary, next_word_offset, prev_word_offset, word_range_in,
+};
+pub use rr_core::text::{
+    TextBuffer, TextInput, TextInputLayout, TextInputLayoutCache, TextSelection,
+};
+
 /// Byte budget for undo/redo snapshots; the oldest records are dropped once exceeded so long documents do not use too much memory.
 const UNDO_MEMORY_BUDGET: usize = 16 * 1024 * 1024;
 
@@ -66,120 +73,11 @@ pub const CHAT_MESSAGE_GAP: i32 = 8;
 /// Extra height occupied at the bottom of the message list by the handle on the input box's top edge.
 pub const CHAT_INPUT_RESIZE_MARGIN: i32 = 12;
 
-/// Text width estimation and wrapping: shared by chat drawing and scroll estimation to keep the two algorithms from drifting apart.
+/// Shared text width estimation and wrapping, re-exported from `rr_core` for app-layer callers.
 pub mod text_layout {
-    /// Approximately estimate text width, used for wrapping and segment coloring within a line.
-    pub fn approx_text_width(value: &str, font_size: f32) -> f32 {
-        let unit = font_size * 0.58;
-        value
-            .chars()
-            .map(|character| {
-                if character == ' ' {
-                    unit * 0.38
-                } else if "iljtfr.,:;'".contains(character) {
-                    unit * 0.42
-                } else if character.is_ascii() {
-                    unit
-                } else {
-                    font_size
-                }
-            })
-            .sum()
-    }
-
-    /// Hard-break an overlong word by character and return the final segment that can stand alone on a line.
-    fn split_long_word(
-        lines: &mut Vec<String>,
-        word: &str,
-        max_width: f32,
-        font_size: f32,
-    ) -> String {
-        let mut piece = String::new();
-        for character in word.chars() {
-            let candidate = format!("{piece}{character}");
-            if !piece.is_empty() && approx_text_width(&candidate, font_size) > max_width {
-                lines.push(std::mem::take(&mut piece));
-            }
-            piece.push(character);
-        }
-        piece
-    }
-
-    /// Wrap by pixel width; preserve explicit newlines and break very long words or Chinese runs by character when there is no space.
-    pub fn wrap_text(value: &str, max_width: f32, font_size: f32) -> Vec<String> {
-        let max_width = max_width.max(font_size);
-        let mut lines = Vec::new();
-        for paragraph in value.split('\n') {
-            if paragraph.trim().is_empty() {
-                lines.push(String::new());
-                continue;
-            }
-            let mut current = String::new();
-            for word in paragraph.split_whitespace() {
-                if current.is_empty() {
-                    current = if approx_text_width(word, font_size) <= max_width {
-                        word.to_owned()
-                    } else {
-                        split_long_word(&mut lines, word, max_width, font_size)
-                    };
-                    continue;
-                }
-                let candidate = format!("{current} {word}");
-                if approx_text_width(&candidate, font_size) <= max_width {
-                    current = candidate;
-                } else {
-                    lines.push(std::mem::take(&mut current));
-                    current = if approx_text_width(word, font_size) <= max_width {
-                        word.to_owned()
-                    } else {
-                        split_long_word(&mut lines, word, max_width, font_size)
-                    };
-                }
-            }
-            lines.push(current);
-        }
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
-        lines
-    }
-
-    /// Wrap by pixel width and return each line's byte range in the original text; original bytes and whitespace are preserved,
-    /// so input drawing, caret positioning, and selection hits can share it, avoiding offset mismatches from rewriting text.
-    pub fn wrap_ranges(value: &str, max_width: f32, font_size: f32) -> Vec<(usize, usize)> {
-        wrap_ranges_with(value, max_width, font_size, approx_text_width)
-    }
-
-    /// Same wrapping rules as `wrap_ranges`, but character widths are supplied by the caller,
-    /// so drawing and caret placement can use real shaped widths instead of estimates.
-    pub fn wrap_ranges_with(
-        value: &str,
-        max_width: f32,
-        font_size: f32,
-        mut measure: impl FnMut(&str, f32) -> f32,
-    ) -> Vec<(usize, usize)> {
-        let max_width = max_width.max(font_size);
-        let mut lines = Vec::new();
-        let mut line_start = 0usize;
-        let mut width = 0.0f32;
-        for (index, character) in value.char_indices() {
-            if character == '\n' {
-                lines.push((line_start, index));
-                line_start = index + 1;
-                width = 0.0;
-                continue;
-            }
-            let char_width = measure(&character.to_string(), font_size);
-            if width > 0.0 && width + char_width > max_width {
-                lines.push((line_start, index));
-                line_start = index;
-                width = 0.0;
-            }
-            width += char_width;
-        }
-        lines.push((line_start, value.len()));
-        lines
-    }
+    pub use rr_core::text::text_layout::{
+        approx_text_width, wrap_ranges, wrap_ranges_with, wrap_text,
+    };
 
     /// Wrap tool summaries to the available width; drawing and scroll estimation use the same result.
     pub fn chat_tool_lines(entries: &[String], max_width: f32) -> Vec<String> {
@@ -336,9 +234,7 @@ struct EditSnapshot {
     cursor_col: usize,
     wysiwyg_cursor: usize,
     selection: Option<TextSelection>,
-    chat_input: String,
-    chat_cursor: usize,
-    chat_selection: Option<TextSelection>,
+    chat_input: TextInput,
 }
 
 use mock::{ChatMessage, ChatMessageState, ChatRole};
@@ -452,30 +348,6 @@ struct SplitterDrag {
 struct ChatInputDrag {
     start_y: i32,
     start_height: i32,
-}
-
-/// Text selection, represented by an anchor and an active end, both byte offsets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TextSelection {
-    pub anchor: usize,
-    pub head: usize,
-}
-
-impl TextSelection {
-    /// Smaller endpoint of the selection.
-    pub fn start(self) -> usize {
-        self.anchor.min(self.head)
-    }
-
-    /// Larger endpoint of the selection.
-    pub fn end(self) -> usize {
-        self.anchor.max(self.head)
-    }
-
-    /// Whether the selection is empty.
-    pub fn is_empty(self) -> bool {
-        self.anchor == self.head
-    }
 }
 
 /// Scrollbar geometry: track, thumb, and maximum scroll offset are all derived from the content height.
@@ -649,10 +521,8 @@ pub struct TreeMenuState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeEdit {
     pub target: PathBuf,
-    pub text: String,
-    pub cursor: usize,
-    /// All text is selected on entry; typing the first character replaces the default name.
-    pub selected: bool,
+    /// Shared text-input state; all text is selected on entry so typing replaces the default name.
+    pub input: TextInput,
 }
 
 /// Action after a file-tree drag ends: click in place or move the entry.
@@ -801,21 +671,10 @@ pub struct AppState {
     /// Version incremented when fold state changes, used to invalidate the WYSIWYG layout cache.
     pub details_revision: u64,
 
-    pub chat_input: String,
+    /// Multi-line chat input box, sharing the common text-input state and layout cache.
+    pub chat_input: TextInput,
     /// Chat input-box height, adjustable by dragging its top edge.
     pub chat_input_height: i32,
-    /// Caret and selection of the chat input box, both byte offsets into `chat_input`.
-    pub chat_cursor: usize,
-    pub chat_selection: Option<TextSelection>,
-    pub chat_preedit: String,
-    /// Vertical scroll of the input box's wrapped content; adjusted automatically by caret position during drawing.
-    pub chat_input_scroll_y: Cell<i32>,
-    /// Available input-box width filled in during drawing, reused when moving the caret up or down.
-    pub chat_input_wrap_width: Cell<f32>,
-    /// Wrapping result computed with real glyph widths during drawing, shared by drawing, hit testing, and the caret.
-    pub chat_input_lines: RefCell<Vec<(usize, usize)>>,
-    /// Cumulative inline width at each byte offset of the displayed text, used for caret and selection positioning.
-    pub chat_input_advances: RefCell<Vec<f32>>,
     pub chat_messages: Vec<ChatMessage>,
     /// Geometry registered for each message body during drawing, reused for click hits and text selection.
     pub chat_message_bodies: RefCell<Vec<Option<ChatMessageBody>>>,
@@ -855,6 +714,43 @@ pub struct AppState {
     undo_bytes: usize,
     redo_bytes: usize,
     last_edit: Option<UndoMarker>,
+}
+
+/// Adapter that routes `TextBuffer` operations on the chat box through the app's undo history.
+struct ChatInputAdapter<'a>(&'a mut AppState);
+
+impl TextBuffer for ChatInputAdapter<'_> {
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(&self.0.chat_input.text)
+    }
+
+    fn cursor(&self) -> usize {
+        self.0.chat_input.cursor
+    }
+
+    fn set_cursor_raw(&mut self, offset: usize) {
+        self.0.chat_input.set_cursor_raw(offset);
+    }
+
+    fn selection(&self) -> Option<TextSelection> {
+        self.0.chat_input.selection
+    }
+
+    fn set_selection_raw(&mut self, selection: Option<TextSelection>) {
+        self.0.chat_input.selection = selection;
+    }
+
+    fn preedit(&self) -> &str {
+        &self.0.chat_input.preedit
+    }
+
+    fn set_preedit_raw(&mut self, preedit: String) {
+        self.0.chat_input.preedit = preedit;
+    }
+
+    fn replace_range(&mut self, start: usize, end: usize, replacement: &str) {
+        self.0.replace_chat_range(start, end, replacement);
+    }
 }
 
 impl AppState {
@@ -933,15 +829,8 @@ impl AppState {
             wysiwyg_scroll_y: 0,
             collapsed_details: HashSet::new(),
             details_revision: 0,
-            chat_input: String::new(),
+            chat_input: TextInput::default(),
             chat_input_height: DEFAULT_CHAT_INPUT_HEIGHT,
-            chat_cursor: 0,
-            chat_selection: None,
-            chat_preedit: String::new(),
-            chat_input_scroll_y: Cell::new(0),
-            chat_input_wrap_width: Cell::new(0.0),
-            chat_input_lines: RefCell::new(Vec::new()),
-            chat_input_advances: RefCell::new(Vec::new()),
             chat_messages: Vec::new(),
             chat_message_bodies: RefCell::new(Vec::new()),
             chat_message_selection: None,
@@ -1940,14 +1829,10 @@ impl AppState {
 
     /// Enter in-place rename: the entry already exists and its default name is fully selected.
     pub fn begin_tree_edit(&mut self, target: PathBuf, text: String) {
-        let cursor = text.len();
+        let mut input = TextInput::new(text);
+        input.select_all();
         self.tree_menu = None;
-        self.tree_edit = Some(TreeEdit {
-            target,
-            text,
-            cursor,
-            selected: true,
-        });
+        self.tree_edit = Some(TreeEdit { target, input });
     }
 
     pub fn close_tree_edit(&mut self) {
@@ -1976,77 +1861,39 @@ impl AppState {
 
     pub fn insert_tree_edit_text(&mut self, value: &str) {
         if let Some(edit) = self.tree_edit.as_mut() {
-            if edit.selected {
-                edit.text.clear();
-                edit.cursor = 0;
-                edit.selected = false;
-            }
-            let cursor = edit.cursor.min(edit.text.len());
-            edit.text.insert_str(cursor, value);
-            edit.cursor = cursor + value.len();
+            edit.input.insert_text(value);
         }
     }
 
     pub fn tree_edit_backspace(&mut self) {
         if let Some(edit) = self.tree_edit.as_mut() {
-            if edit.selected {
-                edit.text.clear();
-                edit.cursor = 0;
-                edit.selected = false;
-                return;
-            }
-            let cursor = edit.cursor.min(edit.text.len());
-            if let Some((index, _)) = edit.text[..cursor].char_indices().next_back() {
-                edit.text.remove(index);
-                edit.cursor = index;
-            }
+            edit.input.backspace();
         }
     }
 
     pub fn tree_edit_delete_forward(&mut self) {
         if let Some(edit) = self.tree_edit.as_mut() {
-            if edit.selected {
-                edit.text.clear();
-                edit.cursor = 0;
-                edit.selected = false;
-                return;
-            }
-            let cursor = edit.cursor.min(edit.text.len());
-            if cursor < edit.text.len() {
-                edit.text.remove(cursor);
-            }
+            edit.input.delete_forward();
         }
     }
 
     /// Move the caret in an inline input box by a number of characters.
     pub fn move_tree_edit_cursor(&mut self, delta: i32) {
         if let Some(edit) = self.tree_edit.as_mut() {
-            edit.selected = false;
-            let cursor = edit.cursor.min(edit.text.len());
-            let current = edit.text[..cursor].chars().count() as i32;
-            let total = edit.text.chars().count() as i32;
-            let target = (current + delta).clamp(0, total) as usize;
-            edit.cursor = edit
-                .text
-                .char_indices()
-                .nth(target)
-                .map(|(index, _)| index)
-                .unwrap_or(edit.text.len());
+            edit.input.move_cursor(delta, false);
         }
     }
 
     pub fn move_tree_edit_cursor_edge(&mut self, to_end: bool) {
         if let Some(edit) = self.tree_edit.as_mut() {
-            edit.selected = false;
-            edit.cursor = if to_end { edit.text.len() } else { 0 };
+            edit.input.move_cursor_document(to_end, false);
         }
     }
 
     /// On a click in the rename input box, place the caret by byte index and cancel the initial select-all.
     pub fn set_tree_edit_cursor(&mut self, cursor: usize) {
         if let Some(edit) = self.tree_edit.as_mut() {
-            edit.cursor = cursor.min(edit.text.len());
-            edit.selected = false;
+            edit.input.set_cursor(cursor, false);
         }
     }
 
@@ -2718,8 +2565,7 @@ impl AppState {
 
     /// Ordered byte range of the chat input-box selection.
     pub fn chat_selection_range(&self) -> Option<(usize, usize)> {
-        self.chat_selection
-            .map(|selection| (selection.start(), selection.end()))
+        self.chat_input.selection_range()
     }
 
     /// Target of the currently in-progress text drag.
@@ -2802,95 +2648,75 @@ impl AppState {
 
     /// Place the chat input-box caret at a byte offset.
     pub fn set_chat_cursor(&mut self, offset: usize, extend: bool) {
-        let offset = clamp_char_boundary(&self.chat_input, offset);
-        if extend {
-            let anchor = self
-                .chat_selection
-                .map(|selection| selection.anchor)
-                .unwrap_or(self.chat_cursor);
-            self.chat_selection = Some(TextSelection {
-                anchor,
-                head: offset,
-            });
-        } else {
-            self.chat_selection = None;
+        self.chat_input.set_cursor(offset, extend);
+        if !extend {
             self.close_selection_toolbar();
         }
-        self.chat_cursor = offset;
     }
 
     /// Text actually drawn in the input box: pre-edit content is inserted at the caret position.
     pub fn chat_display_text(&self) -> String {
-        let cursor = self.chat_cursor.min(self.chat_input.len());
-        if self.chat_preedit.is_empty() {
-            self.chat_input.clone()
-        } else {
-            format!(
-                "{}{}{}",
-                &self.chat_input[..cursor],
-                self.chat_preedit,
-                &self.chat_input[cursor..]
-            )
-        }
+        self.chat_input.layout.with(|layout| {
+            if layout.visible.is_empty() && !self.chat_input.displayed_text().is_empty() {
+                self.chat_input.displayed_text()
+            } else {
+                layout.visible.clone()
+            }
+        })
     }
 
     /// Map an input-box byte offset to an offset in the displayed text.
     pub fn chat_input_to_display_offset(&self, offset: usize) -> usize {
-        let cursor = self.chat_cursor.min(self.chat_input.len());
-        let offset = offset.min(self.chat_input.len());
-        if self.chat_preedit.is_empty() || offset <= cursor {
-            offset
-        } else {
-            offset + self.chat_preedit.len()
-        }
+        self.chat_input.text_offset_to_display(offset)
     }
 
     /// Map a displayed-text offset back to an input-box byte offset; if it falls inside the pre-edit range, use the caret position.
     pub fn chat_display_to_input_offset(&self, offset: usize) -> usize {
-        let cursor = self.chat_cursor.min(self.chat_input.len());
-        let preedit_len = self.chat_preedit.len();
-        if preedit_len == 0 || offset <= cursor {
-            offset.min(self.chat_input.len())
-        } else if offset < cursor + preedit_len {
-            cursor
-        } else {
-            (offset - preedit_len).min(self.chat_input.len())
-        }
+        self.chat_input.layout.with(|layout| {
+            if layout.offsets.is_empty() {
+                self.chat_input.display_offset_to_text(offset)
+            } else {
+                layout.committed_at(offset)
+            }
+        })
     }
 
     /// Wrap the input-box text using the width filled in during drawing and return each line's byte range.
     pub fn chat_input_line_ranges(&self) -> Vec<(usize, usize)> {
-        let lines = self.chat_input_lines.borrow();
-        if !lines.is_empty() {
-            return lines.clone();
-        }
-        drop(lines);
-        let display = self.chat_display_text();
-        let width = self.chat_input_wrap_width.get();
-        let width = if width <= 0.0 { 1_000_000.0 } else { width };
-        text_layout::wrap_ranges(&display, width, CHAT_TEXT_FONT_SIZE)
+        self.chat_input.layout.with(|layout| {
+            if !layout.lines.is_empty() {
+                return layout.lines.clone();
+            }
+            let display = self.chat_input.displayed_text();
+            text_layout::wrap_ranges(&display, 1_000_000.0, CHAT_TEXT_FONT_SIZE)
+        })
     }
 
     /// Width used when drawing the displayed-text prefix; falls back to an estimated width before drawing.
     pub fn chat_input_prefix_width(&self, offset: usize) -> f32 {
-        let advances = self.chat_input_advances.borrow();
-        if let Some(width) = advances.get(offset.min(advances.len().saturating_sub(1))) {
-            return *width;
-        }
-        drop(advances);
-        let display = self.chat_display_text();
-        text_layout::approx_text_width(&display[..offset.min(display.len())], CHAT_TEXT_FONT_SIZE)
+        self.chat_input.layout.with(|layout| {
+            if let Some(width) = layout
+                .advances
+                .get(offset.min(layout.advances.len().saturating_sub(1)))
+            {
+                return *width;
+            }
+            let display = self.chat_input.displayed_text();
+            text_layout::approx_text_width(
+                &display[..offset.min(display.len())],
+                CHAT_TEXT_FONT_SIZE,
+            )
+        })
+    }
+
+    /// Vertical scroll of the chat input box's wrapped content.
+    pub fn chat_input_scroll_y(&self) -> i32 {
+        self.chat_input.layout.with(|layout| layout.scroll_y)
     }
 
     /// Directly select a byte range in the chat input box.
     pub fn select_chat_range(&mut self, start: usize, end: usize) {
-        let start = clamp_char_boundary(&self.chat_input, start);
-        let end = clamp_char_boundary(&self.chat_input, end.max(start));
-        self.chat_selection = Some(TextSelection {
-            anchor: start,
-            head: end,
-        });
-        self.chat_cursor = end;
+        self.chat_input.select_range(start, end);
     }
 
     /// Currently effective selection in a chat reply body.
@@ -3010,7 +2836,7 @@ impl AppState {
 
     /// Word range containing the click position in the chat input box.
     pub fn chat_word_range_at(&self, offset: usize) -> (usize, usize) {
-        word_range_in(&self.chat_input, offset)
+        self.chat_input.word_range_at(offset)
     }
 
     /// Word range containing the click position in a chat reply body.
@@ -3313,47 +3139,17 @@ impl AppState {
     }
 
     pub fn chat_move_cursor_document(&mut self, to_end: bool) {
-        let offset = if to_end { self.chat_input.len() } else { 0 };
-        self.set_chat_cursor(offset, self.modifiers.shift);
+        self.chat_input
+            .move_cursor_document(to_end, self.modifiers.shift);
     }
 
     pub fn chat_move_cursor_word(&mut self, delta: i32) {
-        let extend = self.modifiers.shift;
-        if !extend {
-            if let Some(selection) = self.chat_selection.take() {
-                self.chat_cursor = if delta < 0 {
-                    selection.start()
-                } else {
-                    selection.end()
-                };
-                return;
-            }
-        }
-        let target = if delta < 0 {
-            prev_word_offset(&self.chat_input, self.chat_cursor)
-        } else {
-            next_word_offset(&self.chat_input, self.chat_cursor)
-        };
-        self.set_chat_cursor(target, extend);
+        self.chat_input
+            .move_cursor_word(delta, self.modifiers.shift);
     }
 
     pub fn chat_delete_word(&mut self, forward: bool) {
-        let (start, end) = self.chat_selection_range().unwrap_or_else(|| {
-            if forward {
-                (
-                    self.chat_cursor,
-                    next_word_offset(&self.chat_input, self.chat_cursor),
-                )
-            } else {
-                (
-                    prev_word_offset(&self.chat_input, self.chat_cursor),
-                    self.chat_cursor,
-                )
-            }
-        });
-        if start < end {
-            self.replace_chat_range(start, end, "");
-        }
+        ChatInputAdapter(self).delete_word(forward);
     }
 
     pub fn scroll_doc(&mut self, delta_lines: f32, max_scroll: i32) {
@@ -3363,10 +3159,10 @@ impl AppState {
 
     /// Replace a byte range in the chat input box and place the caret after the inserted text.
     fn replace_chat_range(&mut self, start: usize, end: usize, replacement: &str) {
-        let start = clamp_char_boundary(&self.chat_input, start);
-        let end = clamp_char_boundary(&self.chat_input, end.max(start));
+        let start = clamp_char_boundary(&self.chat_input.text, start);
+        let end = clamp_char_boundary(&self.chat_input.text, end.max(start));
         let after = start + replacement.len();
-        let before = self.chat_cursor;
+        let before = self.chat_input.cursor;
         let kind = if replacement.is_empty() {
             UndoKind::Delete
         } else if start == end && replacement.chars().count() == 1 {
@@ -3375,130 +3171,47 @@ impl AppState {
             UndoKind::Other
         };
         self.record_edit(UndoGroup::Chat, kind, before, after);
-        self.chat_input.replace_range(start..end, replacement);
-        self.chat_selection = None;
-        self.chat_cursor = after;
+        self.chat_input.replace_range(start, end, replacement);
     }
 
     pub fn chat_insert_text(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let (start, end) = self
-            .chat_selection_range()
-            .unwrap_or((self.chat_cursor, self.chat_cursor));
-        self.replace_chat_range(start, end, text);
+        ChatInputAdapter(self).insert_text(text);
     }
 
     pub fn chat_backspace(&mut self) {
-        if let Some((start, end)) = self.chat_selection_range() {
-            self.replace_chat_range(start, end, "");
-            return;
-        }
-        let offset = self.chat_cursor;
-        if let Some((index, _)) = self.chat_input[..offset].char_indices().next_back() {
-            self.replace_chat_range(index, offset, "");
-        }
+        ChatInputAdapter(self).backspace();
     }
 
     pub fn chat_delete_forward(&mut self) {
-        if let Some((start, end)) = self.chat_selection_range() {
-            self.replace_chat_range(start, end, "");
-            return;
-        }
-        if let Some((index, character)) = self.chat_input[self.chat_cursor..].char_indices().next()
-        {
-            let end = self.chat_cursor + index + character.len_utf8();
-            self.replace_chat_range(self.chat_cursor, end, "");
-        }
+        ChatInputAdapter(self).delete_forward();
     }
 
     /// Move the chat input-box caret by characters, expanding the selection when Shift is held.
     pub fn chat_move_cursor(&mut self, delta: i32) {
-        let extend = self.modifiers.shift;
-        if !extend {
-            if let Some(selection) = self.chat_selection.take() {
-                self.chat_cursor = if delta < 0 {
-                    selection.start()
-                } else {
-                    selection.end()
-                };
-                return;
-            }
-        }
-        let mut cursor = self.chat_cursor;
-        if delta >= 0 {
-            for _ in 0..delta {
-                match self.chat_input[cursor..].chars().next() {
-                    Some(character) => cursor += character.len_utf8(),
-                    None => break,
-                }
-            }
-        } else {
-            for _ in 0..delta.abs() {
-                match self.chat_input[..cursor].char_indices().next_back() {
-                    Some((index, _)) => cursor = index,
-                    None => break,
-                }
-            }
-        }
-        self.set_chat_cursor(cursor, extend);
+        self.chat_input.move_cursor(delta, self.modifiers.shift);
     }
 
-    /// Move the caret up or down by visual line, approximately aligning the same column by character width.
+    /// Move the caret up or down by visual line, using the shared measured wrap layout.
     pub fn chat_move_cursor_vertical(&mut self, delta: i32) {
-        let extend = self.modifiers.shift;
-        let display = self.chat_display_text();
-        let lines = self.chat_input_line_ranges();
-        let display_cursor = self.chat_input_to_display_offset(self.chat_cursor);
-        let line_index = lines
-            .iter()
-            .position(|&(start, end)| display_cursor >= start && display_cursor <= end)
-            .unwrap_or(0);
-        let target = (line_index as i32 + delta).clamp(0, lines.len() as i32 - 1) as usize;
-        if target == line_index {
-            return;
-        }
-        let (start, end) = lines[line_index];
-        let column = self.chat_input_prefix_width(display_cursor.min(end).max(start))
-            - self.chat_input_prefix_width(start);
-        let (target_start, target_end) = lines[target];
-        let target_base = self.chat_input_prefix_width(target_start);
-        let mut offset = target_end;
-        let mut best = f32::INFINITY;
-        for (index, _) in display[target_start..target_end].char_indices() {
-            let at = target_start + index;
-            let diff = (self.chat_input_prefix_width(at) - target_base - column).abs();
-            if diff < best {
-                best = diff;
-                offset = at;
-            }
-        }
-        self.set_chat_cursor(self.chat_display_to_input_offset(offset), extend);
+        self.chat_input
+            .move_cursor_vertical(delta, self.modifiers.shift);
     }
 
     /// Home/End move to the start or end of the current visual line.
     pub fn chat_move_cursor_line_edge(&mut self, end: bool) {
-        let extend = self.modifiers.shift;
-        let display_cursor = self.chat_input_to_display_offset(self.chat_cursor);
-        let (start, end_offset) = self
-            .chat_input_line_ranges()
-            .into_iter()
-            .find(|&(start, end)| display_cursor >= start && display_cursor <= end)
-            .unwrap_or((0, display_cursor));
-        let target = if end { end_offset } else { start };
-        self.set_chat_cursor(self.chat_display_to_input_offset(target), extend);
+        self.chat_input
+            .move_cursor_line_edge(end, self.modifiers.shift);
     }
 
     /// Adjust the vertical scroll of the input box's wrapped content.
     pub fn scroll_chat_input(&self, delta_px: i32, max_scroll: i32) {
-        let scroll = self.chat_input_scroll_y.get() + delta_px;
-        self.chat_input_scroll_y
-            .set(scroll.clamp(0, max_scroll.max(0)));
+        let mut layout = self.chat_input.layout.get();
+        layout.scroll_y = (layout.scroll_y + delta_px).clamp(0, max_scroll.max(0));
+        self.chat_input.layout.set(layout);
     }
 
     pub fn chat_select_all(&mut self) {
-        self.select_chat_range(0, self.chat_input.len());
+        self.chat_input.select_all();
     }
 
     /// Undo the most recent edit; return false when there is nothing to undo.
@@ -3579,8 +3292,8 @@ impl AppState {
     }
 
     fn edit_snapshot(&self) -> EditSnapshot {
-        let bytes =
-            self.lines.iter().map(|line| line.len() + 1).sum::<usize>() + self.chat_input.len();
+        let bytes = self.lines.iter().map(|line| line.len() + 1).sum::<usize>()
+            + self.chat_input.text.len();
         EditSnapshot {
             lines: self.lines.clone(),
             bytes,
@@ -3589,8 +3302,6 @@ impl AppState {
             wysiwyg_cursor: self.wysiwyg_cursor,
             selection: self.selection,
             chat_input: self.chat_input.clone(),
-            chat_cursor: self.chat_cursor,
-            chat_selection: self.chat_selection,
         }
     }
 
@@ -3603,30 +3314,23 @@ impl AppState {
         self.wysiwyg_cursor = snapshot.wysiwyg_cursor;
         self.selection = snapshot.selection;
         self.chat_input = snapshot.chat_input;
-        self.chat_cursor = snapshot.chat_cursor;
-        self.chat_selection = snapshot.chat_selection;
         self.last_edit = None;
     }
 
     pub fn set_chat_preedit(&mut self, text: String) {
-        self.chat_preedit = text;
+        self.chat_input.set_preedit(text);
     }
 
     pub fn commit_chat_preedit(&mut self, text: &str) {
-        self.chat_insert_text(text);
-        self.chat_preedit.clear();
+        self.chat_input.commit_preedit(text);
     }
 
     /// Submit chat input: insert the user message and a Pending assistant message, returning the question text for the background Agent.
     pub fn send_chat(&mut self) -> Option<String> {
-        let input = std::mem::take(&mut self.chat_input);
-        self.chat_cursor = 0;
-        self.chat_selection = None;
-        self.chat_preedit.clear();
-        self.chat_input_scroll_y.set(0);
+        let input = std::mem::take(&mut self.chat_input.text);
+        self.chat_input.clear();
         if input.trim().is_empty() {
-            self.chat_input = input;
-            self.chat_cursor = self.chat_input.len();
+            self.chat_input.set_text(input);
             return None;
         }
         let question = input.trim().to_owned();
@@ -3702,7 +3406,7 @@ impl AppState {
         self.chat_message_cursor = (0, 0);
         self.chat_message_bodies.borrow_mut().clear();
         self.chat_scroll_y = 0;
-        self.chat_input_scroll_y.set(0);
+        self.chat_input.layout.set_scroll_y(0);
     }
 
     /// Sync the current messages into a history entry; do not update the time when content is unchanged, avoiding pointless disk writes.
@@ -3770,9 +3474,6 @@ impl AppState {
         self.chat_history.active_id = None;
         self.clear_chat();
         self.chat_input.clear();
-        self.chat_cursor = 0;
-        self.chat_selection = None;
-        self.chat_preedit.clear();
     }
 
     /// Switch to the given history session; return whether the entry was found.
@@ -3805,10 +3506,6 @@ impl AppState {
         self.chat_scroll_y = 0;
         self.chat_content_height.set(0);
         self.chat_input.clear();
-        self.chat_cursor = 0;
-        self.chat_selection = None;
-        self.chat_preedit.clear();
-        self.chat_input_scroll_y.set(0);
         true
     }
 
@@ -4051,7 +3748,7 @@ impl AppState {
                 return Some(self.source_text());
             }
             if let Some(day) = journals.days.iter().find(|day| day.date == date) {
-                return Some(day.body.clone());
+                return Some(day.body.text.clone());
             }
         }
         journals::body_for(&self.vault_root, date)
@@ -4435,103 +4132,6 @@ fn split_lines(content: &str) -> Vec<String> {
     lines
 }
 
-fn word_category(character: char) -> u8 {
-    if character.is_alphanumeric() || character == '_' {
-        1
-    } else if character.is_whitespace() {
-        2
-    } else {
-        3
-    }
-}
-
-/// Start position of the word before the caret: skip whitespace first, then skip characters of the same kind.
-fn prev_word_offset(value: &str, offset: usize) -> usize {
-    let mut cursor = clamp_char_boundary(value, offset);
-    while let Some((index, character)) = value[..cursor].char_indices().next_back() {
-        if !character.is_whitespace() {
-            break;
-        }
-        cursor = index;
-    }
-    let category = value[..cursor].chars().next_back().map(word_category);
-    while let Some(category) = category {
-        let Some((index, character)) = value[..cursor].char_indices().next_back() else {
-            break;
-        };
-        if word_category(character) != category {
-            break;
-        }
-        cursor = index;
-    }
-    cursor
-}
-
-/// Start position of the word after the caret: consume the current word first, then skip punctuation and whitespace.
-fn next_word_offset(value: &str, offset: usize) -> usize {
-    let mut cursor = clamp_char_boundary(value, offset);
-    if value[cursor..]
-        .chars()
-        .next()
-        .is_some_and(char::is_alphanumeric)
-    {
-        let mut end = cursor;
-        for (index, character) in value[cursor..].char_indices() {
-            if !character.is_alphanumeric() && character != '_' {
-                break;
-            }
-            end = cursor + index + character.len_utf8();
-        }
-        cursor = end;
-    }
-    while let Some(character) = value[cursor..].chars().next() {
-        if character.is_alphanumeric() || character == '_' {
-            break;
-        }
-        cursor += character.len_utf8();
-    }
-    cursor
-}
-
-/// Expand outward from the clicked byte offset to select a word made of characters of the same kind.
-pub(crate) fn word_range_in(value: &str, offset: usize) -> (usize, usize) {
-    let offset = clamp_char_boundary(value, offset);
-    let Some(category) = value[offset..]
-        .chars()
-        .next()
-        .or_else(|| value[..offset].chars().next_back())
-        .map(word_category)
-    else {
-        return (0, 0);
-    };
-    let mut start = offset;
-    while start > 0 {
-        let Some((index, character)) = value[..start].char_indices().next_back() else {
-            break;
-        };
-        if word_category(character) != category {
-            break;
-        }
-        start = index;
-    }
-    let mut end = offset;
-    for (index, character) in value[offset..].char_indices() {
-        if word_category(character) != category {
-            break;
-        }
-        end = offset + index + character.len_utf8();
-    }
-    (start, end)
-}
-
-pub(crate) fn clamp_char_boundary(value: &str, offset: usize) -> usize {
-    let mut offset = offset.min(value.len());
-    while offset > 0 && !value.is_char_boundary(offset) {
-        offset -= 1;
-    }
-    offset
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4543,59 +4143,53 @@ mod tests {
         state
     }
 
-    #[test]
-    fn wrap_text_breaks_long_words_and_keeps_newlines() {
-        let lines = text_layout::wrap_text(
-            "Journals/2026/2026-12/12-19.md, MEMORY/Memory.md\nnext line",
-            100.0,
-            CHAT_TEXT_FONT_SIZE,
-        );
-        assert!(lines.len() > 2);
-        assert_eq!(lines.last().unwrap(), "next line");
-        for line in &lines {
-            assert!(text_layout::approx_text_width(line, CHAT_TEXT_FONT_SIZE) <= 100.001);
-        }
-    }
-
-    #[test]
-    fn wrap_ranges_preserves_original_bytes() {
-        let value = "Hello world, welcome to\nPlumark editor";
-        let lines = text_layout::wrap_ranges(value, 60.0, CHAT_TEXT_FONT_SIZE);
-        assert!(lines.len() > 2);
-        let joined = lines
+    fn set_chat_wrap_layout(state: &mut AppState, width: f32) {
+        let display = state.chat_input.displayed_text();
+        let lines = text_layout::wrap_ranges(&display, width, CHAT_TEXT_FONT_SIZE);
+        let advances = (0..=display.len())
+            .map(|offset| text_layout::approx_text_width(&display[..offset], CHAT_TEXT_FONT_SIZE))
+            .collect();
+        let caret = state
+            .chat_input
+            .text_offset_to_display(state.chat_input.cursor);
+        let caret_line = lines
             .iter()
-            .map(|&(start, end)| &value[start..end])
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(joined.replace('\n', ""), value.replace('\n', ""));
-        for &(start, end) in &lines {
-            assert!(value.is_char_boundary(start) && value.is_char_boundary(end));
-            assert!(start <= end && end <= value.len());
-        }
+            .position(|&(start, end)| caret >= start && caret <= end)
+            .unwrap_or(0);
+        state.chat_input.layout.set(TextInputLayout {
+            lines,
+            advances,
+            visible: display.clone(),
+            offsets: (0..=display.len()).collect(),
+            caret,
+            caret_line,
+            wrap_width: width,
+            ..TextInputLayout::default()
+        });
     }
 
     #[test]
     fn chat_vertical_cursor_moves_between_visual_lines() {
         let mut state = AppState::default();
-        state.chat_input = "abcdefghijklmnopqrstuvwxyz".to_owned();
-        state.chat_input_wrap_width.set(40.0);
-        state.chat_cursor = 2;
-        let before = state.chat_cursor;
+        state.chat_input.set_text("abcdefghijklmnopqrstuvwxyz");
+        state.chat_input.set_cursor(2, false);
+        set_chat_wrap_layout(&mut state, 40.0);
+        let before = state.chat_input.cursor;
         state.chat_move_cursor_vertical(1);
         assert!(
-            state.chat_cursor > before,
+            state.chat_input.cursor > before,
             "moving down should land on the next wrapped line"
         );
         state.chat_move_cursor_vertical(-1);
         assert_eq!(
-            state.chat_cursor, before,
+            state.chat_input.cursor, before,
             "moving up should return to the original column"
         );
         state.chat_move_cursor_line_edge(false);
-        assert_eq!(state.chat_cursor, 0);
-        state.chat_input_wrap_width.set(1_000_000.0);
+        assert_eq!(state.chat_input.cursor, 0);
+        set_chat_wrap_layout(&mut state, 1_000_000.0);
         state.chat_move_cursor_line_edge(true);
-        assert_eq!(state.chat_cursor, state.chat_input.len());
+        assert_eq!(state.chat_input.cursor, state.chat_input.text.len());
     }
 
     #[test]
@@ -4900,7 +4494,7 @@ mod tests {
         loaded
             .ensure_date(&root, today.add_days(JOURNAL_RELATED_FUTURE_DAYS))
             .unwrap();
-        let body = loaded.days[loaded.active].body.clone();
+        let body = loaded.days[loaded.active].body.text.clone();
         let mut state = state_with_mock_docs();
         state.vault_root = root.clone();
         state.active_tab = state
@@ -5219,12 +4813,15 @@ mod tests {
     fn tree_edit_starts_selected_and_replaces_default_name() {
         let mut state = AppState::default();
         state.begin_tree_edit(PathBuf::from("New File"), "New File".to_owned());
-        assert!(state.tree_edit.as_ref().is_some_and(|edit| edit.selected));
+        assert!(state
+            .tree_edit
+            .as_ref()
+            .is_some_and(|edit| edit.input.selection.is_some()));
         state.insert_tree_edit_text("diary");
         let edit = state.tree_edit.as_ref().unwrap();
-        assert_eq!(edit.text, "diary");
-        assert!(!edit.selected);
-        assert_eq!(edit.cursor, "diary".len());
+        assert_eq!(edit.input.text, "diary");
+        assert!(edit.input.selection.is_none());
+        assert_eq!(edit.input.cursor, "diary".len());
     }
 
     #[test]
@@ -5233,10 +4830,13 @@ mod tests {
         state.begin_tree_edit(PathBuf::from("New File"), "New File".to_owned());
         state.set_tree_edit_cursor("N".len());
         let edit = state.tree_edit.as_ref().unwrap();
-        assert!(!edit.selected);
-        assert_eq!(edit.cursor, "N".len());
+        assert!(edit.input.selection.is_none());
+        assert_eq!(edit.input.cursor, "N".len());
         state.set_tree_edit_cursor(usize::MAX);
-        assert_eq!(state.tree_edit.as_ref().unwrap().cursor, "New File".len());
+        assert_eq!(
+            state.tree_edit.as_ref().unwrap().input.cursor,
+            "New File".len()
+        );
     }
 
     #[test]
@@ -5341,13 +4941,13 @@ mod tests {
     #[test]
     fn chat_send_adds_user_and_pending_reply() {
         let mut state = AppState::default();
-        state.chat_input = "hello".to_owned();
+        state.chat_input.set_text("hello");
         assert_eq!(state.send_chat().as_deref(), Some("hello"));
         assert_eq!(state.chat_messages.len(), 2);
         assert_eq!(state.chat_messages[0].role, ChatRole::User);
         assert_eq!(state.chat_messages[1].role, ChatRole::Assistant);
         assert_eq!(state.chat_messages[1].state, ChatMessageState::Pending);
-        assert!(state.chat_input.is_empty());
+        assert!(state.chat_input.text.is_empty());
         state.complete_chat("answer".to_owned(), vec!["read_note".to_owned()], false);
         assert_eq!(state.chat_messages[1].text, "answer");
         assert_eq!(state.chat_messages[1].state, ChatMessageState::Done);
@@ -5356,7 +4956,7 @@ mod tests {
     #[test]
     fn chat_empty_input_is_not_sent_and_mode_toggles() {
         let mut state = AppState::default();
-        state.chat_input = "  ".to_owned();
+        state.chat_input.set_text("  ");
         assert_eq!(state.send_chat(), None);
         assert!(state.chat_messages.is_empty());
         assert_eq!(state.chat_mode, ChatMode::Qa);
@@ -5689,15 +5289,15 @@ mod tests {
     #[test]
     fn chat_drag_selection_and_typed_replacement() {
         let mut state = AppState::default();
-        state.chat_input = "hello world".to_owned();
+        state.chat_input.set_text("hello world");
         state.set_chat_cursor(0, false);
         state.begin_text_drag(TextTarget::Chat);
         state.extend_selection_to(5);
         assert_eq!(state.chat_selection_range(), Some((0, 5)));
         state.chat_insert_text("hi");
-        assert_eq!(state.chat_input, "hi world");
-        assert_eq!(state.chat_cursor, 2);
-        assert_eq!(state.chat_selection, None);
+        assert_eq!(state.chat_input.text, "hi world");
+        assert_eq!(state.chat_input.cursor, 2);
+        assert_eq!(state.chat_input.selection, None);
     }
 
     #[test]
@@ -5760,12 +5360,12 @@ mod tests {
         assert_eq!(state.lines[0], "hello a b");
         assert!(!state.redo());
 
-        state.chat_input = "abc".to_owned();
+        state.chat_input.set_text("abc");
         state.set_chat_cursor(3, false);
         state.chat_insert_text("d");
-        assert_eq!(state.chat_input, "abcd");
+        assert_eq!(state.chat_input.text, "abcd");
         assert!(state.undo());
-        assert_eq!(state.chat_input, "abc");
+        assert_eq!(state.chat_input.text, "abc");
         assert_eq!(state.lines[0], "hello a b");
     }
 
@@ -5779,14 +5379,6 @@ mod tests {
         assert_eq!(state.lines[0], "a");
         assert!(state.undo());
         assert_eq!(state.lines[0], "abc");
-    }
-
-    #[test]
-    fn word_offsets_skip_whitespace_and_punctuation() {
-        assert_eq!(prev_word_offset("hello world", 11), 6);
-        assert_eq!(prev_word_offset("hello  world", 12), 7);
-        assert_eq!(next_word_offset("hello world", 0), 6);
-        assert_eq!(next_word_offset("hello, world", 0), 7);
     }
 
     #[test]

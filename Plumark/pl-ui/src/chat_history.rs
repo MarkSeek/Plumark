@@ -3,10 +3,12 @@
 //! It is drawn inside the Chat panel rather than covering the whole window; the hit entry index refers to the filtered list.
 
 use crate::icons::{self, Icon};
-use crate::primitives::{approx_text_width, caret, hline, outlined_panel, scrollbar, text};
+use crate::primitives::{approx_text_width, hline, outlined_panel, scrollbar, text};
 use pl_core::{ids, scrollbar_geometry, AppState, CHAT_LIST_HEADER_HEIGHT};
 use rr_core::RectI;
 use rr_frame::Frame;
+use rr_text::TextMeasurer;
+use rr_widget::{draw_text_input, hit_text_input_or_measure, TextInputMode, TextInputStyle};
 
 const SEARCH_HEIGHT: i32 = 42;
 const SEARCH_TEXT_X_OFFSET: i32 = 36;
@@ -115,23 +117,51 @@ pub fn row_rect(state: &AppState, panel: RectI, filtered: usize) -> Option<RectI
     None
 }
 
-/// Locate the caret by estimated text width when the search box is clicked.
-pub fn search_cursor_at(state: &AppState, panel: RectI, x: i32) -> usize {
-    let query = &state.chat_history.query;
-    let text_x = search_rect(panel).x + SEARCH_TEXT_X_OFFSET;
-    let target = (x - text_x) as f32;
-    for (index, character) in query.char_indices() {
-        let width = approx_text_width(&query[..index + character.len_utf8()], pl_theme::FONT_META);
-        if width > target {
-            return index;
-        }
+/// Visual style of the inline history search box.
+fn search_style() -> TextInputStyle {
+    TextInputStyle {
+        font_size: META_FONT_SIZE,
+        line_height: 21,
+        padding: 11,
+        radius: 0,
+        mode: TextInputMode::SingleLine,
+        secret: false,
+        placeholder: Some("Search history conversations".to_owned()),
+        fill: None,
+        border: None,
+        text_color: pl_theme::TEXT,
+        selection_color: pl_theme::SELECTION_DIM,
+        selection_text_color: pl_theme::TEXT,
+        caret_color: pl_theme::ACCENT,
+        placeholder_color: pl_theme::TEXT_MUTED,
+        baseline_offset: Some(16),
+        caret_inset: 0,
+        caret_height: 21,
+        left_inset: SEARCH_TEXT_X_OFFSET - 11,
+        right_inset: 6,
     }
-    query.len()
+}
+
+/// Locate the caret from the search box's shared text layout.
+pub fn search_cursor_at(
+    state: &AppState,
+    panel: RectI,
+    point: (i32, i32),
+    measurer: &mut dyn TextMeasurer,
+) -> usize {
+    let search = search_rect(panel);
+    hit_text_input_or_measure(
+        &state.chat_history.input,
+        &search_style(),
+        search,
+        point,
+        measurer,
+    )
 }
 
 /// Draw the history search box and grouped list inside the Chat panel.
-pub fn draw(frame: &mut Frame, state: &AppState, panel: RectI) {
-    draw_search(frame, state, panel);
+pub fn draw(frame: &mut Frame, state: &AppState, panel: RectI, measurer: &mut dyn TextMeasurer) {
+    draw_search(frame, state, panel, measurer);
 
     let list = list_rect(panel);
     if state.chat_history.visible_indices().is_empty() {
@@ -210,9 +240,8 @@ pub fn draw(frame: &mut Frame, state: &AppState, panel: RectI) {
     }
 }
 
-fn draw_search(frame: &mut Frame, state: &AppState, panel: RectI) {
+fn draw_search(frame: &mut Frame, state: &AppState, panel: RectI, measurer: &mut dyn TextMeasurer) {
     let search = search_rect(panel);
-    let history = &state.chat_history;
     outlined_panel(frame, search, 6, pl_theme::INPUT, pl_theme::BORDER);
     icons::draw(
         frame,
@@ -222,66 +251,15 @@ fn draw_search(frame: &mut Frame, state: &AppState, panel: RectI) {
         17,
         pl_theme::ICON,
     );
-    let text_x = search.x + SEARCH_TEXT_X_OFFSET;
-    let baseline = search.y + 27;
-    if history.query.is_empty() && history.preedit.is_empty() {
-        text(
-            frame,
-            text_x,
-            baseline,
-            "Search history conversations",
-            pl_theme::FONT_META,
-            pl_theme::TEXT_MUTED,
-        );
-    } else {
-        if let Some((start, end)) = history.query_selection_range() {
-            if end > start {
-                let start = start.min(history.query.len());
-                let end = end.min(history.query.len());
-                let left =
-                    text_x + approx_text_width(&history.query[..start], pl_theme::FONT_META) as i32;
-                let width =
-                    approx_text_width(&history.query[start..end], pl_theme::FONT_META).max(1.0);
-                frame.rect(
-                    RectI::new(left, search.y + 12, width as i32, 18),
-                    pl_theme::SELECTION_DIM,
-                );
-            }
-        }
-        text(
-            frame,
-            text_x,
-            baseline,
-            history.query.as_str(),
-            pl_theme::FONT_META,
-            pl_theme::TEXT,
-        );
-        if !history.preedit.is_empty() {
-            let query_width = approx_text_width(&history.query, pl_theme::FONT_META) as i32;
-            text(
-                frame,
-                text_x + query_width,
-                baseline,
-                history.preedit.as_str(),
-                pl_theme::FONT_META,
-                pl_theme::TEXT_SECONDARY,
-            );
-        }
-    }
-    let cursor_text = format!(
-        "{}{}",
-        &history.query[..history.cursor.min(history.query.len())],
-        history.preedit
-    );
-    let caret_x = text_x + approx_text_width(&cursor_text, pl_theme::FONT_META) as i32;
-    caret(
+    draw_text_input(
         frame,
-        caret_x.min(search.right() - 6),
-        search.y + 11,
-        search.y + 32,
-        pl_theme::ACCENT,
+        &state.chat_history.input,
+        ids::CHAT_HISTORY_SEARCH_INPUT,
+        search,
+        &search_style(),
+        true,
+        measurer,
     );
-    frame.hit_rect(ids::CHAT_HISTORY_SEARCH_INPUT, search);
 }
 
 fn draw_row(
@@ -407,11 +385,11 @@ mod tests {
             tool_log: Vec::new(),
         });
         state.chat_history.entries = vec![message_entry, entry("b", "KEYWORD title", 0)];
-        state.chat_history.query = "keyword".to_owned();
+        state.chat_history.input.set_text("keyword");
         assert_eq!(state.chat_history.visible_indices(), vec![0, 1]);
-        state.chat_history.query = "first".to_owned();
+        state.chat_history.input.set_text("first");
         assert_eq!(state.chat_history.visible_indices(), vec![0]);
-        state.chat_history.query = "missing".to_owned();
+        state.chat_history.input.set_text("missing");
         assert!(state.chat_history.visible_indices().is_empty());
     }
 

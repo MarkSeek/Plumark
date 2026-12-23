@@ -1464,6 +1464,7 @@ dependencies = [
  "rr-input",
  "rr-platform",
  "rr-shell",
+ "rr-widget",
  "windows",
 ]
 

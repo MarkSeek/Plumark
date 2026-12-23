@@ -33,6 +33,7 @@ rr-platform = { path = "../../RustRaster/rr-platform" }
 rr-core = { path = "../../RustRaster/rr-core" }
 rr-frame = { path = "../../RustRaster/rr-frame" }
 rr-input = { path = "../../RustRaster/rr-input" }
+rr-widget = { path = "../../RustRaster/rr-widget" }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Com",

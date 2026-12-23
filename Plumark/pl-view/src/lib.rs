@@ -805,33 +805,19 @@ pub fn clamped_wysiwyg_hit_offset(
     wysiwyg_hit_offset(state, cache, layout_cache, measurer, clamped)
 }
 
-/// Byte offset corresponding to a chat input-box click, located using the wrap layout and real glyph widths computed while drawing.
+/// Byte offset corresponding to a chat input-box click, using the shared cached wrap layout.
 pub fn chat_position_to_cursor(
     state: &AppState,
     measurer: &mut dyn TextMeasurer,
     point: (i32, i32),
 ) -> usize {
     let input = pl_ui::chat_input_text_rect(chat_panel_rect(state), state.chat_input_height);
-    let display = state.chat_display_text();
-    let lines = state.chat_input_line_ranges();
-    let rel_y = point.1 - input.y + state.chat_input_scroll_y.get();
-    let line_index =
-        (rel_y / pl_core::CHAT_INPUT_LINE_HEIGHT).clamp(0, lines.len() as i32 - 1) as usize;
-    let (start, end) = lines[line_index];
-    let x = point
-        .0
-        .clamp(input.x, input.right().saturating_sub(1).max(input.x));
-    let mut advance = 0.0f32;
-    let mut offset = end;
-    for (index, character) in display[start..end].char_indices() {
-        let width = measurer.measure(&character.to_string(), pl_theme::FONT_HINT, None);
-        if ((x - input.x) as f32) < advance + width * 0.5 {
-            offset = start + index;
-            break;
-        }
-        advance += width;
-    }
-    state.chat_display_to_input_offset(offset)
+    let placeholder = match state.chat_mode {
+        pl_core::ChatMode::Qa => pl_i18n::tr("Q&A mode: questions only read notes"),
+        pl_core::ChatMode::Agent => pl_i18n::tr("Agent mode: questions may modify notes"),
+    };
+    let style = pl_ui::chat_input_style(placeholder);
+    rr_widget::hit_text_input_or_measure(&state.chat_input, &style, input, point, measurer)
 }
 
 /// Byte offset corresponding to a click in a chat reply body; out-of-bounds points are clamped to either end of the body.
@@ -1253,26 +1239,19 @@ fn draw_layout(
 
     let (editor, chat) = panel_rects(state);
     if !state.chat_collapsed {
-        // The input box wraps text using real shaped widths; drawing and hit testing share this result so the caret stays aligned with glyphs.
-        let input_rect = pl_ui::chat_input_text_rect(chat, state.chat_input_height);
-        let display = state.chat_display_text();
-        let lines = pl_core::text_layout::wrap_ranges_with(
-            &display,
-            input_rect.width as f32,
-            pl_theme::FONT_HINT,
-            |text, size| measurer.measure(text, size, None),
+        // Compute the chat input layout with real shaped glyph widths; drawing, caret, and hit testing share it.
+        let chat_input_rect = pl_ui::chat_input_text_rect(chat, state.chat_input_height);
+        let placeholder = match state.chat_mode {
+            pl_core::ChatMode::Qa => pl_i18n::tr("Q&A mode: questions only read notes"),
+            pl_core::ChatMode::Agent => pl_i18n::tr("Agent mode: questions may modify notes"),
+        };
+        let layout = rr_widget::layout_text_input(
+            &state.chat_input,
+            &pl_ui::chat_input_style(placeholder),
+            chat_input_rect,
+            measurer,
         );
-        let mut advances = Vec::with_capacity(display.len() + 1);
-        advances.push(0.0f32);
-        let mut width = 0.0f32;
-        for (_, character) in display.char_indices() {
-            width += measurer.measure(&character.to_string(), pl_theme::FONT_HINT, None);
-            for _ in 0..character.len_utf8() {
-                advances.push(width);
-            }
-        }
-        state.chat_input_lines.replace(lines);
-        state.chat_input_advances.replace(advances);
+        state.chat_input.layout.set(layout);
 
         // Assistant replies are laid out with the WYSIWYG pipeline but are only drawn; no editing hit regions are registered.
         let mut chat_markdown =
@@ -1494,10 +1473,10 @@ fn draw_layout(
     }
     if state.link_edit().is_some() {
         let focused = state.link_edit().map(|edit| edit.field);
-        pl_ui::draw_link_dialog(frame, state, focused);
+        pl_ui::draw_link_dialog(frame, state, focused, measurer);
     }
     if state.search.open {
-        pl_ui::draw_search_dialog(frame, state, focus.is_focused(ids::SEARCH_INPUT));
+        pl_ui::draw_search_dialog(frame, state, focus.is_focused(ids::SEARCH_INPUT), measurer);
     }
     if state.settings.open {
         pl_ui::draw_settings_dialog(
@@ -1508,7 +1487,12 @@ fn draw_layout(
         );
     }
     if state.emoji_picker.open {
-        pl_ui::draw_emoji_picker(frame, state, focus.is_focused(ids::EMOJI_SEARCH_INPUT));
+        pl_ui::draw_emoji_picker(
+            frame,
+            state,
+            focus.is_focused(ids::EMOJI_SEARCH_INPUT),
+            measurer,
+        );
     }
 }
 
@@ -2107,29 +2091,28 @@ mod tests {
     fn chat_input_caret_uses_measured_advances() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.chat_input = "1234567890111233EEEEEEEEerewrewrewr".to_owned();
-        state.chat_cursor = state.chat_input.len();
+        state
+            .chat_input
+            .set_text("1234567890111233EEEEEEEEerewrewrewr");
         let input = pl_ui::chat_input_text_rect(chat_panel_rect(&state), state.chat_input_height);
         let mut focus = FocusState::default();
         focus.focus(ids::CHAT_INPUT);
         let frame = draw_frame_with_focus(&state, &focus, 1.0);
 
-        assert_eq!(
-            state.chat_input_advances.borrow().len(),
-            state.chat_input.len() + 1
-        );
-        assert!(!state.chat_input_lines.borrow().is_empty());
+        let layout = state.chat_input.layout.get();
+        assert_eq!(layout.advances.len(), layout.visible.len() + 1);
+        assert!(!layout.lines.is_empty());
         let caret = frame
             .ime_cursor
             .expect("IME anchor should be set when the input is focused");
-        let lines = state.chat_input_line_ranges();
-        let line_start = lines
+        let line_start = layout
+            .lines
             .iter()
-            .find(|&&(start, end)| state.chat_input.len() >= start && state.chat_input.len() <= end)
+            .find(|&&(start, end)| layout.caret >= start && layout.caret <= end)
             .map(|&(start, _)| start)
             .unwrap_or(0);
-        let prefix = state.chat_input_prefix_width(state.chat_input.len())
-            - state.chat_input_prefix_width(line_start);
+        let prefix = layout.advances.get(layout.caret).copied().unwrap_or(0.0)
+            - layout.advances.get(line_start).copied().unwrap_or(0.0);
         assert_eq!(
             caret.x,
             input.x + prefix as i32,
@@ -2415,7 +2398,7 @@ mod tests {
         state.resize(1112, 647);
         state.set_mode(ViewMode::Source);
         state.search.open = true;
-        state.search.query = "review".to_owned();
+        state.search.input.set_text("review");
         let cache = MarkdownCache::new();
         let layout_cache = wysiwyg::LayoutCache::new();
         let source_cache = source_editor::SourceLayoutCache::new();

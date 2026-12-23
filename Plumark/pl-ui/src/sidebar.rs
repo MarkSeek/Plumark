@@ -4,12 +4,13 @@ use pl_core::{ids, mock::SidebarIcon, scrollbar_geometry, AppState};
 use rr_core::{Color, RectI, WidgetId};
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
+use rr_widget::{draw_text_input, hit_text_input_or_measure, TextInputMode, TextInputStyle};
 
 use crate::icons::{self, Icon};
 use crate::primitives::{
-    approx_text_width, caret, chevron, file_icon, folder_icon, hover_background, outlined_panel,
-    panel, sidebar_toggle_rect, text, thin_scrollbar, tool_button, tree_file_icon, wrap_text,
-    ROW_ICON_X, TREE_FILE_ICON_Y_OFFSET,
+    approx_text_width, chevron, file_icon, folder_icon, hover_background, outlined_panel, panel,
+    sidebar_toggle_rect, text, thin_scrollbar, tool_button, tree_file_icon, wrap_text, ROW_ICON_X,
+    TREE_FILE_ICON_Y_OFFSET,
 };
 
 /// Offset of the MEMORY heading relative to the top of the sidebar.
@@ -194,6 +195,31 @@ fn tree_edit_text_x(state: &AppState, viewport: RectI) -> Option<i32> {
     Some(viewport.x + ROW_ICON_X - ROW_LEFT_PAD + indent + gap)
 }
 
+/// Visual style of the in-place file-tree rename box.
+fn tree_edit_style(editor: RectI, text_x: i32) -> TextInputStyle {
+    TextInputStyle {
+        font_size: pl_theme::FONT_NAV,
+        line_height: editor.height - 8,
+        padding: 4,
+        radius: 0,
+        mode: TextInputMode::SingleLine,
+        secret: false,
+        placeholder: None,
+        fill: None,
+        border: None,
+        text_color: pl_theme::TEXT,
+        selection_color: pl_theme::SELECTION,
+        selection_text_color: pl_theme::TEXT,
+        caret_color: pl_theme::CURSOR,
+        placeholder_color: pl_theme::TEXT_MUTED,
+        baseline_offset: Some(tree_text_baseline(editor.y) - (editor.y + 4)),
+        caret_inset: 0,
+        caret_height: editor.height - 8,
+        left_inset: (text_x - editor.x - 4).max(0),
+        right_inset: 4,
+    }
+}
+
 /// Convert an x coordinate inside the rename input box into a text byte index.
 pub fn tree_edit_cursor_at(
     state: &AppState,
@@ -203,16 +229,16 @@ pub fn tree_edit_cursor_at(
 ) -> Option<usize> {
     let edit = state.tree_edit.as_ref()?;
     let text_x = tree_edit_text_x(state, viewport)?;
-    let target = (x - text_x).max(0) as f32;
-    let mut advance = 0.0;
-    for (index, character) in edit.text.char_indices() {
-        let width = measurer.measure(&character.to_string(), pl_theme::FONT_NAV, None);
-        if advance + width / 2.0 > target {
-            return Some(index);
-        }
-        advance += width;
-    }
-    Some(edit.text.len())
+    let row = state.tree_row_index(&edit.target)?;
+    let y = viewport.y - state.tree_scroll_y + row as i32 * pl_core::TREE_ROW_HEIGHT;
+    let editor = RectI::new(viewport.x, y, viewport.width, pl_core::TREE_ROW_HEIGHT);
+    Some(hit_text_input_or_measure(
+        &edit.input,
+        &tree_edit_style(editor, text_x),
+        editor,
+        (x, editor.y + editor.height / 2),
+        measurer,
+    ))
 }
 
 /// Truncate a filename to the available width so long names do not overlap the scrollbar.
@@ -395,47 +421,15 @@ fn draw_file_tree(
                     tree_file_icon(frame, icon_x, y + TREE_FILE_ICON_Y_OFFSET, pl_theme::ICON);
                 }
                 let text_x = tree_edit_text_x(state, viewport).unwrap_or(icon_x);
-                let available = (editor.right() - text_x - 4).max(0) as f32;
-                let label = truncate_to_width(&edit.text, available, pl_theme::FONT_NAV, measurer);
-                if edit.selected {
-                    let width = measurer
-                        .measure(&label, pl_theme::FONT_NAV, None)
-                        .min(available) as i32;
-                    frame.round_rect(
-                        RectI::new(text_x - 2, editor.y + 4, width + 4, editor.height - 8),
-                        2,
-                        pl_theme::SELECTION,
-                    );
-                }
-                text(
+                draw_text_input(
                     frame,
-                    text_x,
-                    tree_text_baseline(y),
-                    label.as_str(),
-                    pl_theme::FONT_NAV,
-                    pl_theme::TEXT,
+                    &edit.input,
+                    ids::TREE_EDIT,
+                    editor,
+                    &tree_edit_style(editor, text_x),
+                    true,
+                    measurer,
                 );
-                if !edit.selected {
-                    let before = &edit.text[..edit.cursor.min(edit.text.len())];
-                    let caret_x = (text_x
-                        + measurer.measure(before, pl_theme::FONT_NAV, None) as i32)
-                        .min(text_x + available as i32);
-                    let caret_top = editor.y + 4;
-                    caret(
-                        frame,
-                        caret_x,
-                        caret_top,
-                        editor.y + editor.height - 4,
-                        pl_theme::CURSOR,
-                    );
-                    frame.set_ime_cursor(RectI::new(
-                        caret_x,
-                        caret_top,
-                        1,
-                        (editor.height - 8).max(1),
-                    ));
-                }
-                frame.hit_rect(ids::TREE_EDIT, editor);
             }
         }
     }
@@ -917,7 +911,7 @@ mod tests {
             .commands
             .iter()
             .find_map(|command| match command {
-                rr_frame::DrawCommand::RoundRect { rect, color, .. }
+                rr_frame::DrawCommand::FillRect { rect, color }
                     if *color == pl_theme::SELECTION =>
                 {
                     Some(*rect)
@@ -927,7 +921,7 @@ mod tests {
             .expect("rename select-all should draw a highlight");
         let measured = measurer.measure(name, pl_theme::FONT_NAV, None) as i32;
         assert!(
-            highlight.width >= measured + 4,
+            highlight.width >= measured,
             "highlight width should cover the measured glyph width"
         );
     }

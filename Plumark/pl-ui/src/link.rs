@@ -4,10 +4,13 @@
 
 use pl_core::{ids, AppState, LinkEditField};
 use rr_core::RectI;
+use rr_core::WidgetId;
 use rr_frame::Frame;
+use rr_text::TextMeasurer;
+use rr_widget::{draw_text_input, hit_text_input_or_measure, TextInputMode, TextInputStyle};
 
 use crate::icons::{self, Icon};
-use crate::primitives::{approx_text_width, caret, outlined_panel, text, vline};
+use crate::primitives::{approx_text_width, outlined_panel, text, vline};
 
 const DIALOG_WIDTH: i32 = 420;
 const DIALOG_HEIGHT: i32 = 208;
@@ -125,8 +128,60 @@ pub fn draw_link_toolbar(frame: &mut Frame, state: &AppState, rect: RectI) {
     }
 }
 
+/// Visual style of a link dialog input field.
+fn field_style(rect: RectI) -> TextInputStyle {
+    TextInputStyle {
+        font_size: FONT,
+        line_height: rect.height - 16,
+        padding: 8,
+        radius: 0,
+        mode: TextInputMode::SingleLine,
+        secret: false,
+        placeholder: None,
+        fill: None,
+        border: None,
+        text_color: pl_theme::TEXT,
+        selection_color: pl_theme::SELECTION_DIM,
+        selection_text_color: pl_theme::TEXT,
+        caret_color: pl_theme::CURSOR,
+        placeholder_color: pl_theme::TEXT_MUTED,
+        baseline_offset: Some(15),
+        caret_inset: 0,
+        caret_height: rect.height - 16,
+        left_inset: 2,
+        right_inset: 6,
+    }
+}
+
+/// Byte offset in a link dialog field for a click in design coordinates.
+pub fn field_cursor_at(
+    state: &AppState,
+    field: LinkEditField,
+    point: (i32, i32),
+    measurer: &mut dyn TextMeasurer,
+) -> usize {
+    let Some(edit) = state.link_edit() else {
+        return 0;
+    };
+    let dialog = dialog_rect(state);
+    let input = match field {
+        LinkEditField::Label => &edit.label,
+        LinkEditField::Destination => &edit.destination,
+    };
+    let rect = match field {
+        LinkEditField::Label => label_input_rect(dialog),
+        LinkEditField::Destination => destination_input_rect(dialog),
+    };
+    hit_text_input_or_measure(input, &field_style(rect), rect, point, measurer)
+}
+
 /// Draw the edit link dialog; the caller should ensure it sits above other overlays.
-pub fn draw_link_dialog(frame: &mut Frame, state: &AppState, focused: Option<LinkEditField>) {
+pub fn draw_link_dialog(
+    frame: &mut Frame,
+    state: &AppState,
+    focused: Option<LinkEditField>,
+    measurer: &mut dyn TextMeasurer,
+) {
     let Some(edit) = state.link_edit() else {
         return;
     };
@@ -174,6 +229,7 @@ pub fn draw_link_dialog(frame: &mut Frame, state: &AppState, focused: Option<Lin
         ids::LINK_DIALOG_LABEL_INPUT,
         &edit.label,
         focused == Some(LinkEditField::Label),
+        measurer,
     );
     draw_field(
         frame,
@@ -181,6 +237,7 @@ pub fn draw_link_dialog(frame: &mut Frame, state: &AppState, focused: Option<Lin
         ids::LINK_DIALOG_DESTINATION_INPUT,
         &edit.destination,
         focused == Some(LinkEditField::Destination),
+        measurer,
     );
 
     draw_button(
@@ -202,47 +259,21 @@ pub fn draw_link_dialog(frame: &mut Frame, state: &AppState, focused: Option<Lin
 fn draw_field(
     frame: &mut Frame,
     rect: RectI,
-    id: rr_core::WidgetId,
+    id: WidgetId,
     field: &pl_core::LinkTextField,
     focused: bool,
+    measurer: &mut dyn TextMeasurer,
 ) {
     outlined_panel(frame, rect, 6, pl_theme::INPUT, pl_theme::BORDER);
-    frame.hit_rect(id, rect);
-    let text_x = rect.x + 10;
-    let baseline = rect.y + 23;
-    let displayed = field.displayed();
-    if let Some((start, end)) = field.selection_range() {
-        let start_x =
-            text_x + approx_text_width(&displayed[..start.min(displayed.len())], FONT) as i32;
-        let width = approx_text_width(
-            &displayed[start.min(displayed.len())..end.min(displayed.len())],
-            FONT,
-        )
-        .max(1.0) as i32;
-        frame.rect(
-            RectI::new(start_x, rect.y + 8, width, rect.height - 16),
-            pl_theme::SELECTION_DIM,
-        );
-    }
-    text(frame, text_x, baseline, &displayed, FONT, pl_theme::TEXT);
-    if focused {
-        let before = approx_text_width(&displayed[..field.cursor.min(displayed.len())], FONT);
-        let caret_x = text_x + before as i32;
-        let caret_top = rect.y + 8;
-        caret(
-            frame,
-            caret_x,
-            caret_top,
-            rect.bottom() - 8,
-            pl_theme::CURSOR,
-        );
-        frame.set_ime_cursor(RectI::new(
-            caret_x,
-            caret_top,
-            1,
-            (rect.bottom() - 8 - caret_top).max(1),
-        ));
-    }
+    draw_text_input(
+        frame,
+        field,
+        id,
+        rect,
+        &field_style(rect),
+        focused,
+        measurer,
+    );
 }
 
 fn draw_button(

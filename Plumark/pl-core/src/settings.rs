@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use super::{clamp_char_boundary, AppState, TextSelection, ViewMode};
+use super::{AppState, TextInput, ViewMode};
 
 /// Left-hand navigation category in the settings panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -326,7 +326,7 @@ pub const ROWS: &[SettingRow] = &[
 
 /// Rows in the active category; with a search query, all matches across categories are returned.
 pub fn visible_rows(state: &AppState) -> Vec<SettingRow> {
-    let query = state.settings.query.trim();
+    let query = state.settings.query().trim();
     ROWS.iter()
         .copied()
         .filter(|row| {
@@ -397,171 +397,7 @@ impl Default for LlmSettings {
 }
 
 /// Editing state of a single-line text input in the settings panel.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TextField {
-    pub text: String,
-    pub cursor: usize,
-    pub selection: Option<TextSelection>,
-    pub preedit: String,
-}
-
-impl TextField {
-    pub fn new(text: String) -> Self {
-        let cursor = text.len();
-        Self {
-            text,
-            cursor,
-            selection: None,
-            preedit: String::new(),
-        }
-    }
-
-    pub fn displayed(&self) -> String {
-        if self.preedit.is_empty() {
-            return self.text.clone();
-        }
-        let mut value = self.text.clone();
-        let cursor = clamp_char_boundary(&value, self.cursor);
-        value.insert_str(cursor, &self.preedit);
-        value
-    }
-
-    pub fn selection_range(&self) -> Option<(usize, usize)> {
-        self.selection.map(|value| (value.start(), value.end()))
-    }
-
-    pub fn set_preedit(&mut self, value: String) {
-        self.preedit = value;
-    }
-
-    pub fn commit_preedit(&mut self, value: &str) {
-        self.preedit.clear();
-        self.insert_text(value);
-    }
-
-    pub fn insert_text(&mut self, value: &str) {
-        if value.is_empty() {
-            return;
-        }
-        let (start, end) = self.selection_range().unwrap_or((self.cursor, self.cursor));
-        let start = clamp_char_boundary(&self.text, start);
-        let end = clamp_char_boundary(&self.text, end);
-        self.text.replace_range(start..end, value);
-        self.cursor = start + value.len();
-        self.selection = None;
-    }
-
-    pub fn backspace(&mut self) {
-        if let Some((start, end)) = self.selection_range() {
-            self.text.replace_range(start..end, "");
-            self.cursor = start;
-            self.selection = None;
-            return;
-        }
-        if self.cursor == 0 {
-            return;
-        }
-        let start = self.text[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map(|(index, _)| index)
-            .unwrap_or(0);
-        self.text.replace_range(start..self.cursor, "");
-        self.cursor = start;
-    }
-
-    pub fn delete_forward(&mut self) {
-        if let Some((start, end)) = self.selection_range() {
-            self.text.replace_range(start..end, "");
-            self.cursor = start;
-            self.selection = None;
-            return;
-        }
-        if self.cursor >= self.text.len() {
-            return;
-        }
-        let end = self.text[self.cursor..]
-            .char_indices()
-            .nth(1)
-            .map(|(index, _)| self.cursor + index)
-            .unwrap_or(self.text.len());
-        self.text.replace_range(self.cursor..end, "");
-    }
-
-    pub fn move_cursor(&mut self, delta: isize) {
-        self.selection = None;
-        if delta >= 0 {
-            for _ in 0..delta {
-                if self.cursor >= self.text.len() {
-                    break;
-                }
-                self.cursor += self.text[self.cursor..]
-                    .chars()
-                    .next()
-                    .map(char::len_utf8)
-                    .unwrap_or(1);
-            }
-        } else {
-            for _ in 0..(-delta) {
-                if self.cursor == 0 {
-                    break;
-                }
-                self.cursor -= self.text[..self.cursor]
-                    .chars()
-                    .next_back()
-                    .map(char::len_utf8)
-                    .unwrap_or(1);
-            }
-        }
-    }
-
-    pub fn move_cursor_edge(&mut self, end: bool) {
-        self.selection = None;
-        self.cursor = if end { self.text.len() } else { 0 };
-    }
-
-    pub fn select_all(&mut self) {
-        self.selection = Some(TextSelection {
-            anchor: 0,
-            head: self.text.len(),
-        });
-        self.cursor = self.text.len();
-    }
-
-    /// Place the caret at a byte offset, optionally keeping the current selection anchor.
-    pub fn set_cursor(&mut self, offset: usize, extend: bool) {
-        let offset = clamp_char_boundary(&self.text, offset);
-        if extend {
-            let anchor = self
-                .selection
-                .map(|value| value.anchor)
-                .unwrap_or(self.cursor);
-            self.selection = Some(TextSelection {
-                anchor,
-                head: offset,
-            });
-        } else {
-            self.selection = None;
-        }
-        self.cursor = offset;
-    }
-
-    /// Select an ordered byte range and leave the caret at its end.
-    pub fn select_range(&mut self, start: usize, end: usize) {
-        let start = clamp_char_boundary(&self.text, start);
-        let end = clamp_char_boundary(&self.text, end.max(start));
-        self.selection = Some(TextSelection {
-            anchor: start,
-            head: end,
-        });
-        self.cursor = end;
-    }
-
-    /// Word boundaries around a byte offset, used by double-click selection.
-    pub fn word_range_at(&self, offset: usize) -> (usize, usize) {
-        super::word_range_in(&self.text, offset)
-    }
-}
+pub type TextField = TextInput;
 
 /// Persisted settings values that can be applied to the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -888,12 +724,8 @@ fn choice_labels(id: SettingId) -> Option<&'static [&'static str]> {
 pub struct SettingsState {
     pub open: bool,
     pub category: SettingsCategory,
-    /// Committed text in the search box.
-    pub query: String,
-    pub cursor: usize,
-    pub selection: Option<TextSelection>,
-    /// IME pre-edit text.
-    pub preedit: String,
+    /// Search box state shared with all other text inputs.
+    pub input: TextInput,
     pub scroll_y: i32,
     pub values: SettingsValues,
     /// Three text inputs in the AI settings.
@@ -913,10 +745,7 @@ impl Default for SettingsState {
         Self {
             open: false,
             category: SettingsCategory::General,
-            query: String::new(),
-            cursor: 0,
-            selection: None,
-            preedit: String::new(),
+            input: TextInput::default(),
             scroll_y: 0,
             values: SettingsValues::default(),
             llm_base_url: TextField::new(String::new()),
@@ -930,32 +759,29 @@ impl Default for SettingsState {
 }
 
 impl SettingsState {
+    pub fn query(&self) -> &str {
+        &self.input.text
+    }
+
     pub fn open(&mut self) {
         self.open = true;
-        self.cursor = self.query.len();
-        self.selection = Some(TextSelection {
-            anchor: 0,
-            head: self.query.len(),
-        });
+        self.input.select_all();
         self.scroll_y = 0;
     }
 
     pub fn close(&mut self) {
         self.open = false;
-        self.preedit.clear();
+        self.input.clear_preedit();
         self.focused_input = None;
         self.dragging_input = None;
-        self.llm_base_url.preedit.clear();
-        self.llm_api_key.preedit.clear();
-        self.llm_model.preedit.clear();
+        self.llm_base_url.clear_preedit();
+        self.llm_api_key.clear_preedit();
+        self.llm_model.clear_preedit();
     }
 
     pub fn select_category(&mut self, category: SettingsCategory) {
         self.category = category;
-        self.query.clear();
-        self.cursor = 0;
-        self.selection = None;
-        self.preedit.clear();
+        self.input.clear();
         self.scroll_y = 0;
     }
 
@@ -1008,120 +834,48 @@ impl SettingsState {
 
     /// Ordered selection range in the search box.
     pub fn query_selection_range(&self) -> Option<(usize, usize)> {
-        self.selection
-            .map(|selection| (selection.start(), selection.end()))
+        self.input.selection_range()
     }
 
     /// Text shown in the search box, including uncommitted pre-edit.
     pub fn displayed_query(&self) -> String {
-        if self.preedit.is_empty() {
-            return self.query.clone();
-        }
-        let cursor = self.cursor.min(self.query.len());
-        let mut value = self.query.clone();
-        value.insert_str(cursor, &self.preedit);
-        value
+        self.input.displayed_text()
     }
 
     pub fn set_preedit(&mut self, value: String) {
-        self.preedit = value;
+        self.input.set_preedit(value);
     }
 
     pub fn commit_preedit(&mut self, value: &str) {
-        self.preedit.clear();
-        self.insert_text(value);
+        self.input.commit_preedit(value);
+        self.scroll_y = 0;
     }
 
     pub fn insert_text(&mut self, value: &str) {
-        if value.is_empty() {
-            return;
-        }
-        let (start, end) = self
-            .query_selection_range()
-            .unwrap_or((self.cursor, self.cursor));
-        let start = clamp_char_boundary(&self.query, start);
-        let end = clamp_char_boundary(&self.query, end);
-        self.query.replace_range(start..end, value);
-        self.cursor = start + value.len();
-        self.selection = None;
+        self.input.insert_text(value);
         self.scroll_y = 0;
     }
 
     pub fn backspace(&mut self) {
-        if let Some((start, end)) = self.query_selection_range() {
-            self.query.replace_range(start..end, "");
-            self.cursor = start;
-            self.selection = None;
-            return;
-        }
-        if self.cursor == 0 {
-            return;
-        }
-        let start = self.query[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map(|(index, _)| index)
-            .unwrap_or(0);
-        self.query.replace_range(start..self.cursor, "");
-        self.cursor = start;
+        self.input.backspace();
+        self.scroll_y = 0;
     }
 
     pub fn delete_forward(&mut self) {
-        if let Some((start, end)) = self.query_selection_range() {
-            self.query.replace_range(start..end, "");
-            self.cursor = start;
-            self.selection = None;
-            return;
-        }
-        if self.cursor >= self.query.len() {
-            return;
-        }
-        let end = self.query[self.cursor..]
-            .char_indices()
-            .nth(1)
-            .map(|(index, _)| self.cursor + index)
-            .unwrap_or(self.query.len());
-        self.query.replace_range(self.cursor..end, "");
+        self.input.delete_forward();
+        self.scroll_y = 0;
     }
 
     pub fn move_cursor(&mut self, delta: isize) {
-        self.selection = None;
-        if delta >= 0 {
-            for _ in 0..delta {
-                if self.cursor >= self.query.len() {
-                    break;
-                }
-                self.cursor += self.query[self.cursor..]
-                    .chars()
-                    .next()
-                    .map(char::len_utf8)
-                    .unwrap_or(1);
-            }
-        } else {
-            for _ in 0..(-delta) {
-                if self.cursor == 0 {
-                    break;
-                }
-                self.cursor -= self.query[..self.cursor]
-                    .chars()
-                    .next_back()
-                    .map(char::len_utf8)
-                    .unwrap_or(1);
-            }
-        }
+        self.input.move_cursor(delta as i32, false);
     }
 
     pub fn move_cursor_edge(&mut self, end: bool) {
-        self.selection = None;
-        self.cursor = if end { self.query.len() } else { 0 };
+        self.input.move_cursor_document(end, false);
     }
 
     pub fn select_all(&mut self) {
-        self.selection = Some(TextSelection {
-            anchor: 0,
-            head: self.query.len(),
-        });
-        self.cursor = self.query.len();
+        self.input.select_all();
     }
 }
 
@@ -1203,7 +957,7 @@ mod tests {
     #[test]
     fn text_field_edits_respect_utf8_boundaries() {
         let mut field = TextField::new("é€".to_owned());
-        field.move_cursor(-1);
+        field.move_cursor(-1, false);
         field.insert_text("A");
         assert_eq!(field.text, "éA€");
         field.backspace();

@@ -3,7 +3,8 @@
 //! These types live in `pl-core` so `pl-search` (which depends on `pl-core`) and
 //! `pl-view` (which only reads `AppState`) can share one set of data without creating a dependency cycle.
 
-use super::{clamp_char_boundary, AppState, TextSelection};
+use super::AppState;
+use rr_core::text::TextInput;
 
 /// Source of a hit: document body or file name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,13 +40,8 @@ pub struct SearchHit {
 #[derive(Debug, Clone, Default)]
 pub struct SearchState {
     pub open: bool,
-    pub query: String,
-    /// Query caret, as a byte offset.
-    pub cursor: usize,
-    /// Query selection, as byte offsets.
-    pub selection: Option<TextSelection>,
-    /// IME pre-edit text, shown at the caret but not yet added to `query`.
-    pub preedit: String,
+    /// Query text box, including caret, selection, and IME pre-edit.
+    pub input: TextInput,
     pub case_sensitive: bool,
     pub hits: Vec<SearchHit>,
     /// Index of the currently selected result.
@@ -55,16 +51,16 @@ pub struct SearchState {
 }
 
 impl SearchState {
+    pub fn query(&self) -> &str {
+        &self.input.text
+    }
+
     /// Open the dialog and select all existing query text so a new keyword can be typed directly.
     pub fn open(&mut self) {
         self.open = true;
-        self.cursor = self.query.len();
-        self.selection = Some(TextSelection {
-            anchor: 0,
-            head: self.query.len(),
-        });
+        self.input.select_all();
         self.scroll_y = 0;
-        self.selected = if self.query.is_empty() {
+        self.selected = if self.input.text.is_empty() {
             0
         } else {
             self.selected.min(self.hits.len().saturating_sub(1))
@@ -74,129 +70,57 @@ impl SearchState {
     /// Close the dialog while keeping the query and hits for editor highlighting.
     pub fn close(&mut self) {
         self.open = false;
-        self.preedit.clear();
+        self.input.clear_preedit();
     }
 
     /// Ordered selection range within the query.
     pub fn query_selection_range(&self) -> Option<(usize, usize)> {
-        self.selection
-            .map(|selection| (selection.start(), selection.end()))
+        self.input.selection_range()
     }
 
     /// Replace the entire query directly.
     pub fn set_query(&mut self, value: &str) {
-        self.query = value.to_owned();
-        self.cursor = self.query.len();
-        self.selection = None;
-        self.preedit.clear();
+        self.input.set_text(value);
     }
 
     /// Insert text, replacing the current selection.
     pub fn insert_text(&mut self, value: &str) {
-        if value.is_empty() {
-            return;
-        }
-        let (start, end) = self
-            .query_selection_range()
-            .unwrap_or((self.cursor, self.cursor));
-        let start = clamp_char_boundary(&self.query, start);
-        let end = clamp_char_boundary(&self.query, end);
-        self.query.replace_range(start..end, value);
-        self.cursor = start + value.len();
-        self.selection = None;
+        self.input.insert_text(value);
     }
 
     /// Backspace: delete the selection when one exists, otherwise delete the character before the caret.
     pub fn backspace(&mut self) {
-        if let Some((start, end)) = self.query_selection_range() {
-            self.query.replace_range(start..end, "");
-            self.cursor = start;
-            self.selection = None;
-            return;
-        }
-        if self.cursor == 0 {
-            return;
-        }
-        let start = self.query[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map(|(index, _)| index)
-            .unwrap_or(0);
-        self.query.replace_range(start..self.cursor, "");
-        self.cursor = start;
+        self.input.backspace();
     }
 
     /// Delete: delete the selection when one exists, otherwise delete the character after the caret.
     pub fn delete_forward(&mut self) {
-        if let Some((start, end)) = self.query_selection_range() {
-            self.query.replace_range(start..end, "");
-            self.cursor = start;
-            self.selection = None;
-            return;
-        }
-        if self.cursor >= self.query.len() {
-            return;
-        }
-        let end = self.query[self.cursor..]
-            .char_indices()
-            .nth(1)
-            .map(|(index, _)| self.cursor + index)
-            .unwrap_or(self.query.len());
-        self.query.replace_range(self.cursor..end, "");
+        self.input.delete_forward();
     }
 
     /// Move the caret by characters and clear the selection.
     pub fn move_cursor(&mut self, delta: isize) {
-        self.selection = None;
-        if delta >= 0 {
-            for _ in 0..delta {
-                if self.cursor >= self.query.len() {
-                    break;
-                }
-                self.cursor += self.query[self.cursor..]
-                    .chars()
-                    .next()
-                    .map(char::len_utf8)
-                    .unwrap_or(1);
-            }
-        } else {
-            for _ in 0..(-delta) {
-                if self.cursor == 0 {
-                    break;
-                }
-                self.cursor -= self.query[..self.cursor]
-                    .chars()
-                    .next_back()
-                    .map(char::len_utf8)
-                    .unwrap_or(1);
-            }
-        }
+        self.input.move_cursor(delta as i32, false);
     }
 
     /// Move the caret to the start or end of the query.
     pub fn move_cursor_edge(&mut self, end: bool) {
-        self.selection = None;
-        self.cursor = if end { self.query.len() } else { 0 };
+        self.input.move_cursor_document(end, false);
     }
 
     /// Select the whole query.
     pub fn select_all(&mut self) {
-        self.selection = Some(TextSelection {
-            anchor: 0,
-            head: self.query.len(),
-        });
-        self.cursor = self.query.len();
+        self.input.select_all();
     }
 
     /// Set the IME pre-edit text.
     pub fn set_preedit(&mut self, text: String) {
-        self.preedit = text;
+        self.input.set_preedit(text);
     }
 
     /// Commit IME text at the caret.
     pub fn commit_preedit(&mut self, text: &str) {
-        self.insert_text(text);
-        self.preedit.clear();
+        self.input.commit_preedit(text);
     }
 
     /// Select the given result, clamped to the valid range.
@@ -206,7 +130,7 @@ impl SearchState {
 
     /// With no query the dialog shows recent files; with a query it shows search results.
     pub fn showing_recent(&self) -> bool {
-        self.query.is_empty()
+        self.input.text.is_empty()
     }
 
     /// Select a row in the recent-file list; reset to zero when there are no rows.
@@ -221,13 +145,7 @@ impl SearchState {
 
     /// Append the pre-edit text to the query for drawing the input box.
     pub fn displayed_query(&self) -> String {
-        let cursor = clamp_char_boundary(&self.query, self.cursor);
-        format!(
-            "{}{}{}",
-            &self.query[..cursor],
-            self.preedit,
-            &self.query[cursor..]
-        )
+        self.input.displayed_text()
     }
 }
 
@@ -256,15 +174,15 @@ mod tests {
     fn insert_and_delete_query_respects_cursor_and_selection() {
         let mut state = SearchState::default();
         state.insert_text("review");
-        assert_eq!(state.query, "review");
+        assert_eq!(state.query(), "review");
         state.backspace();
-        assert_eq!(state.query, "revie");
+        assert_eq!(state.query(), "revie");
         state.move_cursor(-1);
         state.delete_forward();
-        assert_eq!(state.query, "revi");
+        assert_eq!(state.query(), "revi");
         state.select_all();
         state.insert_text("note");
-        assert_eq!(state.query, "note");
+        assert_eq!(state.query(), "note");
     }
 
     #[test]
@@ -272,9 +190,9 @@ mod tests {
         let mut state = SearchState::default();
         state.insert_text("€€€€");
         state.move_cursor(-2);
-        assert_eq!(state.cursor, "€€".len());
+        assert_eq!(state.input.cursor, "€€".len());
         state.backspace();
-        assert_eq!(state.query, "€€€");
+        assert_eq!(state.query(), "€€€");
     }
 
     #[test]
@@ -284,9 +202,9 @@ mod tests {
         state.move_cursor(-1);
         state.set_preedit("€".to_owned());
         assert_eq!(state.displayed_query(), "a€b");
-        assert_eq!(state.query, "ab");
+        assert_eq!(state.query(), "ab");
         state.commit_preedit("€");
-        assert_eq!(state.query, "a€b");
-        assert!(state.preedit.is_empty());
+        assert_eq!(state.query(), "a€b");
+        assert!(state.input.preedit.is_empty());
     }
 }

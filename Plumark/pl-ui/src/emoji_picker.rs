@@ -6,8 +6,10 @@
 use pl_core::{ids, scrollbar_geometry, AppState};
 use rr_core::RectI;
 use rr_frame::Frame;
+use rr_text::TextMeasurer;
+use rr_widget::{draw_text_input, hit_text_input_or_measure, TextInputMode, TextInputStyle};
 
-use crate::primitives::{approx_text_width, caret, outlined_panel, scrollbar, text};
+use crate::primitives::{outlined_panel, scrollbar, text};
 
 /// Dialog dimensions and grid cell size.
 const DIALOG_WIDTH: i32 = 460;
@@ -84,7 +86,7 @@ fn content_height(grid: RectI, count: usize) -> i32 {
 /// Maximum scroll offset of the grid.
 pub fn max_scroll(state: &AppState, dialog: RectI) -> i32 {
     let grid = grid_rect(dialog);
-    let count = pl_emoji::search(&state.emoji_picker.query).len();
+    let count = pl_emoji::search(state.emoji_picker.query()).len();
     (content_height(grid, count) - grid.height).max(0)
 }
 
@@ -108,8 +110,50 @@ pub fn reveal_selected(state: &mut AppState) {
         .clamp(0, max_scroll(state, dialog));
 }
 
+/// Visual style of the emoji search box.
+fn search_style() -> TextInputStyle {
+    TextInputStyle {
+        font_size: pl_theme::FONT_BODY,
+        line_height: 20,
+        padding: 9,
+        radius: 0,
+        mode: TextInputMode::SingleLine,
+        secret: false,
+        placeholder: None,
+        fill: None,
+        border: None,
+        text_color: pl_theme::TEXT,
+        selection_color: pl_theme::SELECTION_DIM,
+        selection_text_color: pl_theme::TEXT,
+        caret_color: pl_theme::ACCENT,
+        placeholder_color: pl_theme::TEXT_MUTED,
+        baseline_offset: Some(16),
+        caret_inset: 0,
+        caret_height: 20,
+        left_inset: 1,
+        right_inset: 6,
+    }
+}
+
+/// Byte offset in the emoji search box for a click in design coordinates.
+pub fn cursor_at(state: &AppState, point: (i32, i32), measurer: &mut dyn TextMeasurer) -> usize {
+    let input = search_input_rect(dialog_rect(state));
+    hit_text_input_or_measure(
+        &state.emoji_picker.input,
+        &search_style(),
+        input,
+        point,
+        measurer,
+    )
+}
+
 /// Draw the emoji panel. The caller should invoke this after other overlays to keep it on top.
-pub fn draw(frame: &mut Frame, state: &AppState, input_focused: bool) {
+pub fn draw(
+    frame: &mut Frame,
+    state: &AppState,
+    input_focused: bool,
+    measurer: &mut dyn TextMeasurer,
+) {
     let dialog = dialog_rect(state);
     frame.rect(
         RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
@@ -145,29 +189,18 @@ pub fn draw(frame: &mut Frame, state: &AppState, input_focused: bool) {
 
     let input = search_input_rect(dialog);
     frame.round_rect(input, 6, pl_theme::HOVER);
-    let query = state.emoji_picker.displayed_query();
-    text(
+    draw_text_input(
         frame,
-        input.x + 10,
-        input.y + 25,
-        &query,
-        pl_theme::FONT_BODY,
-        pl_theme::TEXT,
+        &state.emoji_picker.input,
+        ids::EMOJI_SEARCH_INPUT,
+        input,
+        &search_style(),
+        input_focused,
+        measurer,
     );
-    if input_focused {
-        let picker = &state.emoji_picker;
-        let caret_at = (picker.cursor + picker.preedit.len()).min(query.len());
-        let before_caret = query.get(..caret_at).unwrap_or(&query);
-        let cursor_x = input.x + 10 + approx_text_width(before_caret, pl_theme::FONT_BODY) as i32;
-        let caret_x = cursor_x.min(input.right() - 6);
-        let caret_top = input.y + 9;
-        caret(frame, caret_x, caret_top, input.y + 29, pl_theme::ACCENT);
-        frame.set_ime_cursor(RectI::new(caret_x, caret_top, 1, 20));
-    }
-    frame.hit_rect(ids::EMOJI_SEARCH_INPUT, input);
 
     let grid = grid_rect(dialog);
-    let results = pl_emoji::search(&state.emoji_picker.query);
+    let results = pl_emoji::search(state.emoji_picker.query());
     let scroll_y = state.emoji_picker.scroll_y;
     for (index, emoji) in results.iter().enumerate() {
         let Some(cell) = cell_rect(grid, index, scroll_y) else {
@@ -242,7 +275,7 @@ mod tests {
     fn emoji_hits_are_registered_above_dialog() {
         let state = AppState::default();
         let mut frame = Frame::new();
-        draw(&mut frame, &state, false);
+        draw(&mut frame, &state, false, &mut rr_text::ApproxMeasurer);
         let dialog_index = frame
             .hits
             .regions()

@@ -2,7 +2,7 @@
 //!
 //! `pl-core` holds only in-memory structures; JSON reading and writing is done by `pl-config` into the corresponding vault's session directory.
 
-use super::{clamp_char_boundary, TextSelection};
+use super::TextInput;
 use crate::mock::{ChatMessage, ChatRole};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -88,143 +88,74 @@ pub struct ChatHistoryState {
     pub open: bool,
     /// List scroll offset, in logical pixels.
     pub scroll_y: i32,
-    /// Search keyword.
-    pub query: String,
-    /// Caret byte offset in the search box.
-    pub cursor: usize,
-    pub selection: Option<TextSelection>,
-    /// IME pre-edit text, not added to `query` until committed.
-    pub preedit: String,
+    /// Search box state shared with all other text inputs.
+    pub input: TextInput,
 }
 
 impl ChatHistoryState {
+    pub fn query(&self) -> &str {
+        &self.input.text
+    }
+
     pub fn open(&mut self) {
         self.open = true;
         self.scroll_y = 0;
-        self.query.clear();
-        self.cursor = 0;
-        self.selection = None;
-        self.preedit.clear();
+        self.input.clear();
     }
 
     pub fn close(&mut self) {
         self.open = false;
-        self.selection = None;
-        self.preedit.clear();
+        self.input.clear_selection();
+        self.input.clear_preedit();
     }
 
     pub fn set_preedit(&mut self, text: String) {
-        self.preedit = text;
+        self.input.set_preedit(text);
     }
 
     pub fn commit_preedit(&mut self, text: &str) {
-        self.insert_text(text);
-        self.preedit.clear();
+        self.input.commit_preedit(text);
+        self.scroll_y = 0;
     }
 
     pub fn query_selection_range(&self) -> Option<(usize, usize)> {
-        self.selection
-            .map(|selection| (selection.start(), selection.end()))
+        self.input.selection_range()
     }
 
     pub fn insert_text(&mut self, value: &str) {
         if value.is_empty() {
             return;
         }
-        let (start, end) = self
-            .query_selection_range()
-            .unwrap_or((self.cursor, self.cursor));
-        let start = clamp_char_boundary(&self.query, start);
-        let end = clamp_char_boundary(&self.query, end);
-        self.query.replace_range(start..end, value);
-        self.cursor = start + value.len();
-        self.selection = None;
+        self.input.insert_text(value);
         self.scroll_y = 0;
     }
 
     pub fn backspace(&mut self) {
-        if let Some((start, end)) = self.query_selection_range() {
-            if end > start {
-                self.query.replace_range(start..end, "");
-                self.cursor = start;
-                self.selection = None;
-                self.scroll_y = 0;
-                return;
-            }
-        }
-        let cursor = self.cursor.min(self.query.len());
-        if cursor == 0 {
-            return;
-        }
-        let start = self.query[..cursor]
-            .char_indices()
-            .next_back()
-            .map(|(index, _)| index)
-            .unwrap_or(0);
-        self.query.replace_range(start..cursor, "");
-        self.cursor = start;
+        self.input.backspace();
         self.scroll_y = 0;
     }
 
     pub fn delete_forward(&mut self) {
-        if let Some((start, end)) = self.query_selection_range() {
-            if end > start {
-                self.query.replace_range(start..end, "");
-                self.cursor = start;
-                self.selection = None;
-                self.scroll_y = 0;
-                return;
-            }
-        }
-        let cursor = self.cursor.min(self.query.len());
-        if cursor >= self.query.len() {
-            return;
-        }
-        let end = self.query[cursor..]
-            .chars()
-            .next()
-            .map(|character| cursor + character.len_utf8())
-            .unwrap_or(self.query.len());
-        self.query.replace_range(cursor..end, "");
+        self.input.delete_forward();
         self.scroll_y = 0;
     }
 
     pub fn move_cursor(&mut self, delta: isize) {
-        self.selection = None;
-        let cursor = self.cursor.min(self.query.len());
-        self.cursor = if delta < 0 {
-            let back = (-delta) as usize;
-            self.query[..cursor]
-                .char_indices()
-                .rev()
-                .nth(back - 1)
-                .map(|(index, _)| index)
-                .unwrap_or(0)
-        } else {
-            self.query[cursor..]
-                .char_indices()
-                .nth(delta as usize)
-                .map(|(index, _)| cursor + index)
-                .unwrap_or(self.query.len())
-        };
+        self.input.set_cursor(self.input.cursor, false);
+        self.input.move_cursor(delta as i32, false);
     }
 
     pub fn move_cursor_edge(&mut self, end: bool) {
-        self.selection = None;
-        self.cursor = if end { self.query.len() } else { 0 };
+        self.input.move_cursor_document(end, false);
     }
 
     pub fn select_all(&mut self) {
-        self.selection = Some(TextSelection {
-            anchor: 0,
-            head: self.query.len(),
-        });
-        self.cursor = self.query.len();
+        self.input.select_all();
     }
 
     /// Show the session when its title or message body matches the search term; an empty query shows all.
     pub fn matches(&self, entry: &ChatHistoryEntry) -> bool {
-        let query = self.query.trim().to_lowercase();
+        let query = self.query().trim().to_lowercase();
         query.is_empty()
             || entry.title.to_lowercase().contains(&query)
             || entry
@@ -295,21 +226,21 @@ mod tests {
     fn search_query_editing_tracks_cursor_and_selection() {
         let mut state = ChatHistoryState::default();
         state.insert_text("history");
-        assert_eq!(state.query, "history");
-        assert_eq!(state.cursor, "history".len());
+        assert_eq!(state.query(), "history");
+        assert_eq!(state.input.cursor, "history".len());
         state.backspace();
-        assert_eq!(state.query, "histor");
+        assert_eq!(state.query(), "histor");
         state.insert_text("y chat");
-        assert_eq!(state.query, "history chat");
+        assert_eq!(state.query(), "history chat");
         state.move_cursor(-1);
         state.delete_forward();
-        assert_eq!(state.query, "history cha");
+        assert_eq!(state.query(), "history cha");
         state.select_all();
         assert_eq!(
             state.query_selection_range(),
             Some((0, "history cha".len()))
         );
         state.insert_text("x");
-        assert_eq!(state.query, "x");
+        assert_eq!(state.query(), "x");
     }
 }

@@ -6,8 +6,10 @@ pub mod color;
 pub mod error;
 pub mod geometry;
 pub mod id;
+pub mod text;
 
 pub use color::{Color, PremultipliedColor};
 pub use error::{Result, RrError};
 pub use geometry::{EdgeInsets, Rect, RectI, Size, Vec2};
 pub use id::{FontId, VersionKey, WidgetId};
+pub use text::TextSelection;

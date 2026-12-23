@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{unix_seconds, CalendarDate};
+use crate::{unix_seconds, CalendarDate, TextInput};
 
 const MONTH_NAMES: [&str; 12] = [
     "January",
@@ -207,13 +207,8 @@ pub struct JournalDay {
     pub path: PathBuf,
     /// Optional `# YYYY-MM-DD` line at the start of the file, preserved verbatim on save.
     heading_prefix: String,
-    /// Body text shown on the aggregation page.
-    pub body: String,
-    /// UTF-8 byte caret within `body`.
-    pub cursor: usize,
-    pub selection: Option<(usize, usize)>,
-    /// IME pre-edit text, not yet written into `body`.
-    pub preedit: String,
+    /// Body text, caret, selection, and IME pre-edit state shown on the aggregation page.
+    pub body: TextInput,
 }
 
 impl JournalDay {
@@ -224,24 +219,16 @@ impl JournalDay {
             date,
             path,
             heading_prefix,
-            body,
-            cursor: 0,
-            selection: None,
-            preedit: String::new(),
+            body: TextInput::new(body),
         })
     }
 
     /// Write the body and optional title line back to the date file.
     pub fn save(&self) -> io::Result<()> {
-        fs::write(&self.path, format!("{}{}", self.heading_prefix, self.body))
-    }
-
-    fn clamp_cursor(body: &str, cursor: usize) -> usize {
-        let mut cursor = cursor.min(body.len());
-        while cursor > 0 && !body.is_char_boundary(cursor) {
-            cursor -= 1;
-        }
-        cursor
+        fs::write(
+            &self.path,
+            format!("{}{}", self.heading_prefix, self.body.text),
+        )
     }
 
     fn line_starts(body: &str) -> Vec<usize> {
@@ -254,33 +241,9 @@ impl JournalDay {
         starts
     }
 
-    fn move_byte(body: &str, cursor: usize, delta_chars: i32) -> usize {
-        let cursor = Self::clamp_cursor(body, cursor);
-        if delta_chars > 0 {
-            body[cursor..]
-                .char_indices()
-                .nth(delta_chars as usize - 1)
-                .map(|(offset, character)| cursor + offset + character.len_utf8())
-                .unwrap_or(body.len())
-        } else if delta_chars == 0 {
-            cursor
-        } else {
-            let count = (-delta_chars) as usize;
-            let starts: Vec<usize> = body[..cursor]
-                .char_indices()
-                .map(|(index, _)| index)
-                .collect();
-            if starts.len() >= count {
-                starts[starts.len() - count]
-            } else {
-                0
-            }
-        }
-    }
-
     fn move_line(body: &str, cursor: usize, delta_lines: i32) -> usize {
         let starts = Self::line_starts(body);
-        let cursor = Self::clamp_cursor(body, cursor);
+        let cursor = crate::clamp_char_boundary(body, cursor);
         let line = starts
             .iter()
             .position(|start| *start > cursor)
@@ -300,12 +263,12 @@ impl JournalDay {
             }
             offset += character.len_utf8();
         }
-        Self::clamp_cursor(body, offset)
+        crate::clamp_char_boundary(body, offset)
     }
 
     fn line_bounds(body: &str, cursor: usize) -> (usize, usize) {
         let starts = Self::line_starts(body);
-        let cursor = Self::clamp_cursor(body, cursor);
+        let cursor = crate::clamp_char_boundary(body, cursor);
         let line = starts
             .iter()
             .position(|start| *start > cursor)
@@ -318,24 +281,6 @@ impl JournalDay {
             body.len()
         };
         (start, end)
-    }
-
-    fn delete_selection(&mut self) -> bool {
-        let Some((start, end)) = self.selection.take() else {
-            return false;
-        };
-        let (start, end) = (start.min(end), start.max(end));
-        let start = Self::clamp_cursor(&self.body, start);
-        let end = Self::clamp_cursor(&self.body, end);
-        self.body.replace_range(start..end, "");
-        self.cursor = start;
-        true
-    }
-
-    fn insertion_point(&mut self) -> usize {
-        self.delete_selection();
-        self.cursor = Self::clamp_cursor(&self.body, self.cursor);
-        self.cursor
     }
 }
 
@@ -360,8 +305,6 @@ pub struct JournalState {
     pub revision: u64,
     /// Earliest date in the loaded window; scrolling to the bottom extends further down from it.
     pub loaded_from: JournalDate,
-    /// Whether keyboard caret movement extends the selection, set by pl-app from the Shift state.
-    extend_selection: bool,
 }
 
 /// Load result; when `created_today` is true the file tree must be refreshed.
@@ -409,7 +352,6 @@ impl JournalState {
                 scroll_y: 0,
                 revision: 1,
                 loaded_from: earliest,
-                extend_selection: false,
             },
             LoadOutcome { created_today },
         ))
@@ -426,10 +368,8 @@ impl JournalState {
     /// After files are changed externally (for example a task dragged away on the Calendar page), synchronize the bodies of loaded dates.
     pub fn reload_body(&mut self, date: JournalDate, body: String) {
         if let Some(day) = self.days.iter_mut().find(|day| day.date == date) {
-            day.body = body;
-            day.cursor = JournalDay::clamp_cursor(&day.body, day.cursor);
-            day.selection = None;
-            day.preedit.clear();
+            day.body.set_text(body);
+            day.body.set_cursor(0, false);
         }
     }
 
@@ -488,9 +428,8 @@ impl JournalState {
         let _ = self.save_active();
         self.active = index;
         if let Some(day) = self.days.get_mut(index) {
-            day.cursor = day.body.len();
-            day.selection = None;
-            day.preedit.clear();
+            day.body.set_cursor(day.body.text.len(), false);
+            day.body.clear_preedit();
         }
     }
 
@@ -503,84 +442,66 @@ impl JournalState {
             self.active = day_index;
         }
         if let Some(day) = self.days.get_mut(day_index) {
-            let offset = JournalDay::clamp_cursor(&day.body, offset);
-            if extend {
-                let anchor = day
-                    .selection
-                    .map(|(start, end)| if start <= offset { start } else { end });
-                day.selection = Some((anchor.unwrap_or(offset), offset));
-            } else {
-                day.selection = None;
-            }
-            day.cursor = offset;
+            day.body.set_cursor(offset, extend);
         }
     }
 
     /// Number of characters to move the caret; a negative `delta` means leftward.
-    pub fn move_cursor(&mut self, delta: i32) {
-        let extend = self.extend_selection;
+    pub fn move_cursor(&mut self, delta: i32, extend: bool) {
         let Some(day) = self.active_day_mut() else {
             return;
         };
-        let next = JournalDay::move_byte(&day.body, day.cursor, delta);
-        if extend {
-            let anchor = day
-                .selection
-                .map(|(start, end)| if start <= day.cursor { start } else { end });
-            day.selection = Some((anchor.unwrap_or(day.cursor), next));
-        } else {
-            day.selection = None;
-        }
-        day.cursor = next;
+        day.body.move_cursor(delta, extend);
     }
 
     pub fn move_vertical(&mut self, delta_lines: i32) {
         let Some(day) = self.active_day_mut() else {
             return;
         };
-        let next = JournalDay::move_line(&day.body, day.cursor, delta_lines);
-        day.cursor = next;
-        day.selection = None;
+        let offset = JournalDay::move_line(&day.body.text, day.body.cursor, delta_lines);
+        day.body.set_cursor(offset, false);
     }
 
     pub fn move_home(&mut self) {
         let Some(day) = self.active_day_mut() else {
             return;
         };
-        day.cursor = JournalDay::line_bounds(&day.body, day.cursor).0;
-        day.selection = None;
+        let offset = JournalDay::line_bounds(&day.body.text, day.body.cursor).0;
+        day.body.set_cursor(offset, false);
     }
 
     pub fn move_end(&mut self) {
         let Some(day) = self.active_day_mut() else {
             return;
         };
-        day.cursor = JournalDay::line_bounds(&day.body, day.cursor).1;
-        day.selection = None;
+        let offset = JournalDay::line_bounds(&day.body.text, day.body.cursor).1;
+        day.body.set_cursor(offset, false);
     }
 
     pub fn select_all(&mut self) {
         if let Some(day) = self.active_day_mut() {
-            day.selection = Some((0, day.body.len()));
-            day.cursor = day.body.len();
+            day.body.select_all();
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        if let Some(day) = self.active_day_mut() {
+            day.body.selection = None;
         }
     }
 
     pub fn selection_text(&self) -> Option<String> {
         let day = self.active_day()?;
-        let (start, end) = day.selection?;
-        let (start, end) = (start.min(end), start.max(end));
-        Some(day.body.get(start..end)?.to_owned())
+        let (start, end) = day.body.selection_range()?;
+        Some(day.body.text.get(start..end)?.to_owned())
     }
 
     pub fn insert_text(&mut self, text: &str) {
         let Some(day) = self.active_day_mut() else {
             return;
         };
-        let cursor = day.insertion_point();
-        day.body.insert_str(cursor, text);
-        day.cursor = cursor + text.len();
-        day.preedit.clear();
+        day.body.insert_text(text);
+        day.body.clear_preedit();
         self.revision += 1;
         let _ = self.save_active();
     }
@@ -589,14 +510,7 @@ impl JournalState {
         let Some(day) = self.active_day_mut() else {
             return;
         };
-        if !day.delete_selection() {
-            let cursor = JournalDay::clamp_cursor(&day.body, day.cursor);
-            if cursor > 0 {
-                let start = JournalDay::move_byte(&day.body, cursor, -1);
-                day.body.replace_range(start..cursor, "");
-                day.cursor = start;
-            }
-        }
+        day.body.backspace();
         self.revision += 1;
         let _ = self.save_active();
     }
@@ -605,24 +519,20 @@ impl JournalState {
         let Some(day) = self.active_day_mut() else {
             return;
         };
-        if !day.delete_selection() {
-            let cursor = JournalDay::clamp_cursor(&day.body, day.cursor);
-            let end = JournalDay::move_byte(&day.body, cursor, 1);
-            day.body.replace_range(cursor..end, "");
-        }
+        day.body.delete_forward();
         self.revision += 1;
         let _ = self.save_active();
     }
 
     pub fn set_preedit(&mut self, text: String) {
         if let Some(day) = self.active_day_mut() {
-            day.preedit = text;
+            day.body.set_preedit(text);
         }
     }
 
     pub fn clear_preedit(&mut self) {
         if let Some(day) = self.active_day_mut() {
-            day.preedit.clear();
+            day.body.clear_preedit();
         }
     }
 
@@ -645,11 +555,6 @@ impl JournalState {
     pub fn scroll(&mut self, delta_lines: f32, max_scroll: i32) {
         let pixels = (delta_lines * SCROLL_LINE_HEIGHT as f32).round() as i32;
         self.scroll_y = (self.scroll_y + pixels).clamp(0, max_scroll.max(0));
-    }
-
-    /// Whether the selection expands with the caret, written by pl-app before keyboard events.
-    pub fn set_extend_selection(&mut self, extend: bool) {
-        self.extend_selection = extend;
     }
 }
 
@@ -901,7 +806,7 @@ mod tests {
         assert_eq!(state.days.len(), 2);
         assert_eq!(state.days[0].date, today());
         assert_eq!(state.days[1].date, recent);
-        assert_eq!(state.days[0].body, "");
+        assert_eq!(state.days[0].body.text, "");
 
         let (second, outcome) = JournalState::load(&root).unwrap();
         assert!(!outcome.created_today);
@@ -930,7 +835,7 @@ mod tests {
         assert_eq!(state.days.len(), 2);
         assert_eq!(state.days[0].date, today());
         assert_eq!(state.days[1].date, expected);
-        assert_eq!(state.days[1].body, "valid\n");
+        assert_eq!(state.days[1].body.text, "valid\n");
 
         fs::remove_dir_all(&root).unwrap();
     }
@@ -949,7 +854,7 @@ mod tests {
         let index = state.ensure_date(&root, future).unwrap();
         assert_eq!(index, 0);
         assert_eq!(state.active, 1);
-        assert_eq!(state.days[index].body, "on demand\n");
+        assert_eq!(state.days[index].body.text, "on demand\n");
         assert_eq!(state.ensure_date(&root, future), Some(0));
 
         fs::remove_dir_all(&root).unwrap();
@@ -1002,10 +907,28 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "hello €");
 
         state.set_cursor(0, 0, false);
-        state.move_cursor(1);
+        state.move_cursor(1, false);
         state.insert_text("X");
         assert_eq!(fs::read_to_string(&path).unwrap(), "hXello €");
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn journal_selection_and_preedit_use_shared_text_input_semantics() {
+        let root = temp_root();
+        let (mut state, _) = JournalState::load(&root).unwrap();
+        let path = state.active_day().unwrap().path.clone();
+        state.insert_text("hello world");
+        state.set_cursor(0, 5, false);
+        state.move_cursor(6, true);
+        assert_eq!(state.selection_text().as_deref(), Some(" world"));
+        state.insert_text("!");
+        assert_eq!(state.selection_text(), None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello!");
+        state.set_preedit("€".to_owned());
+        state.commit_preedit("€");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello!€");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1167,7 +1090,7 @@ mod tests {
         let index = state.active;
         let date = state.active_day().unwrap().date;
         state.reload_body(date, "- [ ] after\n".to_owned());
-        assert_eq!(state.days[index].body, "- [ ] after\n");
+        assert_eq!(state.days[index].body.text, "- [ ] after\n");
         assert_eq!(state.active_day().unwrap().date, date);
         fs::remove_dir_all(&root).unwrap();
     }

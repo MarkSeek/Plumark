@@ -3,12 +3,13 @@
 //! Like the context menu, it is drawn in logical pixel coordinates, with hit regions registered last to keep it above all panels.
 
 use crate::primitives::{
-    approx_text_width, caret, file_icon, hline, outlined_panel, rich_text, scrollbar, search_icon,
-    text,
+    approx_text_width, file_icon, hline, outlined_panel, rich_text, scrollbar, search_icon, text,
 };
 use pl_core::{ids, scrollbar_geometry, AppState, SearchHit, SearchHitKind};
 use rr_core::{Color, RectI};
 use rr_frame::Frame;
+use rr_text::TextMeasurer;
+use rr_widget::{draw_text_input, hit_text_input_or_measure, TextInputMode, TextInputStyle};
 
 const DIALOG_WIDTH: i32 = 660;
 const DIALOG_HEIGHT: i32 = 448;
@@ -189,7 +190,7 @@ fn content_segments(state: &AppState, hit: &SearchHit) -> Vec<(String, Color)> {
     };
     let characters: Vec<char> = line.chars().collect();
     let col = hit.col.min(characters.len());
-    let match_len = state.search.query.chars().count().max(1);
+    let match_len = state.search.query().chars().count().max(1);
     let matched_end = (col + match_len).min(characters.len());
     let from = col.saturating_sub(12);
     let to = (matched_end + 28).min(characters.len());
@@ -209,8 +210,44 @@ fn content_segments(state: &AppState, hit: &SearchHit) -> Vec<(String, Color)> {
     segments
 }
 
+/// Visual style of the Ctrl+P search box.
+fn search_style() -> TextInputStyle {
+    TextInputStyle {
+        font_size: pl_theme::FONT_HINT,
+        line_height: 19,
+        padding: 10,
+        radius: 0,
+        mode: TextInputMode::SingleLine,
+        secret: false,
+        placeholder: Some(pl_i18n::tr("Enter a keyword to search all documents…")),
+        fill: None,
+        border: None,
+        text_color: pl_theme::TEXT,
+        selection_color: pl_theme::SELECTION_DIM,
+        selection_text_color: pl_theme::TEXT,
+        caret_color: pl_theme::CURSOR,
+        placeholder_color: pl_theme::TEXT_MUTED,
+        baseline_offset: Some(19),
+        caret_inset: 0,
+        caret_height: 19,
+        left_inset: 25,
+        right_inset: 6,
+    }
+}
+
+/// Byte offset in the Ctrl+P search box for a click in design coordinates.
+pub fn cursor_at(state: &AppState, point: (i32, i32), measurer: &mut dyn TextMeasurer) -> usize {
+    let input = search_input_rect(dialog_rect(state));
+    hit_text_input_or_measure(&state.search.input, &search_style(), input, point, measurer)
+}
+
 /// Draw the search dialog. The caller should draw it after menus so it stays on top.
-pub fn draw_search_dialog(frame: &mut Frame, state: &AppState, input_focused: bool) {
+pub fn draw_search_dialog(
+    frame: &mut Frame,
+    state: &AppState,
+    input_focused: bool,
+    measurer: &mut dyn TextMeasurer,
+) {
     let dialog = dialog_rect(state);
     frame.rect(
         RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
@@ -286,60 +323,19 @@ pub fn draw_search_dialog(frame: &mut Frame, state: &AppState, input_focused: bo
     );
     frame.hit_rect(ids::SEARCH_CLOSE, close);
 
-    // Query input: reuse the hand-written pattern of the chat input box.
+    // Query input uses the shared RustRaster text-input widget.
     let input = search_input_rect(dialog);
     outlined_panel(frame, input, 6, pl_theme::INPUT, pl_theme::BORDER);
     search_icon(frame, input.x + 10, input.y + 14, pl_theme::ICON);
-    frame.hit_rect(ids::SEARCH_INPUT, input);
-    let text_x = input.x + 35;
-    let baseline = input.y + 29;
-    let displayed = state.search.displayed_query();
-    let cursor = state.search.query.len().min(state.search.cursor);
-    if displayed.is_empty() {
-        text(
-            frame,
-            text_x,
-            baseline,
-            pl_i18n::tr("Enter a keyword to search all documents…"),
-            pl_theme::FONT_HINT,
-            pl_theme::TEXT_MUTED,
-        );
-    } else {
-        text(
-            frame,
-            text_x,
-            baseline,
-            &displayed,
-            pl_theme::FONT_HINT,
-            pl_theme::TEXT,
-        );
-        if let Some((start, end)) = state.search.query_selection_range() {
-            let start_x = text_x
-                + approx_text_width(
-                    &displayed[..start.min(displayed.len())],
-                    pl_theme::FONT_HINT,
-                ) as i32;
-            let width = approx_text_width(
-                &displayed[start.min(displayed.len())..end.min(displayed.len())],
-                pl_theme::FONT_HINT,
-            )
-            .max(1.0) as i32;
-            frame.rect(
-                RectI::new(start_x, input.y + 10, width, 19),
-                pl_theme::SELECTION_DIM,
-            );
-        }
-    }
-    if input_focused {
-        let before = approx_text_width(
-            &displayed[..cursor.min(displayed.len())],
-            pl_theme::FONT_HINT,
-        );
-        let caret_x = text_x + before as i32;
-        let caret_top = input.y + 10;
-        caret(frame, caret_x, caret_top, input.y + 29, pl_theme::CURSOR);
-        frame.set_ime_cursor(RectI::new(caret_x, caret_top, 1, 19));
-    }
+    draw_text_input(
+        frame,
+        &state.search.input,
+        ids::SEARCH_INPUT,
+        input,
+        &search_style(),
+        input_focused,
+        measurer,
+    );
     hline(
         frame,
         input.x,

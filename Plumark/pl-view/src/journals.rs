@@ -91,7 +91,7 @@ pub fn layout(
         let doc_layout = layout_cache.get_or_layout_with_images(
             doc_index(state, day_index),
             revision,
-            &day.body,
+            &day.body.text,
             body_layout_rect,
             cache,
             measurer,
@@ -225,7 +225,7 @@ pub fn draw(
         let active = section.day_index == journals.active && focused;
         let cursor = active.then_some(state.wysiwyg_cursor);
         if let Some(point) = cursor
-            .filter(|_| day.body.is_empty())
+            .filter(|_| day.body.text.is_empty())
             .and_then(|offset| wysiwyg::offset_to_point(&section.doc_layout, offset))
         {
             text(
@@ -313,7 +313,7 @@ pub fn hit_to_offset(
         .find(|section| y >= section.top && y <= section.bottom)?;
     let day = journals.days.get(section.day_index)?;
     if y < section.body_rect.y.saturating_sub(8) {
-        return Some((section.day_index, day.body.len()));
+        return Some((section.day_index, day.body.text.len()));
     }
 
     let body_rect = section.body_rect;
@@ -328,8 +328,8 @@ pub fn hit_to_offset(
         point
     };
     let layout_point = (point.0, point.1 + scroll_y);
-    let offset = wysiwyg::hit_to_offset(&section.doc_layout, &day.body, layout_point)?;
-    Some((section.day_index, offset.min(day.body.len())))
+    let offset = wysiwyg::hit_to_offset(&section.doc_layout, &day.body.text, layout_point)?;
+    Some((section.day_index, offset.min(day.body.text.len())))
 }
 
 /// The date segment containing the click coordinates; used to translate a journal checkbox hit to the corresponding date.
@@ -374,7 +374,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&root);
         let (mut journals, _) = JournalState::load(&root).unwrap();
-        journals.days[0].body = body.to_owned();
+        journals.days[0].body.set_text(body.to_owned());
         state.journals = Some(journals);
         let rect = RectI::new(0, 0, 620, 500);
         let cache = MarkdownCache::new();

@@ -6,13 +6,14 @@
 
 use crate::icons::Icon;
 use crate::primitives::{
-    approx_text_width, caret, hline, outlined_panel, scrollbar, search_icon, text, vline,
+    approx_text_width, hline, outlined_panel, scrollbar, search_icon, text, vline,
 };
-use pl_core::settings::{group_rows, visible_rows, SettingControl, SettingRow, TextField};
+use pl_core::settings::{group_rows, visible_rows, SettingControl, SettingRow};
 use pl_core::{ids, scrollbar_geometry, AppState, SettingId, SettingsCategory};
 use rr_core::{Color, RectI};
 use rr_frame::Frame;
 use rr_text::measure::TextMeasurer;
+use rr_widget::{draw_text_input, hit_text_input_or_measure, TextInputMode, TextInputStyle};
 
 const DIALOG_MAX_WIDTH: i32 = 1000;
 const DIALOG_MAX_HEIGHT: i32 = 680;
@@ -35,112 +36,56 @@ fn row_height(row: SettingRow) -> i32 {
 
 const LLM_INPUT_WIDTH: i32 = 156;
 const LLM_INPUT_HEIGHT: i32 = 28;
+#[cfg(test)]
 const LLM_INPUT_PADDING: i32 = 8;
 
-/// Text drawn in an AI settings input, with the measurements needed to place the caret and
-/// translate pointer coordinates back to the committed text.
-#[derive(Debug, Clone)]
-pub struct TextInputDisplay {
-    /// Text actually drawn, including any IME pre-edit and the truncation ellipsis.
-    pub visible: String,
-    /// `visible` byte offset -> committed text byte offset; length is `visible.len() + 1`.
-    pub offsets: Vec<usize>,
-    /// Cumulative measured glyph advance at each `visible` byte offset.
-    pub advances: Vec<f32>,
-    /// Byte offset in `visible` where the caret belongs.
-    pub caret: usize,
+/// Visual style of the settings search box.
+fn settings_search_style() -> TextInputStyle {
+    TextInputStyle {
+        font_size: pl_theme::FONT_HINT,
+        line_height: 19,
+        padding: 9,
+        radius: 0,
+        mode: TextInputMode::SingleLine,
+        secret: false,
+        placeholder: Some(pl_i18n::tr("Search settings")),
+        fill: None,
+        border: None,
+        text_color: pl_theme::TEXT,
+        selection_color: pl_theme::SELECTION_DIM,
+        selection_text_color: pl_theme::TEXT,
+        caret_color: pl_theme::CURSOR,
+        placeholder_color: pl_theme::TEXT_MUTED,
+        baseline_offset: Some(18),
+        caret_inset: 0,
+        caret_height: 19,
+        left_inset: 25,
+        right_inset: 6,
+    }
 }
 
-/// Compose the text drawn in an AI settings input.
-///
-/// Secrets are shown as one bullet per character, and overlong values are truncated with an
-/// ellipsis that still fits the input. Both the caret and pointer hit testing consume the same
-/// measured advances, so they stay aligned with the glyphs drawn by the renderer.
-pub fn text_input_display(
-    field: &TextField,
-    secret: bool,
-    max_width: f32,
-    measurer: &mut dyn TextMeasurer,
-) -> TextInputDisplay {
-    let font = pl_theme::FONT_HINT;
-    let cursor = field.cursor.min(field.text.len());
-    let mut chars: Vec<(char, usize, f32)> = Vec::new();
-    let mut caret_char = 0usize;
-    for (index, character) in field.text.char_indices() {
-        if index == cursor {
-            caret_char = chars.len();
-        }
-        let advance = measurer.measure(&character.to_string(), font, None);
-        chars.push((character, index, advance));
-    }
-    if cursor == field.text.len() {
-        caret_char = chars.len();
-    }
-    for character in field.preedit.chars() {
-        let advance = measurer.measure(&character.to_string(), font, None);
-        chars.insert(caret_char, (character, cursor, advance));
-        caret_char += 1;
-    }
-    if secret {
-        let bullet = measurer.measure("•", font, None);
-        for (character, _, advance) in &mut chars {
-            *character = '•';
-            *advance = bullet;
-        }
-    }
-
-    let ellipsis = measurer.measure("…", font, None);
-    let mut keep = chars.len();
-    let mut total = 0.0f32;
-    for (index, (_, _, advance)) in chars.iter().enumerate() {
-        let reserve = if index + 1 < chars.len() {
-            ellipsis
-        } else {
-            0.0
-        };
-        if total + advance + reserve > max_width {
-            keep = index;
-            break;
-        }
-        total += advance;
-    }
-    let truncated = keep < chars.len();
-
-    let mut visible = String::new();
-    let mut offsets = Vec::with_capacity(keep + 2);
-    let mut advances = Vec::with_capacity(keep + 2);
-    advances.push(0.0f32);
-    total = 0.0f32;
-    for (character, text_offset, advance) in chars.iter().take(keep) {
-        visible.push(*character);
-        total += advance;
-        for _ in 0..character.len_utf8() {
-            offsets.push(*text_offset);
-            advances.push(total);
-        }
-    }
-    if truncated {
-        visible.push('…');
-        total += ellipsis;
-        for _ in 0..'…'.len_utf8() {
-            offsets.push(chars[keep].1);
-            advances.push(total);
-        }
-        caret_char = caret_char.min(keep);
-        offsets.push(chars[keep].1);
-    } else {
-        offsets.push(field.text.len());
-    }
-    let caret = visible
-        .char_indices()
-        .nth(caret_char)
-        .map(|(index, _)| index)
-        .unwrap_or(visible.len());
-    TextInputDisplay {
-        visible,
-        offsets,
-        advances,
-        caret,
+/// Visual style of an AI settings text field.
+fn llm_input_style(secret: bool) -> TextInputStyle {
+    TextInputStyle {
+        font_size: pl_theme::FONT_HINT,
+        line_height: 20,
+        padding: 2,
+        radius: 0,
+        mode: TextInputMode::SingleLine,
+        secret,
+        placeholder: None,
+        fill: None,
+        border: None,
+        text_color: pl_theme::TEXT,
+        selection_color: pl_theme::SELECTION_DIM,
+        selection_text_color: pl_theme::TEXT,
+        caret_color: pl_theme::CURSOR,
+        placeholder_color: pl_theme::TEXT_MUTED,
+        baseline_offset: None,
+        caret_inset: 4,
+        caret_height: 16,
+        left_inset: 6,
+        right_inset: 6,
     }
 }
 
@@ -191,18 +136,23 @@ pub fn llm_input_offset_at(
     let Some(text_field) = state.settings.text_field(field) else {
         return 0;
     };
-    let display = text_input_display(text_field, secret, 140.0, measurer);
-    let x = (point.0 - input.x - LLM_INPUT_PADDING).clamp(0, 140) as f32;
-    let mut offset = *display.offsets.last().unwrap_or(&0);
-    for (index, _) in display.visible.char_indices() {
-        let left = display.advances[index];
-        let right = display.advances.get(index + 1).copied().unwrap_or(left);
-        if x < (left + right) * 0.5 {
-            offset = display.offsets[index];
-            break;
-        }
-    }
-    offset
+    hit_text_input_or_measure(text_field, &llm_input_style(secret), input, point, measurer)
+}
+
+/// Byte offset in the settings search box for a click in design coordinates.
+pub fn search_cursor_at(
+    state: &AppState,
+    point: (i32, i32),
+    measurer: &mut dyn TextMeasurer,
+) -> usize {
+    let input = search_input_rect(dialog_rect(state));
+    hit_text_input_or_measure(
+        &state.settings.input,
+        &settings_search_style(),
+        input,
+        point,
+        measurer,
+    )
 }
 
 /// Position of the settings panel: centered with a margin around the window.
@@ -357,69 +307,36 @@ pub fn draw_settings_dialog(
         nav_width - 1,
         dialog.height - 2,
     ));
-    draw_search_input(frame, state, dialog, input_focused);
+    draw_search_input(frame, state, dialog, input_focused, measurer);
     draw_categories(frame, state, dialog);
     frame.pop_clip();
     draw_header(frame, state, dialog);
     draw_content(frame, state, dialog, measurer);
 }
 
-fn draw_search_input(frame: &mut Frame, state: &AppState, dialog: RectI, focused: bool) {
+fn draw_search_input(
+    frame: &mut Frame,
+    state: &AppState,
+    dialog: RectI,
+    focused: bool,
+    measurer: &mut dyn TextMeasurer,
+) {
     let input = search_input_rect(dialog);
     outlined_panel(frame, input, 6, pl_theme::INPUT, pl_theme::BORDER);
     search_icon(frame, input.x + 10, input.y + 13, pl_theme::ICON);
-    frame.hit_rect(ids::SETTINGS_SEARCH_INPUT, input);
-
-    let text_x = input.x + 34;
-    let baseline = input.y + 27;
-    let displayed = state.settings.displayed_query();
-    if displayed.is_empty() {
-        text(
-            frame,
-            text_x,
-            baseline,
-            pl_i18n::tr("Search settings"),
-            pl_theme::FONT_HINT,
-            pl_theme::TEXT_MUTED,
-        );
-    } else {
-        text(
-            frame,
-            text_x,
-            baseline,
-            &displayed,
-            pl_theme::FONT_HINT,
-            pl_theme::TEXT,
-        );
-        if let Some((start, end)) = state.settings.query_selection_range() {
-            let start_x = text_x
-                + approx_text_width(
-                    &displayed[..start.min(displayed.len())],
-                    pl_theme::FONT_HINT,
-                ) as i32;
-            let width = approx_text_width(
-                &displayed[start.min(displayed.len())..end.min(displayed.len())],
-                pl_theme::FONT_HINT,
-            )
-            .max(1.0) as i32;
-            frame.rect(
-                RectI::new(start_x, input.y + 9, width, 19),
-                pl_theme::SELECTION_DIM,
-            );
-        }
-    }
-    if focused {
-        let cursor = state.settings.cursor.min(state.settings.query.len());
-        let caret_x =
-            text_x + approx_text_width(&state.settings.query[..cursor], pl_theme::FONT_HINT) as i32;
-        let caret_top = input.y + 9;
-        caret(frame, caret_x, caret_top, input.y + 28, pl_theme::CURSOR);
-        frame.set_ime_cursor(RectI::new(caret_x, caret_top, 1, 19));
-    }
+    draw_text_input(
+        frame,
+        &state.settings.input,
+        ids::SETTINGS_SEARCH_INPUT,
+        input,
+        &settings_search_style(),
+        focused,
+        measurer,
+    );
 }
 
 fn draw_categories(frame: &mut Frame, state: &AppState, dialog: RectI) {
-    let searching = !state.settings.query.trim().is_empty();
+    let searching = !state.settings.query().trim().is_empty();
     for (index, category) in SettingsCategory::ALL.iter().enumerate() {
         let id = ids::settings_category(index);
         let rect = category_rect(dialog, index);
@@ -469,7 +386,7 @@ fn header_text_layout(dialog: RectI, title: &str) -> (i32, i32, i32, f32) {
 
 fn draw_header(frame: &mut Frame, state: &AppState, dialog: RectI) {
     let content = content_rect(dialog);
-    let label = if state.settings.query.trim().is_empty() {
+    let label = if state.settings.query().trim().is_empty() {
         pl_i18n::tr(state.settings.category.label())
     } else {
         pl_i18n::tr("Search Results")
@@ -759,50 +676,17 @@ fn draw_row(
                 },
                 pl_theme::BORDER,
             );
-            let field = state.settings.text_field(row.id);
-            let display = field
-                .map(|field| text_input_display(field, secret, 140.0, measurer))
-                .unwrap_or_else(|| TextInputDisplay {
-                    visible: fit_text(&value, 140.0, pl_theme::FONT_HINT),
-                    offsets: vec![0],
-                    advances: vec![0.0],
-                    caret: 0,
-                });
-            let text_x = input.x + LLM_INPUT_PADDING;
-            if let Some((start, end)) = field.and_then(|field| field.selection_range()) {
-                let start_visible = display
-                    .offsets
-                    .iter()
-                    .position(|&offset| offset == start)
-                    .unwrap_or(display.visible.len());
-                let end_visible = display
-                    .offsets
-                    .iter()
-                    .position(|&offset| offset == end)
-                    .unwrap_or(display.visible.len());
-                let last = display.advances.len().saturating_sub(1);
-                let start_x = text_x + display.advances[start_visible.min(last)] as i32;
-                let end_x = text_x + display.advances[end_visible.min(last)] as i32;
-                frame.rect(
-                    RectI::new(start_x, input.y + 5, (end_x - start_x).max(1), 18),
-                    pl_theme::SELECTION_DIM,
+            if let Some(field) = state.settings.text_field(row.id) {
+                draw_text_input(
+                    frame,
+                    field,
+                    id,
+                    input,
+                    &llm_input_style(secret),
+                    state.settings.focused_input == Some(row.id),
+                    measurer,
                 );
             }
-            text(
-                frame,
-                text_x,
-                input.y + 19,
-                &display.visible,
-                pl_theme::FONT_HINT,
-                pl_theme::TEXT,
-            );
-            if state.settings.focused_input == Some(row.id) {
-                let last = display.advances.len().saturating_sub(1);
-                let caret_x = text_x + display.advances[display.caret.min(last)] as i32;
-                caret(frame, caret_x, input.y + 6, input.y + 22, pl_theme::CURSOR);
-                frame.set_ime_cursor(RectI::new(caret_x, input.y + 6, 1, 16));
-            }
-            frame.hit_rect(id, input);
         }
         SettingControl::Info => {
             let label_width = approx_text_width(&value, pl_theme::FONT_HINT) as i32;
@@ -857,35 +741,31 @@ mod tests {
         assert!(content_height(&state) > 0);
         let all_height = content_height(&state);
         state.settings.insert_text("font");
+        assert_eq!(state.settings.query(), "font");
         assert!(content_height(&state) < all_height);
     }
 
     #[test]
-    fn text_input_display_tracks_glyph_advances() {
+    fn draw_settings_populates_shared_layout_cache() {
+        let mut state = AppState::new(1112, 700);
+        state.settings.open = true;
+        state.settings.select_category(SettingsCategory::Ai);
+        state.settings.values.llm.model = "deepseek-chat".to_owned();
+        state.settings.sync_llm_fields();
+        let mut frame = Frame::new();
         let mut measurer = rr_text::ApproxMeasurer;
-        let mut field = TextField::new("deepseek-chat".to_owned());
-        field.set_cursor(6, false);
-        let display = text_input_display(&field, false, 140.0, &mut measurer);
-        assert_eq!(display.visible, "deepseek-chat");
-        assert_eq!(display.offsets.len(), display.visible.len() + 1);
-        assert_eq!(display.advances.len(), display.visible.len() + 1);
-        assert!(display.advances.windows(2).all(|pair| pair[1] >= pair[0]));
-        assert!(display.advances[display.caret] > 0.0);
-    }
-
-    #[test]
-    fn text_input_display_masks_secrets_and_truncates() {
-        let mut measurer = rr_text::ApproxMeasurer;
-        let field = TextField::new("abcdefghijklmnopqrstuvwxyz".to_owned());
-        let display = text_input_display(&field, true, 40.0, &mut measurer);
-        assert!(display.visible.ends_with('…'));
-        assert!(display
-            .visible
-            .chars()
-            .all(|character| character == '•' || character == '…'));
-        assert_eq!(display.offsets.len(), display.visible.len() + 1);
-        assert_eq!(display.advances.len(), display.visible.len() + 1);
-        assert!(display.caret <= display.visible.len());
+        draw_settings_dialog(&mut frame, &state, true, &mut measurer);
+        assert!(!state
+            .settings
+            .input
+            .layout
+            .with(|layout| layout.lines.is_empty()));
+        assert!(!state
+            .settings
+            .text_field(SettingId::LlmModel)
+            .unwrap()
+            .layout
+            .with(|layout| layout.lines.is_empty()));
     }
 
     #[test]
