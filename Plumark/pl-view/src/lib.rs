@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pl_core::calendar::CalendarDate;
-use pl_core::{ids, AppState, ScrollTarget, ViewMode, PANEL_INSET, SIDEBAR_X};
+use pl_core::{ids, AppState, ScrollTarget, ViewMode, PANEL_INSET};
 use pl_markdown::MarkdownCache;
 use pl_ui::primitives::{approx_text_width, dot, outlined_panel};
 use pl_ui::{draw_chat_panel_with_markdown, draw_sidebar, draw_tab_bar};
@@ -300,12 +300,7 @@ fn hex_value(byte: u8) -> Option<u8> {
 
 /// Logical-pixel rectangle of the left column, aligned at the top with the center panel at the same `PANEL_INSET`.
 fn sidebar_rect(state: &AppState) -> RectI {
-    RectI::new(
-        SIDEBAR_X,
-        PANEL_INSET,
-        (state.sidebar_width - 1).max(0),
-        (state.canvas_height() - PANEL_INSET * 2).max(0),
-    )
+    pl_ui::sidebar_rect(state)
 }
 
 /// Logical-pixel rectangles of the center and right columns; the surrounding padding and the gap between them all use `PANEL_INSET`.
@@ -568,7 +563,7 @@ pub fn viewport_to_design(_state: &AppState, point: (i32, i32)) -> (i32, i32) {
 
 /// Logical-pixel rectangle of the Chat panel, reused when translating input-box clicks.
 pub fn chat_panel_rect(state: &AppState) -> RectI {
-    panel_rects(state).1
+    pl_ui::chat_panel_rect(state)
 }
 
 /// Whether a logical-pixel coordinate falls inside the right-hand Chat panel.

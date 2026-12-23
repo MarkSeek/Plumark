@@ -19,6 +19,83 @@ pub mod settings_dialog;
 pub mod sidebar;
 pub mod tree_menu;
 
+use pl_core::{ids, AppState, PANEL_INSET, SIDEBAR_X};
+use rr_core::{RectI, WidgetId};
+use rr_text::TextMeasurer;
+
+/// Logical-pixel rectangle of the left column.
+pub fn sidebar_rect(state: &AppState) -> RectI {
+    RectI::new(
+        SIDEBAR_X,
+        PANEL_INSET,
+        (state.sidebar_width - 1).max(0),
+        (state.canvas_height() - PANEL_INSET * 2).max(0),
+    )
+}
+
+/// Logical-pixel rectangle of the right-hand Chat column.
+pub fn chat_panel_rect(state: &AppState) -> RectI {
+    let chat_x = state.canvas_width() - state.effective_chat_width();
+    RectI::new(
+        chat_x,
+        PANEL_INSET,
+        (state.effective_chat_width() - PANEL_INSET).max(0),
+        (state.canvas_height() - PANEL_INSET * 2).max(0),
+    )
+}
+
+/// Byte offset in a shared [`TextInput`] for a click in design coordinates.
+///
+/// Uses the same style and layout helpers as drawing, so caret placement, double-click word
+/// selection, and drag selection stay aligned with the rendered glyphs.
+pub fn input_cursor_at(
+    state: &AppState,
+    id: WidgetId,
+    point: (i32, i32),
+    measurer: &mut dyn TextMeasurer,
+) -> usize {
+    match id {
+        ids::SEARCH_INPUT => search_dialog::cursor_at(state, point, measurer),
+        ids::SETTINGS_SEARCH_INPUT => settings_dialog::search_cursor_at(state, point, measurer),
+        ids::SETTINGS_LLM_BASE_URL => settings_dialog::llm_input_offset_at(
+            state,
+            pl_core::SettingId::LlmBaseUrl,
+            point,
+            measurer,
+        ),
+        ids::SETTINGS_LLM_API_KEY => settings_dialog::llm_input_offset_at(
+            state,
+            pl_core::SettingId::LlmApiKey,
+            point,
+            measurer,
+        ),
+        ids::SETTINGS_LLM_MODEL => settings_dialog::llm_input_offset_at(
+            state,
+            pl_core::SettingId::LlmModel,
+            point,
+            measurer,
+        ),
+        ids::EMOJI_SEARCH_INPUT => emoji_picker::cursor_at(state, point, measurer),
+        ids::CHAT_HISTORY_SEARCH_INPUT => {
+            chat_history::search_cursor_at(state, chat_panel_rect(state), point, measurer)
+        }
+        ids::LINK_DIALOG_LABEL_INPUT => {
+            link::field_cursor_at(state, pl_core::LinkEditField::Label, point, measurer)
+        }
+        ids::LINK_DIALOG_DESTINATION_INPUT => {
+            link::field_cursor_at(state, pl_core::LinkEditField::Destination, point, measurer)
+        }
+        ids::TREE_EDIT => sidebar::tree_edit_cursor_at(
+            state,
+            sidebar::tree_viewport(sidebar_rect(state), state),
+            measurer,
+            point.0,
+        )
+        .unwrap_or(0),
+        _ => 0,
+    }
+}
+
 pub use chat::{
     chat_input_rect, chat_input_resize_rect, chat_input_style, chat_input_text_rect,
     chat_input_visible_lines, chat_mode_menu_rect, draw_chat_mode_menu, draw_chat_panel,

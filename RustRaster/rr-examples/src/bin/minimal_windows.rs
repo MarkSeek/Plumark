@@ -1,22 +1,42 @@
 //! Minimal Windows example: runs the full pipeline winit → Frame → rasterization → softbuffer,
 //! and demonstrates text, button, and the shared text-input widget.
 
+use arboard::Clipboard;
 use rr_core::{RectI, WidgetId};
 use rr_frame::{scale_commands, Frame};
 use rr_input::{Event, FocusState, KeyModifiers};
 use rr_shell::{run, App, TextMeasurer, WindowConfig};
 use rr_style::Theme;
 use rr_widget::{
-    button, draw_text_input, handle_text_key, hit_text_input, label, TextInput, TextInputMode,
-    TextInputStyle, WidgetCtx,
+    button, draw_text_input, handle_text_clipboard_key, handle_text_key, handle_text_pointer_down,
+    label, update_text_drag, TextClipboard, TextInput, TextInputMode, TextInputStyle,
+    TextPointerState, WidgetCtx,
 };
 
 const INPUT_RECT: RectI = RectI::new(48, 168, 320, 44);
+
+/// Example clipboard bridge; applications supply their own platform implementation.
+struct ExampleClipboard;
+
+impl TextClipboard for ExampleClipboard {
+    fn write_text(&self, text: &str) -> bool {
+        Clipboard::new()
+            .and_then(|mut clipboard| clipboard.set_text(text.to_owned()))
+            .is_ok()
+    }
+
+    fn read_text(&self) -> Option<String> {
+        Clipboard::new()
+            .and_then(|mut clipboard| clipboard.get_text())
+            .ok()
+    }
+}
 
 struct DemoApp {
     button_id: WidgetId,
     input_id: WidgetId,
     pointer: (i32, i32),
+    text_pointer: TextPointerState<WidgetId>,
     clicked: Option<WidgetId>,
     clicks: u32,
     input: TextInput,
@@ -81,7 +101,7 @@ impl App for DemoApp {
         label(
             &mut ctx,
             RectI::new(48, 266, 520, 30),
-            "Click the input field to place the caret, drag to select",
+            "Click, double-click a word, drag to select, Ctrl+C/X/V",
             16.0,
             rr_core::Color::rgb(150, 190, 235),
         );
@@ -99,24 +119,48 @@ impl App for DemoApp {
         event: Event,
         focus: &mut FocusState,
         hit: Option<WidgetId>,
-        _measurer: &mut dyn TextMeasurer,
+        measurer: &mut dyn TextMeasurer,
     ) -> bool {
         let style = TextInputStyle::from_theme(&Theme::dark(), 16.0, 44, TextInputMode::SingleLine);
         match event {
-            Event::PointerMove { x, y } => self.pointer = (x, y),
+            Event::PointerMove { x, y } => {
+                self.pointer = (x, y);
+                if self.text_pointer.dragging() == Some(self.input_id) {
+                    update_text_drag(&mut self.input, &style, INPUT_RECT, (x, y), measurer);
+                }
+            }
             Event::PointerDown { x, y, .. } => {
                 self.clicked = hit;
                 if hit == Some(self.button_id) {
                     self.clicks += 1;
                 } else if hit == Some(self.input_id) {
-                    let offset = hit_text_input(&self.input, &style, INPUT_RECT, (x, y));
-                    self.input.set_cursor(offset, self.modifiers.shift);
+                    handle_text_pointer_down(
+                        &mut self.input,
+                        &mut self.text_pointer,
+                        self.input_id,
+                        &style,
+                        INPUT_RECT,
+                        (x, y),
+                        self.modifiers,
+                        measurer,
+                    );
+                    focus.focus(self.input_id);
                 }
             }
-            Event::PointerUp { .. } => self.clicked = None,
+            Event::PointerUp { .. } => {
+                self.clicked = None;
+                self.text_pointer.end_drag();
+            }
             Event::ModifiersChanged { modifiers } => self.modifiers = modifiers,
             Event::KeyDown { key, text } => {
-                if focus.is_focused(self.input_id) {
+                if focus.is_focused(self.input_id)
+                    && !handle_text_clipboard_key(
+                        &mut self.input,
+                        &key,
+                        self.modifiers,
+                        &ExampleClipboard,
+                    )
+                {
                     handle_text_key(
                         &mut self.input,
                         &key,
@@ -160,6 +204,7 @@ fn main() -> rr_core::Result<()> {
             button_id: WidgetId::new(1),
             input_id: WidgetId::new(2),
             pointer: (0, 0),
+            text_pointer: TextPointerState::new(),
             clicked: None,
             clicks: 0,
             input: TextInput::default(),

@@ -5,6 +5,21 @@
 //! format and the Markdown reference inserted into the editor.
 
 use arboard::Clipboard;
+use rr_widget::TextClipboard;
+
+/// Adapter exposing the system clipboard to the shared `rr-widget` text input interaction helpers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlClipboard;
+
+impl TextClipboard for PlClipboard {
+    fn write_text(&self, text: &str) -> bool {
+        write_text(text)
+    }
+
+    fn read_text(&self) -> Option<String> {
+        read_text()
+    }
+}
 
 /// An RGBA8 image from the system clipboard.
 #[derive(Debug, Clone)]

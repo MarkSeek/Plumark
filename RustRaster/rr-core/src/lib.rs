@@ -12,4 +12,4 @@ pub use color::{Color, PremultipliedColor};
 pub use error::{Result, RrError};
 pub use geometry::{EdgeInsets, Rect, RectI, Size, Vec2};
 pub use id::{FontId, VersionKey, WidgetId};
-pub use text::TextSelection;
+pub use text::{TextPointerState, TextSelection};

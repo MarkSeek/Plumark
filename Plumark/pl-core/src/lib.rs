@@ -17,7 +17,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     path::{Path, PathBuf},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use journals::{JournalDate, JournalState};
@@ -27,7 +27,7 @@ pub(crate) use rr_core::text::{
     clamp_char_boundary, next_word_offset, prev_word_offset, word_range_in,
 };
 pub use rr_core::text::{
-    TextBuffer, TextInput, TextInputLayout, TextInputLayoutCache, TextSelection,
+    TextBuffer, TextInput, TextInputLayout, TextInputLayoutCache, TextPointerState, TextSelection,
 };
 
 /// Byte budget for undo/redo snapshots; the oldest records are dropped once exceeded so long documents do not use too much memory.
@@ -417,6 +417,8 @@ pub enum TextTarget {
     Chat,
     /// Body of a chat reply; the offset is an index into `chat_messages`.
     ChatMessage(usize),
+    /// Any shared `TextInput` widget registered under a `WidgetId` (dialogs, settings, tree rename).
+    Input(WidgetId),
 }
 
 /// Geometry registered for a chat message body during drawing, reused for hit testing and copying.
@@ -553,11 +555,6 @@ pub enum ScrollTarget {
     Search,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct TextDrag {
-    target: TextTarget,
-}
-
 /// Block-handle drag: records the source range of the dragged block and current pointer position, reordering by drop position on release.
 #[derive(Debug, Clone, Copy)]
 struct BlockDrag {
@@ -575,14 +572,6 @@ struct ScrollDrag {
     start_scroll: i32,
     /// Thumb travel at press time, ensuring the thumb follows the pointer while dragging.
     travel: i32,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ClickTracker {
-    target: TextTarget,
-    point: (i32, i32),
-    at: Instant,
-    count: u8,
 }
 
 /// Application state during the interactive demo phase.
@@ -658,8 +647,8 @@ pub struct AppState {
     pub cursor_col: usize,
     /// Document selection; source and WYSIWYG panes share the same byte offsets.
     pub selection: Option<TextSelection>,
-    text_drag: Option<TextDrag>,
-    click_tracker: Option<ClickTracker>,
+    /// Shared multi-click and drag state for all text selection regions.
+    text_pointer: TextPointerState<TextTarget>,
     pub editor_preedit: String,
     pub doc_scroll_y: i32,
     /// Byte offset in the source of the WYSIWYG caret.
@@ -820,8 +809,7 @@ impl AppState {
             cursor_line,
             cursor_col,
             selection: None,
-            text_drag: None,
-            click_tracker: None,
+            text_pointer: TextPointerState::new(),
             editor_preedit: String::new(),
             doc_scroll_y: 0,
             wysiwyg_cursor: content.len(),
@@ -2072,7 +2060,7 @@ impl AppState {
 
     /// Start dragging a scrollbar; `design_y` is the logical-pixel y at the press and `travel` is the thumb travel.
     pub fn begin_scroll_drag(&mut self, target: ScrollTarget, design_y: i32, travel: i32) {
-        self.text_drag = None;
+        self.text_pointer.end_drag();
         let start_scroll = match target {
             ScrollTarget::Doc => self.doc_scroll_y,
             ScrollTarget::Wysiwyg => self.wysiwyg_scroll_y,
@@ -2188,7 +2176,7 @@ impl AppState {
         self.sync_cursors(self.active_pane, next_pane);
         self.mode = mode;
         self.active_pane = next_pane;
-        self.text_drag = None;
+        self.text_pointer.end_drag();
         self.close_selection_toolbar();
         self.close_block_menu();
         self.close_code_language_menu();
@@ -2203,7 +2191,7 @@ impl AppState {
         }
         self.sync_cursors(self.active_pane, pane);
         self.active_pane = pane;
-        self.text_drag = None;
+        self.text_pointer.end_drag();
         self.close_selection_toolbar();
         self.editor_preedit.clear();
         self.wysiwyg_preedit.clear();
@@ -2568,42 +2556,62 @@ impl AppState {
         self.chat_input.selection_range()
     }
 
+    /// Shared text input registered under `id`, used by overlay dialogs and inline editing.
+    pub fn input(&self, id: WidgetId) -> Option<&TextInput> {
+        match id {
+            ids::SEARCH_INPUT => Some(&self.search.input),
+            ids::SETTINGS_SEARCH_INPUT => Some(&self.settings.input),
+            ids::SETTINGS_LLM_BASE_URL => Some(&self.settings.llm_base_url),
+            ids::SETTINGS_LLM_API_KEY => Some(&self.settings.llm_api_key),
+            ids::SETTINGS_LLM_MODEL => Some(&self.settings.llm_model),
+            ids::EMOJI_SEARCH_INPUT => Some(&self.emoji_picker.input),
+            ids::CHAT_HISTORY_SEARCH_INPUT => Some(&self.chat_history.input),
+            ids::LINK_DIALOG_LABEL_INPUT => self.link_edit.as_ref().map(|edit| &edit.label),
+            ids::LINK_DIALOG_DESTINATION_INPUT => {
+                self.link_edit.as_ref().map(|edit| &edit.destination)
+            }
+            ids::TREE_EDIT => self.tree_edit.as_ref().map(|edit| &edit.input),
+            _ => None,
+        }
+    }
+
+    /// Mutable access to the shared text input registered under `id`.
+    pub fn input_mut(&mut self, id: WidgetId) -> Option<&mut TextInput> {
+        match id {
+            ids::SEARCH_INPUT => Some(&mut self.search.input),
+            ids::SETTINGS_SEARCH_INPUT => Some(&mut self.settings.input),
+            ids::SETTINGS_LLM_BASE_URL => Some(&mut self.settings.llm_base_url),
+            ids::SETTINGS_LLM_API_KEY => Some(&mut self.settings.llm_api_key),
+            ids::SETTINGS_LLM_MODEL => Some(&mut self.settings.llm_model),
+            ids::EMOJI_SEARCH_INPUT => Some(&mut self.emoji_picker.input),
+            ids::CHAT_HISTORY_SEARCH_INPUT => Some(&mut self.chat_history.input),
+            ids::LINK_DIALOG_LABEL_INPUT => self.link_edit.as_mut().map(|edit| &mut edit.label),
+            ids::LINK_DIALOG_DESTINATION_INPUT => {
+                self.link_edit.as_mut().map(|edit| &mut edit.destination)
+            }
+            ids::TREE_EDIT => self.tree_edit.as_mut().map(|edit| &mut edit.input),
+            _ => None,
+        }
+    }
+
     /// Target of the currently in-progress text drag.
     pub fn dragging_text(&self) -> Option<TextTarget> {
-        self.text_drag.map(|drag| drag.target)
+        self.text_pointer.dragging()
     }
 
     /// Start a text drag; the selection's fixed end is maintained from the current selection or caret.
     pub fn begin_text_drag(&mut self, target: TextTarget) {
-        self.text_drag = Some(TextDrag { target });
+        self.text_pointer.begin_drag(target);
     }
 
     /// End the text drag.
     pub fn end_text_drag(&mut self) {
-        self.text_drag = None;
+        self.text_pointer.end_drag();
     }
 
     /// Record the click count; clicks in the same area within 6 pixels and 500 milliseconds count as a sequence.
     pub fn register_text_click(&mut self, target: TextTarget, point: (i32, i32)) -> u8 {
-        let now = Instant::now();
-        let count = match self.click_tracker {
-            Some(tracker)
-                if tracker.target == target
-                    && (tracker.point.0 - point.0).abs() <= 6
-                    && (tracker.point.1 - point.1).abs() <= 6
-                    && now.duration_since(tracker.at).as_millis() <= 500 =>
-            {
-                tracker.count.saturating_add(1).min(3)
-            }
-            _ => 1,
-        };
-        self.click_tracker = Some(ClickTracker {
-            target,
-            point,
-            at: now,
-            count,
-        });
-        count
+        self.text_pointer.register_click(target, point)
     }
 
     /// Place the caret by source line and column; when `extend` is true, expand the existing selection.
@@ -2802,10 +2810,15 @@ impl AppState {
 
     /// Move the selection's active end to a new byte offset during a drag.
     pub fn extend_selection_to(&mut self, offset: usize) {
-        match self.text_drag.map(|drag| drag.target) {
+        match self.text_pointer.dragging() {
             Some(TextTarget::Chat) => self.set_chat_cursor(offset, true),
             Some(TextTarget::ChatMessage(message)) => {
                 self.set_chat_message_cursor(message, offset, true)
+            }
+            Some(TextTarget::Input(id)) => {
+                if let Some(input) = self.input_mut(id) {
+                    input.set_cursor(offset, true);
+                }
             }
             _ => self.set_document_cursor(offset, true),
         }
@@ -3878,10 +3891,10 @@ impl AppState {
         self.cursor_col = self.line_char_len(self.cursor_line);
         self.wysiwyg_cursor = content.len();
         self.selection = None;
-        self.text_drag = None;
+        self.text_pointer.end_drag();
         self.scroll_drag = None;
         self.block_drag = None;
-        self.click_tracker = None;
+        self.text_pointer.clear();
         self.close_selection_toolbar();
         self.close_block_menu();
         self.close_code_language_menu();

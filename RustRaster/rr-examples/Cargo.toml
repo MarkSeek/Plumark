@@ -12,3 +12,4 @@ rr-input = { path = "../rr-input" }
 rr-shell = { path = "../rr-shell" }
 rr-style = { path = "../rr-style" }
 rr-widget = { path = "../rr-widget" }
+arboard.workspace = true

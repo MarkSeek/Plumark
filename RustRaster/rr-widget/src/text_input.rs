@@ -5,7 +5,7 @@
 //! IME anchoring, selection rendering, and pointer hit testing.
 
 use rr_core::text::text_layout::{wrap_ranges_with, wrap_text};
-use rr_core::text::{TextBuffer, TextInput, TextInputLayout};
+use rr_core::text::{TextBuffer, TextInput, TextInputLayout, TextPointerState};
 use rr_core::{Color, RectI, WidgetId};
 use rr_frame::Frame;
 use rr_input::KeyModifiers;
@@ -45,9 +45,9 @@ pub struct TextInputStyle {
     pub placeholder_color: Color,
     /// Baseline offset from the top of each visual line; defaults to `(line_height + font_size) / 2`.
     pub baseline_offset: Option<i32>,
-    /// Caret inset from the top of each visual line.
+    /// Caret and selection highlight inset from the top of each visual line.
     pub caret_inset: i32,
-    /// Caret height and IME anchor height.
+    /// Caret, selection highlight, and IME anchor height.
     pub caret_height: i32,
     /// Extra width reserved on the left (e.g. a search icon).
     pub left_inset: i32,
@@ -421,6 +421,17 @@ pub fn paint_text_input(
                 None,
             );
         }
+        if focused {
+            let caret_top = text_y + style.caret_inset;
+            caret_with_ime(
+                frame,
+                text_x,
+                caret_top,
+                caret_top + style.caret_height,
+                style.caret_height,
+                style.caret_color,
+            );
+        }
     } else {
         let selection = input.selection_range().map(|(start, end)| {
             (
@@ -435,6 +446,7 @@ pub fn paint_text_input(
             }
             let baseline = line_top + style.line_baseline_offset();
             let line_base = layout.advances.get(start).copied().unwrap_or(0.0);
+            let caret_top = line_top + style.caret_inset;
             if let Some((sel_start, sel_end)) = selection {
                 let from = start.max(sel_start).min(end);
                 let to = sel_end.min(end).max(from);
@@ -445,12 +457,7 @@ pub fn paint_text_input(
                         - layout.advances.get(from).copied().unwrap_or(0.0))
                     .max(1.0) as i32;
                     frame.rect(
-                        RectI::new(
-                            left,
-                            line_top,
-                            width,
-                            style.line_height.saturating_sub(2).max(1),
-                        ),
+                        RectI::new(left, caret_top, width, style.caret_height.max(1)),
                         style.selection_color,
                     );
                 }
@@ -484,7 +491,6 @@ pub fn paint_text_input(
                 let caret_x = text_x
                     + (layout.advances.get(caret_visible).copied().unwrap_or(0.0) - line_base)
                         as i32;
-                let caret_top = line_top + style.caret_inset;
                 caret_with_ime(
                     frame,
                     caret_x,
@@ -550,6 +556,107 @@ pub fn approx_wrap_text(text: &str, max_width: f32, font_size: f32) -> Vec<Strin
 /// Fallback measurer for callers without a shaper (tests and pre-layout event paths).
 pub fn approx_measurer() -> ApproxMeasurer {
     ApproxMeasurer
+}
+
+/// Clipboard bridge supplied by the application, keeping the engine free of platform dependencies.
+pub trait TextClipboard {
+    fn write_text(&self, text: &str) -> bool;
+    fn read_text(&self) -> Option<String>;
+}
+
+/// Apply Ctrl/Cmd+C/X/V to any [`TextBuffer`] using the supplied clipboard bridge.
+///
+/// Ctrl/Cmd+A is handled by [`handle_text_key`]; overlay-specific keys should be handled by
+/// the application before calling this helper.
+pub fn handle_text_clipboard_key(
+    buffer: &mut dyn TextBuffer,
+    key: &str,
+    modifiers: KeyModifiers,
+    clipboard: &dyn TextClipboard,
+) -> bool {
+    if !(modifiers.control || modifiers.meta) {
+        return false;
+    }
+    match key.to_ascii_lowercase().as_str() {
+        "c" => {
+            if let Some((start, end)) = buffer.selection_range() {
+                let text = buffer.text();
+                if let Some(piece) = text.get(start..end) {
+                    if !piece.is_empty() {
+                        clipboard.write_text(piece);
+                    }
+                }
+            }
+            true
+        }
+        "x" => {
+            if let Some((start, end)) = buffer.selection_range() {
+                let text = buffer.text();
+                if let Some(piece) = text.get(start..end) {
+                    if clipboard.write_text(piece) {
+                        buffer.backspace();
+                    }
+                }
+            }
+            true
+        }
+        "v" => {
+            if let Some(value) = clipboard.read_text() {
+                buffer.insert_text(&value);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Apply a multi-click sequence to a text buffer at a known byte offset.
+///
+/// Double-click selects the word around `offset`, triple-click selects all text, and
+/// other clicks place or extend the caret.
+pub fn apply_text_click(buffer: &mut dyn TextBuffer, click_count: u8, offset: usize, extend: bool) {
+    match click_count {
+        2 => {
+            let (start, end) = buffer.word_range_at(offset);
+            buffer.select_range(start, end);
+        }
+        3 => buffer.select_all(),
+        _ => buffer.set_cursor(offset, extend),
+    }
+}
+
+/// Handle a pointer down on a shared [`TextInput`]: hit test, multi-click selection,
+/// drag state tracking, and caret placement.
+///
+/// `point` must be in the same coordinate space as `rect`; consecutive clicks are counted
+/// in that space. Returns the resolved click count.
+pub fn handle_text_pointer_down<T: Copy + PartialEq>(
+    input: &mut TextInput,
+    pointer: &mut TextPointerState<T>,
+    target: T,
+    style: &TextInputStyle,
+    rect: RectI,
+    point: (i32, i32),
+    modifiers: KeyModifiers,
+    measurer: &mut dyn TextMeasurer,
+) -> u8 {
+    let offset = hit_text_input_or_measure(input, style, rect, point, measurer);
+    let click_count = pointer.register_click(target, point);
+    apply_text_click(input, click_count, offset, modifiers.shift);
+    pointer.begin_drag(target);
+    click_count
+}
+
+/// Extend a shared [`TextInput`] selection while dragging at `point`.
+pub fn update_text_drag(
+    input: &mut TextInput,
+    style: &TextInputStyle,
+    rect: RectI,
+    point: (i32, i32),
+    measurer: &mut dyn TextMeasurer,
+) {
+    let offset = hit_text_input_or_measure(input, style, rect, point, measurer);
+    input.set_cursor(offset, true);
 }
 
 #[cfg(test)]
@@ -694,5 +801,180 @@ mod tests {
         );
         assert!(frame.hits.hit_test(20, 30).is_some());
         assert!(frame.ime_cursor.is_some());
+    }
+
+    #[test]
+    fn empty_focused_input_draws_caret_and_ime_anchor() {
+        let input = TextInput::default();
+        let mut style = style(TextInputMode::SingleLine);
+        style.placeholder = Some("Search".to_owned());
+        let rect = RectI::new(10, 20, 100, 24);
+        let mut frame = Frame::new();
+        frame.begin();
+        draw_text_input(
+            &mut frame,
+            &input,
+            WidgetId::new(1),
+            rect,
+            &style,
+            true,
+            &mut ApproxMeasurer,
+        );
+        let caret = frame
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                rr_frame::DrawCommand::Line {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    color,
+                    ..
+                } if *color == style.caret_color => Some((*x0, *y0, *x1, *y1)),
+                _ => None,
+            })
+            .expect("caret line on empty focused input");
+        assert_eq!(caret.0, rect.x + style.padding + style.left_inset);
+        assert_eq!(caret.1, rect.y + style.padding + style.caret_inset);
+        assert_eq!(caret.2, caret.0);
+        assert_eq!(caret.3, caret.1 + style.caret_height);
+        assert_eq!(
+            frame.ime_cursor,
+            Some(RectI::new(caret.0, caret.1, 1, style.caret_height))
+        );
+    }
+
+    #[test]
+    fn selection_highlight_aligns_with_caret_band() {
+        let mut input = TextInput::new("deepseek-flash");
+        input.select_all();
+        let mut style = style(TextInputMode::SingleLine);
+        style.padding = 2;
+        style.caret_inset = 4;
+        style.caret_height = 16;
+        let rect = RectI::new(0, 0, 200, 28);
+        let mut frame = Frame::new();
+        frame.begin();
+        draw_text_input(
+            &mut frame,
+            &input,
+            WidgetId::new(1),
+            rect,
+            &style,
+            true,
+            &mut ApproxMeasurer,
+        );
+        let selection = frame
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                rr_frame::DrawCommand::FillRect { rect, color }
+                    if *color == style.selection_color =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("selection highlight rect");
+        let ime = frame.ime_cursor.expect("IME anchor");
+        assert_eq!(selection.y, rect.y + style.padding + style.caret_inset);
+        assert_eq!(selection.height, style.caret_height);
+        assert_eq!(ime.y, selection.y);
+        assert_eq!(ime.height, selection.height);
+    }
+
+    #[test]
+    fn shared_clipboard_keys_copy_cut_and_paste() {
+        use std::cell::RefCell;
+
+        struct TestClipboard(RefCell<Option<String>>);
+        impl TextClipboard for TestClipboard {
+            fn write_text(&self, text: &str) -> bool {
+                *self.0.borrow_mut() = Some(text.to_owned());
+                true
+            }
+            fn read_text(&self) -> Option<String> {
+                self.0.borrow().clone()
+            }
+        }
+
+        let clipboard = TestClipboard(RefCell::new(None));
+        let mut input = TextInput::new("hello world");
+        let cmd = KeyModifiers {
+            control: true,
+            ..KeyModifiers::default()
+        };
+        input.select_range(0, 5);
+        assert!(handle_text_clipboard_key(&mut input, "c", cmd, &clipboard));
+        assert_eq!(clipboard.read_text().as_deref(), Some("hello"));
+        assert_eq!(input.text, "hello world");
+
+        assert!(handle_text_clipboard_key(&mut input, "x", cmd, &clipboard));
+        assert_eq!(input.text, " world");
+        assert_eq!(clipboard.read_text().as_deref(), Some("hello"));
+
+        input.set_cursor(0, false);
+        assert!(handle_text_clipboard_key(&mut input, "v", cmd, &clipboard));
+        assert_eq!(input.text, "hello world");
+        assert!(!handle_text_clipboard_key(
+            &mut input,
+            "v",
+            KeyModifiers::default(),
+            &clipboard
+        ));
+    }
+
+    #[test]
+    fn shared_pointer_down_selects_words_and_drags() {
+        let mut input = TextInput::new("hello world");
+        let mut pointer = TextPointerState::new();
+        let style = style(TextInputMode::SingleLine);
+        let rect = RectI::new(0, 0, 200, 20);
+        let mut measurer = ApproxMeasurer;
+
+        let first = handle_text_pointer_down(
+            &mut input,
+            &mut pointer,
+            1u32,
+            &style,
+            rect,
+            (8, 10),
+            KeyModifiers::default(),
+            &mut measurer,
+        );
+        assert_eq!(first, 1);
+        assert_eq!(pointer.dragging(), Some(1));
+        update_text_drag(&mut input, &style, rect, (40, 10), &mut measurer);
+        assert!(input.selection_range().is_some());
+
+        pointer.end_drag();
+        input.clear_selection();
+        let second = handle_text_pointer_down(
+            &mut input,
+            &mut pointer,
+            1u32,
+            &style,
+            rect,
+            (8, 10),
+            KeyModifiers::default(),
+            &mut measurer,
+        );
+        assert_eq!(second, 2);
+        assert_eq!(input.selection_range(), Some((0, 5)));
+
+        pointer.end_drag();
+        let third = handle_text_pointer_down(
+            &mut input,
+            &mut pointer,
+            1u32,
+            &style,
+            rect,
+            (8, 10),
+            KeyModifiers::default(),
+            &mut measurer,
+        );
+        assert_eq!(third, 3);
+        assert_eq!(input.selection_range(), Some((0, 11)));
     }
 }

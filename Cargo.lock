@@ -1475,6 +1475,7 @@ dependencies = [
  "arboard",
  "pl-core",
  "pl-doc",
+ "rr-widget",
 ]
 
 [[package]]
@@ -1873,6 +1874,7 @@ dependencies = [
 name = "rr-examples"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "rr-core",
  "rr-frame",
  "rr-input",

@@ -434,6 +434,7 @@ fn pane_id_for_target(target: TextTarget) -> WidgetId {
         TextTarget::Wysiwyg => ids::WYSIWYG_PANE,
         TextTarget::Chat => ids::CHAT_INPUT,
         TextTarget::ChatMessage(index) => ids::chat_message(index),
+        TextTarget::Input(id) => id,
     }
 }
 
@@ -957,19 +958,7 @@ impl PlumarkApp {
             Event::PointerMove { x, y } => {
                 self.state.pointer = (x, y);
                 self.state.set_hovered(hit);
-                if let Some(field) = self.state.settings.dragging_input {
-                    self.state.set_resize_cursor(false);
-                    let design_point = pl_view::viewport_to_design(&self.state, (x, y));
-                    let offset = pl_ui::settings_dialog::llm_input_offset_at(
-                        &self.state,
-                        field,
-                        design_point,
-                        measurer,
-                    );
-                    if let Some(text_field) = self.state.settings.text_field_mut(field) {
-                        text_field.set_cursor(offset, true);
-                    }
-                } else if self.state.has_tab_drag() {
+                if self.state.has_tab_drag() {
                     self.state.set_resize_cursor(false);
                     let design_point = pl_view::viewport_to_design(&self.state, (x, y));
                     let insert_at = pl_ui::tab_drop_index(
@@ -1111,14 +1100,12 @@ impl PlumarkApp {
                         } else if hit == Some(ids::SEARCH_INPUT) || hit == Some(ids::SEARCH_DIALOG)
                         {
                             // Clicking blank space inside the dialog only returns focus to the input box; it does not close the overlay.
-                            let design = pl_view::viewport_to_design(&self.state, (x, y));
-                            let offset =
-                                pl_ui::search_dialog::cursor_at(&self.state, design, measurer);
-                            self.state
-                                .search
-                                .input
-                                .set_cursor(offset, self.state.modifiers.shift);
-                            focus.focus(ids::SEARCH_INPUT);
+                            self.handle_shared_input_pointer_down(
+                                ids::SEARCH_INPUT,
+                                focus,
+                                (x, y),
+                                measurer,
+                            );
                         } else {
                             // Clicking the scrim or another panel closes the dialog and is not passed through to lower layers.
                             self.state.close_search();
@@ -1702,14 +1689,7 @@ impl PlumarkApp {
             "Tab" => return,
             _ => {}
         }
-        let modifiers = self.state.modifiers;
-        rr_widget::handle_text_key(
-            &mut self.state.emoji_picker.input,
-            key,
-            text,
-            modifiers,
-            false,
-        );
+        self.handle_shared_input_key(ids::EMOJI_SEARCH_INPUT, key, text);
         self.state.emoji_picker.select(0, count);
     }
 
@@ -1734,13 +1714,12 @@ impl PlumarkApp {
                 focus.clear();
             }
             Some(ids::EMOJI_SEARCH_INPUT) | Some(ids::EMOJI_DIALOG) => {
-                let design = pl_view::viewport_to_design(&self.state, point);
-                let offset = pl_ui::emoji_picker::cursor_at(&self.state, design, measurer);
-                self.state
-                    .emoji_picker
-                    .input
-                    .set_cursor(offset, self.state.modifiers.shift);
-                focus.focus(ids::EMOJI_SEARCH_INPUT);
+                self.handle_shared_input_pointer_down(
+                    ids::EMOJI_SEARCH_INPUT,
+                    focus,
+                    point,
+                    measurer,
+                );
             }
             _ => {
                 self.state.close_emoji_picker();
@@ -1762,17 +1741,12 @@ impl PlumarkApp {
         };
         let panel = pl_view::chat_panel_rect(&self.state);
         if id == ids::CHAT_HISTORY_SEARCH_INPUT {
-            let offset = pl_ui::search_cursor_at(
-                &self.state,
-                panel,
-                pl_view::viewport_to_design(&self.state, point),
+            self.handle_shared_input_pointer_down(
+                ids::CHAT_HISTORY_SEARCH_INPUT,
+                focus,
+                point,
                 measurer,
             );
-            self.state
-                .chat_history
-                .input
-                .set_cursor(offset, self.state.modifiers.shift);
-            focus.focus(ids::CHAT_HISTORY_SEARCH_INPUT);
             return;
         }
         if let Some(filtered) = ids::chat_history_entry_index(id) {
@@ -1835,14 +1809,12 @@ impl PlumarkApp {
         }
         if id == ids::SETTINGS_SEARCH_INPUT {
             self.state.settings.focused_input = None;
-            let design_point = pl_view::viewport_to_design(&self.state, point);
-            let offset =
-                pl_ui::settings_dialog::search_cursor_at(&self.state, design_point, measurer);
-            self.state
-                .settings
-                .input
-                .set_cursor(offset, self.state.modifiers.shift);
-            focus.focus(ids::SETTINGS_SEARCH_INPUT);
+            self.handle_shared_input_pointer_down(
+                ids::SETTINGS_SEARCH_INPUT,
+                focus,
+                point,
+                measurer,
+            );
             return;
         }
         if matches!(
@@ -1855,18 +1827,7 @@ impl PlumarkApp {
                 _ => SettingId::LlmModel,
             };
             self.state.settings.focused_input = Some(field);
-            focus.focus(id);
-            let design_point = pl_view::viewport_to_design(&self.state, point);
-            let offset = pl_ui::settings_dialog::llm_input_offset_at(
-                &self.state,
-                field,
-                design_point,
-                measurer,
-            );
-            let extend = self.state.modifiers.shift;
-            if let Some(text_field) = self.state.settings.text_field_mut(field) {
-                text_field.set_cursor(offset, extend);
-            }
+            self.handle_shared_input_pointer_down(id, focus, point, measurer);
             self.state.settings.dragging_input = Some(field);
             return;
         }
@@ -1980,28 +1941,11 @@ impl PlumarkApp {
             self.handle_settings_search_key(key, text, focus);
             return;
         };
-        if self.state.modifiers.control || self.state.modifiers.meta {
-            if key.eq_ignore_ascii_case("a") {
-                if let Some(field) = self.state.settings.text_field_mut(field_id) {
-                    field.select_all();
-                }
-            } else if key.eq_ignore_ascii_case("v") {
-                if let Some(value) = pl_clipboard::read_text() {
-                    if let Some(field) = self.state.settings.text_field_mut(field_id) {
-                        field.insert_text(&value);
-                    }
-                    self.state.settings.commit_text_field(field_id);
-                }
-            }
-            return;
-        }
         if key == "Escape" {
             self.close_settings(focus);
             return;
         }
-        if let Some(field) = self.state.settings.text_field_mut(field_id) {
-            rr_widget::handle_text_key(field, key, text, self.state.modifiers, false);
-        }
+        self.handle_shared_input_key(ids::settings_llm_input(field_id), key, text);
         self.state.settings.commit_text_field(field_id);
     }
 
@@ -2012,16 +1956,6 @@ impl PlumarkApp {
         text: Option<&str>,
         focus: &mut FocusState,
     ) {
-        if self.state.modifiers.control || self.state.modifiers.meta {
-            if key.eq_ignore_ascii_case("a") {
-                self.state.settings.select_all();
-            } else if key.eq_ignore_ascii_case("v") {
-                if let Some(value) = pl_clipboard::read_text() {
-                    self.state.settings.insert_text(&value);
-                }
-            }
-            return;
-        }
         match key {
             "Escape" => {
                 self.close_settings(focus);
@@ -2042,8 +1976,7 @@ impl PlumarkApp {
             "Tab" => return,
             _ => {}
         }
-        let modifiers = self.state.modifiers;
-        rr_widget::handle_text_key(&mut self.state.settings.input, key, text, modifiers, false);
+        self.handle_shared_input_key(ids::SETTINGS_SEARCH_INPUT, key, text);
     }
 
     /// Press in a text area: single click places the caret, double click selects a word, triple click selects a line; also starts a drag selection.
@@ -2081,6 +2014,7 @@ impl PlumarkApp {
                 index,
                 point,
             ),
+            TextTarget::Input(id) => Some(pl_ui::input_cursor_at(&self.state, id, point, measurer)),
         };
         let Some(offset) = offset else {
             return;
@@ -2127,6 +2061,12 @@ impl PlumarkApp {
                     .state
                     .set_chat_message_cursor(index, offset, self.state.modifiers.shift),
             },
+            TextTarget::Input(id) => {
+                let extend = self.state.modifiers.shift;
+                if let Some(input) = self.state.input_mut(id) {
+                    rr_widget::apply_text_click(input, click_count, offset, extend);
+                }
+            }
         }
         self.state.begin_text_drag(target);
     }
@@ -2246,6 +2186,12 @@ impl PlumarkApp {
                 index,
                 design_point,
             ),
+            TextTarget::Input(id) => Some(pl_ui::input_cursor_at(
+                &self.state,
+                id,
+                design_point,
+                measurer,
+            )),
         };
         let Some(offset) = offset else {
             return;
@@ -2416,35 +2362,23 @@ impl PlumarkApp {
                 if let Some(edit) = self.state.link_edit_mut() {
                     edit.field = LinkEditField::Label;
                 }
-                let design = pl_view::viewport_to_design(&self.state, point);
-                let offset = pl_ui::link::field_cursor_at(
-                    &self.state,
-                    LinkEditField::Label,
-                    design,
+                self.handle_shared_input_pointer_down(
+                    ids::LINK_DIALOG_LABEL_INPUT,
+                    focus,
+                    point,
                     measurer,
                 );
-                let extend = self.state.modifiers.shift;
-                if let Some(edit) = self.state.link_edit_mut() {
-                    edit.label.set_cursor(offset, extend);
-                }
-                focus.focus(ids::LINK_DIALOG_LABEL_INPUT);
             }
             Some(ids::LINK_DIALOG_DESTINATION_INPUT) => {
                 if let Some(edit) = self.state.link_edit_mut() {
                     edit.field = LinkEditField::Destination;
                 }
-                let design = pl_view::viewport_to_design(&self.state, point);
-                let offset = pl_ui::link::field_cursor_at(
-                    &self.state,
-                    LinkEditField::Destination,
-                    design,
+                self.handle_shared_input_pointer_down(
+                    ids::LINK_DIALOG_DESTINATION_INPUT,
+                    focus,
+                    point,
                     measurer,
                 );
-                let extend = self.state.modifiers.shift;
-                if let Some(edit) = self.state.link_edit_mut() {
-                    edit.destination.set_cursor(offset, extend);
-                }
-                focus.focus(ids::LINK_DIALOG_DESTINATION_INPUT);
             }
             _ => {}
         }
@@ -2452,8 +2386,6 @@ impl PlumarkApp {
 
     /// Keyboard interaction in the edit dialog: Tab switches fields, Enter saves, Esc cancels.
     fn handle_link_dialog_key(&mut self, key: &str, text: Option<&str>, focus: &mut FocusState) {
-        let modifiers = self.state.modifiers;
-        let cmd = modifiers.control || modifiers.meta;
         match key {
             "Escape" => {
                 self.state.close_link_edit();
@@ -2477,33 +2409,13 @@ impl PlumarkApp {
             }
             _ => {}
         }
-        let Some(edit) = self.state.link_edit_mut() else {
+        let Some(id) = self.state.link_edit().map(|edit| match edit.field {
+            LinkEditField::Label => ids::LINK_DIALOG_LABEL_INPUT,
+            LinkEditField::Destination => ids::LINK_DIALOG_DESTINATION_INPUT,
+        }) else {
             return;
         };
-        if cmd {
-            let field = edit.active_field_mut();
-            if key.eq_ignore_ascii_case("a") {
-                field.select_all();
-            } else if key.eq_ignore_ascii_case("c") {
-                if let Some((start, end)) = field.selection_range() {
-                    pl_clipboard::write_text(&field.text[start..end]);
-                }
-            } else if key.eq_ignore_ascii_case("x") {
-                if let Some((start, end)) = field.selection_range() {
-                    let selected = field.text[start..end].to_owned();
-                    if pl_clipboard::write_text(&selected) {
-                        field.backspace();
-                    }
-                }
-            } else if key.eq_ignore_ascii_case("v") {
-                if let Some(value) = pl_clipboard::read_text() {
-                    field.insert_text(&value);
-                }
-            }
-            return;
-        }
-        let field = edit.active_field_mut();
-        rr_widget::handle_text_key(field, key, text, modifiers, false);
+        self.handle_shared_input_key(id, key, text);
     }
 
     /// Write the edited text and address back into the original link's source range.
@@ -2990,7 +2902,7 @@ impl PlumarkApp {
                 }
                 self.sync_split_scroll(ScrollTarget::Wysiwyg, measurer);
             }
-            TextTarget::Chat | TextTarget::ChatMessage(_) => {}
+            TextTarget::Chat | TextTarget::ChatMessage(_) | TextTarget::Input(_) => {}
         }
 
         let offset = match target {
@@ -3021,6 +2933,12 @@ impl PlumarkApp {
                 index,
                 design_point,
             ),
+            TextTarget::Input(id) => Some(pl_ui::input_cursor_at(
+                &self.state,
+                id,
+                design_point,
+                measurer,
+            )),
         };
         if let Some(offset) = offset {
             self.state.extend_selection_to(offset);
@@ -3483,15 +3401,7 @@ impl PlumarkApp {
             ids::CHAT_SPLITTER => self.state.begin_splitter_drag(Splitter::Chat, point.0),
             ids::CHAT_INPUT_RESIZER => self.state.begin_chat_input_resize(point.1),
             ids::TREE_EDIT => {
-                let cursor = pl_ui::sidebar::tree_edit_cursor_at(
-                    &self.state,
-                    pl_view::sidebar_tree_rect(&self.state),
-                    measurer,
-                    point.0,
-                );
-                if let Some(cursor) = cursor {
-                    self.state.set_tree_edit_cursor(cursor);
-                }
+                self.handle_shared_input_pointer_down(ids::TREE_EDIT, focus, point, measurer);
             }
             ids::SPLIT_DIVIDER
             | ids::CHAT_INPUT
@@ -3516,7 +3426,38 @@ impl PlumarkApp {
         }
     }
 
-    /// Whether the focused text input box has a selection, returning the selected plain text.
+    /// Apply clipboard shortcuts and standard editing keys to a shared `TextInput`.
+    fn handle_shared_input_key(&mut self, id: WidgetId, key: &str, text: Option<&str>) -> bool {
+        let modifiers = self.state.modifiers;
+        let Some(input) = self.state.input_mut(id) else {
+            return false;
+        };
+        if rr_widget::handle_text_clipboard_key(input, key, modifiers, &pl_clipboard::PlClipboard) {
+            return true;
+        }
+        rr_widget::handle_text_key(input, key, text, modifiers, false)
+    }
+
+    /// Handle single, double, and triple clicks plus drag selection on a shared `TextInput`.
+    fn handle_shared_input_pointer_down(
+        &mut self,
+        id: WidgetId,
+        focus: &mut FocusState,
+        point: (i32, i32),
+        measurer: &mut dyn TextMeasurer,
+    ) {
+        let design = pl_view::viewport_to_design(&self.state, point);
+        let offset = pl_ui::input_cursor_at(&self.state, id, design, measurer);
+        let target = TextTarget::Input(id);
+        let click_count = self.state.register_text_click(target, point);
+        let extend = self.state.modifiers.shift;
+        if let Some(input) = self.state.input_mut(id) {
+            rr_widget::apply_text_click(input, click_count, offset, extend);
+        }
+        self.state.begin_text_drag(target);
+        focus.focus(id);
+    }
+
     fn selected_text(&self, focus: &FocusState) -> Option<String> {
         if let Some(index) = focus.focused().and_then(ids::chat_message_index) {
             if self
@@ -3539,6 +3480,11 @@ impl PlumarkApp {
             let end = end.min(source.len());
             let start = start.min(end);
             Some(source[start..end].to_owned())
+        } else if let Some(input) = focus.focused().and_then(|id| self.state.input(id)) {
+            let (start, end) = input.selection_range()?;
+            let end = end.min(input.text.len());
+            let start = start.min(end);
+            Some(input.text[start..end].to_owned())
         } else {
             None
         }
@@ -3565,6 +3511,10 @@ impl PlumarkApp {
             if self.state.selection_range().is_some() {
                 self.state.backspace();
             }
+        } else if let Some(input) = focus.focused().and_then(|id| self.state.input_mut(id)) {
+            if input.selection_range().is_some() {
+                input.backspace();
+            }
         }
     }
 
@@ -3589,6 +3539,8 @@ impl PlumarkApp {
             if let Some(journals) = self.state.journals_mut() {
                 journals.insert_text(&text);
             }
+        } else if let Some(input) = focus.focused().and_then(|id| self.state.input_mut(id)) {
+            input.insert_text(&text);
         }
     }
 
@@ -4068,12 +4020,10 @@ impl PlumarkApp {
 
     /// Key handling while the search dialog is open: all keys are consumed here and not passed to the document or chat box.
     fn handle_search_key(&mut self, key: &str, text: Option<&str>, focus: &mut FocusState) {
-        if self.state.modifiers.control || self.state.modifiers.meta {
-            if key.eq_ignore_ascii_case("a") {
-                self.state.search.select_all();
-            } else if key.eq_ignore_ascii_case("p") {
-                self.open_search(focus);
-            }
+        if (self.state.modifiers.control || self.state.modifiers.meta)
+            && key.eq_ignore_ascii_case("p")
+        {
+            self.open_search(focus);
             return;
         }
         match key {
@@ -4120,8 +4070,7 @@ impl PlumarkApp {
             "Tab" => return,
             _ => {}
         }
-        let modifiers = self.state.modifiers;
-        rr_widget::handle_text_key(&mut self.state.search.input, key, text, modifiers, false);
+        self.handle_shared_input_key(ids::SEARCH_INPUT, key, text);
         self.refresh_search();
     }
 
@@ -4144,14 +4093,11 @@ impl PlumarkApp {
             return;
         }
         if self.state.chat_history.open {
-            if command && key.eq_ignore_ascii_case("a") {
-                self.state.chat_history.select_all();
-                return;
-            }
             match key {
                 "Escape" => {
                     self.state.close_chat_history();
                     focus.clear();
+                    return;
                 }
                 "Enter" | "NumpadEnter" => {
                     let Some(index) = self.state.chat_history.visible_indices().first().copied()
@@ -4162,18 +4108,12 @@ impl PlumarkApp {
                         self.persist_chat_history();
                         focus.clear();
                     }
+                    return;
                 }
                 "Tab" => return,
                 _ => {}
             }
-            let modifiers = self.state.modifiers;
-            rr_widget::handle_text_key(
-                &mut self.state.chat_history.input,
-                key,
-                text,
-                modifiers,
-                false,
-            );
+            self.handle_shared_input_key(ids::CHAT_HISTORY_SEARCH_INPUT, key, text);
             return;
         }
         if self.state.link_edit().is_some() {
@@ -4189,22 +4129,11 @@ impl PlumarkApp {
             return;
         }
         if self.state.tree_edit.is_some() {
-            let cmd = self.state.modifiers.control || self.state.modifiers.meta;
             match key {
                 "Escape" => self.state.close_tree_edit(),
                 "Enter" | "NumpadEnter" => self.commit_tree_edit(),
-                "Backspace" => self.state.tree_edit_backspace(),
-                "Delete" => self.state.tree_edit_delete_forward(),
-                "ArrowLeft" => self.state.move_tree_edit_cursor(-1),
-                "ArrowRight" => self.state.move_tree_edit_cursor(1),
-                "Home" => self.state.move_tree_edit_cursor_edge(false),
-                "End" => self.state.move_tree_edit_cursor_edge(true),
                 _ => {
-                    if !cmd {
-                        if let Some(value) = text {
-                            self.state.insert_tree_edit_text(value);
-                        }
-                    }
+                    self.handle_shared_input_key(ids::TREE_EDIT, key, text);
                 }
             }
             return;
@@ -5979,6 +5908,110 @@ mod tests {
             &mut measurer,
         );
         assert_eq!(app.state.search.input.cursor, "review".len());
+    }
+
+    #[test]
+    fn empty_focused_input_draws_caret() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+        app.open_settings(&mut focus);
+        let input = pl_ui::settings_dialog::search_input_rect(pl_ui::settings_dialog::dialog_rect(
+            &app.state,
+        ));
+        app.event(
+            Event::PointerDown {
+                x: input.x + 10,
+                y: input.y + input.height / 2,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::SETTINGS_SEARCH_INPUT),
+            &mut measurer,
+        );
+        assert!(app.state.settings.query().is_empty());
+        let mut frame = Frame::new();
+        let mut scratch = Frame::new();
+        frame.begin();
+        app.draw(&mut frame, &mut scratch, &focus, &mut measurer, 1.0);
+        assert!(
+            frame.ime_cursor.is_some(),
+            "empty focused input should anchor the IME caret"
+        );
+        assert!(frame.commands.iter().any(|command| matches!(
+            command,
+            rr_frame::DrawCommand::Line { color, .. } if *color == pl_theme::CURSOR
+        )));
+    }
+
+    #[test]
+    fn double_click_selects_word_and_triple_click_selects_all_in_shared_input() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+        press_ctrl(&mut app, "p", &mut focus);
+        type_search(&mut app, "hello world", &mut focus);
+        let input = pl_ui::search_dialog::search_input_rect(pl_ui::dialog_rect(&app.state));
+        let point = (input.x + 10, input.y + input.height / 2);
+        for _ in 0..2 {
+            app.event(
+                Event::PointerDown {
+                    x: point.0,
+                    y: point.1,
+                    button: rr_input::PointerButton::Left,
+                },
+                &mut focus,
+                Some(ids::SEARCH_INPUT),
+                &mut measurer,
+            );
+        }
+        assert_eq!(app.state.search.input.selection_range(), Some((0, 5)));
+        app.event(
+            Event::PointerDown {
+                x: point.0,
+                y: point.1,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::SEARCH_INPUT),
+            &mut measurer,
+        );
+        assert_eq!(
+            app.state.search.input.selection_range(),
+            Some((0, "hello world".len()))
+        );
+    }
+
+    #[test]
+    fn shared_input_supports_copy_cut_and_paste() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+        press_ctrl(&mut app, "p", &mut focus);
+        type_search(&mut app, "hello world", &mut focus);
+        let input = pl_ui::search_dialog::search_input_rect(pl_ui::dialog_rect(&app.state));
+        let point = (input.x + 10, input.y + input.height / 2);
+        for _ in 0..2 {
+            app.event(
+                Event::PointerDown {
+                    x: point.0,
+                    y: point.1,
+                    button: rr_input::PointerButton::Left,
+                },
+                &mut focus,
+                Some(ids::SEARCH_INPUT),
+                &mut measurer,
+            );
+        }
+        if !pl_clipboard::write_text("seed") {
+            return;
+        }
+        press_ctrl(&mut app, "c", &mut focus);
+        assert_eq!(pl_clipboard::read_text().as_deref(), Some("hello"));
+        press_ctrl(&mut app, "x", &mut focus);
+        assert_eq!(app.state.search.query(), " world");
+        press_ctrl(&mut app, "v", &mut focus);
+        assert_eq!(app.state.search.query(), "hello world");
     }
 
     #[test]

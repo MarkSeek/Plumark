@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::time::Instant;
 
 /// Text selection, represented by an anchor and an active end, both byte offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -830,6 +831,96 @@ impl TextBuffer for TextInput {
     }
 }
 
+/// Maximum pointer distance in logical pixels between consecutive clicks of a multi-click sequence.
+pub const MULTI_CLICK_RADIUS: i32 = 6;
+
+/// Maximum elapsed time in milliseconds between consecutive clicks of a multi-click sequence.
+pub const MULTI_CLICK_INTERVAL_MS: u128 = 500;
+
+/// Records the most recent text click and the currently dragged text region.
+///
+/// `T` identifies the text region; applications supply their own target type (a `WidgetId`,
+/// an application enum, or a plain integer). Keeping this state machine in `rr-core` lets every
+/// text input share identical double-click, triple-click, and drag behavior.
+#[derive(Debug, Clone, Copy)]
+pub struct TextPointerState<T> {
+    drag: Option<T>,
+    click: Option<TextClick<T>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TextClick<T> {
+    target: T,
+    point: (i32, i32),
+    at: Instant,
+    count: u8,
+}
+
+impl<T> Default for TextPointerState<T> {
+    fn default() -> Self {
+        Self {
+            drag: None,
+            click: None,
+        }
+    }
+}
+
+impl<T: Copy + PartialEq> TextPointerState<T> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clear both click tracking and drag state.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Target of the currently in-progress text drag, if any.
+    pub fn dragging(&self) -> Option<T> {
+        self.drag
+    }
+
+    /// Start a text drag on `target`.
+    pub fn begin_drag(&mut self, target: T) {
+        self.drag = Some(target);
+    }
+
+    /// End the current text drag.
+    pub fn end_drag(&mut self) {
+        self.drag = None;
+    }
+
+    /// Record a click and return its sequence count (1, 2, or 3).
+    ///
+    /// Clicks on the same `target` within [`MULTI_CLICK_RADIUS`] and
+    /// [`MULTI_CLICK_INTERVAL_MS`] count as a sequence.
+    pub fn register_click(&mut self, target: T, point: (i32, i32)) -> u8 {
+        self.register_click_at(target, point, Instant::now())
+    }
+
+    /// Like [`Self::register_click`], with an explicit timestamp for deterministic testing.
+    pub fn register_click_at(&mut self, target: T, point: (i32, i32), now: Instant) -> u8 {
+        let count = match self.click {
+            Some(click)
+                if click.target == target
+                    && (click.point.0 - point.0).abs() <= MULTI_CLICK_RADIUS
+                    && (click.point.1 - point.1).abs() <= MULTI_CLICK_RADIUS
+                    && now.duration_since(click.at).as_millis() <= MULTI_CLICK_INTERVAL_MS =>
+            {
+                click.count.saturating_add(1).min(3)
+            }
+            _ => 1,
+        };
+        self.click = Some(TextClick {
+            target,
+            point,
+            at: now,
+            count,
+        });
+        count
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -881,5 +972,44 @@ mod tests {
         assert_eq!(selection.start(), 3);
         assert_eq!(selection.end(), 8);
         assert!(!selection.is_empty());
+    }
+
+    #[test]
+    fn pointer_state_tracks_multi_click_and_drag() {
+        let start = Instant::now();
+        let mut state = TextPointerState::<u32>::new();
+        assert_eq!(state.register_click_at(1, (10, 20), start), 1);
+        assert_eq!(
+            state.register_click_at(1, (14, 23), start + std::time::Duration::from_millis(100)),
+            2
+        );
+        assert_eq!(
+            state.register_click_at(1, (12, 21), start + std::time::Duration::from_millis(200)),
+            3
+        );
+        assert_eq!(
+            state.register_click_at(1, (12, 21), start + std::time::Duration::from_millis(800)),
+            1
+        );
+        assert_eq!(
+            state.register_click_at(2, (12, 21), start + std::time::Duration::from_millis(810)),
+            1
+        );
+        assert_eq!(
+            state.register_click_at(2, (40, 21), start + std::time::Duration::from_millis(820)),
+            1
+        );
+
+        state.begin_drag(7);
+        assert_eq!(state.dragging(), Some(7));
+        state.end_drag();
+        assert_eq!(state.dragging(), None);
+        state.begin_drag(8);
+        state.clear();
+        assert_eq!(state.dragging(), None);
+        assert_eq!(
+            state.register_click_at(8, (0, 0), start + std::time::Duration::from_millis(830)),
+            1
+        );
     }
 }

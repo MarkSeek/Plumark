@@ -8,4 +8,5 @@ publish.workspace = true
 [dependencies]
 pl-core = { path = "../pl-core" }
 pl-doc = { path = "../pl-doc" }
+rr-widget = { path = "../../RustRaster/rr-widget" }
 arboard.workspace = true
