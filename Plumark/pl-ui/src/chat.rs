@@ -130,8 +130,6 @@ pub fn chat_input_style(placeholder: String) -> TextInputStyle {
         caret_color: pl_theme::CURSOR,
         placeholder_color: pl_theme::TEXT_MUTED,
         baseline_offset: Some(17),
-        caret_inset: 0,
-        caret_height: CHAT_INPUT_LINE_HEIGHT,
         left_inset: 0,
         right_inset: 0,
     }

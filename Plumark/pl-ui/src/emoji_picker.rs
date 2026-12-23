@@ -128,8 +128,6 @@ fn search_style() -> TextInputStyle {
         caret_color: pl_theme::ACCENT,
         placeholder_color: pl_theme::TEXT_MUTED,
         baseline_offset: Some(16),
-        caret_inset: 0,
-        caret_height: 20,
         left_inset: 1,
         right_inset: 6,
     }

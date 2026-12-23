@@ -213,8 +213,6 @@ fn tree_edit_style(editor: RectI, text_x: i32) -> TextInputStyle {
         caret_color: pl_theme::CURSOR,
         placeholder_color: pl_theme::TEXT_MUTED,
         baseline_offset: Some(tree_text_baseline(editor.y) - (editor.y + 4)),
-        caret_inset: 0,
-        caret_height: editor.height - 8,
         left_inset: (text_x - editor.x - 4).max(0),
         right_inset: 4,
     }

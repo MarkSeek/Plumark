@@ -45,10 +45,6 @@ pub struct TextInputStyle {
     pub placeholder_color: Color,
     /// Baseline offset from the top of each visual line; defaults to `(line_height + font_size) / 2`.
     pub baseline_offset: Option<i32>,
-    /// Caret and selection highlight inset from the top of each visual line.
-    pub caret_inset: i32,
-    /// Caret, selection highlight, and IME anchor height.
-    pub caret_height: i32,
     /// Extra width reserved on the left (e.g. a search icon).
     pub left_inset: i32,
     /// Extra width reserved on the right.
@@ -80,8 +76,6 @@ impl TextInputStyle {
             caret_color: tokens.accent,
             placeholder_color: tokens.text_muted,
             baseline_offset: None,
-            caret_inset: 0,
-            caret_height: line_height,
             left_inset: 0,
             right_inset: 0,
         }
@@ -95,6 +89,18 @@ impl TextInputStyle {
     fn line_baseline_offset(&self) -> i32 {
         self.baseline_offset
             .unwrap_or(((self.line_height as f32 + self.font_size) / 2.0).round() as i32)
+    }
+
+    /// Vertical band of the glyph ink, caret, selection highlight, and IME anchor for a visual line.
+    ///
+    /// UI/CJK glyph ink spans roughly `[baseline - 0.85em, baseline + 0.15em]`, so the band is
+    /// centered at `baseline - 0.35em` with a small padding. Deriving all three from the same
+    /// band keeps the text vertically centered in its highlight regardless of `baseline_offset`.
+    pub fn text_band(&self, line_top: i32) -> (i32, i32) {
+        let baseline = line_top + self.line_baseline_offset();
+        let height = (self.font_size * 1.25).round().max(1.0) as i32;
+        let center = baseline - (self.font_size * 0.35).round() as i32;
+        (center - height / 2, height)
     }
 }
 
@@ -422,13 +428,13 @@ pub fn paint_text_input(
             );
         }
         if focused {
-            let caret_top = text_y + style.caret_inset;
+            let (band_top, band_height) = style.text_band(text_y);
             caret_with_ime(
                 frame,
                 text_x,
-                caret_top,
-                caret_top + style.caret_height,
-                style.caret_height,
+                band_top,
+                band_top + band_height,
+                band_height,
                 style.caret_color,
             );
         }
@@ -446,7 +452,7 @@ pub fn paint_text_input(
             }
             let baseline = line_top + style.line_baseline_offset();
             let line_base = layout.advances.get(start).copied().unwrap_or(0.0);
-            let caret_top = line_top + style.caret_inset;
+            let (band_top, band_height) = style.text_band(line_top);
             if let Some((sel_start, sel_end)) = selection {
                 let from = start.max(sel_start).min(end);
                 let to = sel_end.min(end).max(from);
@@ -457,7 +463,7 @@ pub fn paint_text_input(
                         - layout.advances.get(from).copied().unwrap_or(0.0))
                     .max(1.0) as i32;
                     frame.rect(
-                        RectI::new(left, caret_top, width, style.caret_height.max(1)),
+                        RectI::new(left, band_top, width, band_height),
                         style.selection_color,
                     );
                 }
@@ -494,9 +500,9 @@ pub fn paint_text_input(
                 caret_with_ime(
                     frame,
                     caret_x,
-                    caret_top,
-                    caret_top + style.caret_height,
-                    style.caret_height,
+                    band_top,
+                    band_top + band_height,
+                    band_height,
                     style.caret_color,
                 );
             }
@@ -680,8 +686,6 @@ mod tests {
             caret_color: Color::WHITE,
             placeholder_color: Color::WHITE,
             baseline_offset: None,
-            caret_inset: 0,
-            caret_height: 20,
             left_inset: 0,
             right_inset: 0,
         }
@@ -835,53 +839,67 @@ mod tests {
                 _ => None,
             })
             .expect("caret line on empty focused input");
+        let (band_top, band_height) = style.text_band(rect.y + style.padding);
         assert_eq!(caret.0, rect.x + style.padding + style.left_inset);
-        assert_eq!(caret.1, rect.y + style.padding + style.caret_inset);
+        assert_eq!(caret.1, band_top);
         assert_eq!(caret.2, caret.0);
-        assert_eq!(caret.3, caret.1 + style.caret_height);
+        assert_eq!(caret.3, band_top + band_height);
         assert_eq!(
             frame.ime_cursor,
-            Some(RectI::new(caret.0, caret.1, 1, style.caret_height))
+            Some(RectI::new(caret.0, band_top, 1, band_height))
         );
     }
 
     #[test]
-    fn selection_highlight_aligns_with_caret_band() {
-        let mut input = TextInput::new("deepseek-flash");
-        input.select_all();
-        let mut style = style(TextInputMode::SingleLine);
-        style.padding = 2;
-        style.caret_inset = 4;
-        style.caret_height = 16;
-        let rect = RectI::new(0, 0, 200, 28);
-        let mut frame = Frame::new();
-        frame.begin();
-        draw_text_input(
-            &mut frame,
-            &input,
-            WidgetId::new(1),
-            rect,
-            &style,
-            true,
-            &mut ApproxMeasurer,
-        );
-        let selection = frame
-            .commands
-            .iter()
-            .find_map(|command| match command {
-                rr_frame::DrawCommand::FillRect { rect, color }
-                    if *color == style.selection_color =>
-                {
-                    Some(*rect)
-                }
-                _ => None,
-            })
-            .expect("selection highlight rect");
-        let ime = frame.ime_cursor.expect("IME anchor");
-        assert_eq!(selection.y, rect.y + style.padding + style.caret_inset);
-        assert_eq!(selection.height, style.caret_height);
-        assert_eq!(ime.y, selection.y);
-        assert_eq!(ime.height, selection.height);
+    fn selection_highlight_centers_on_glyph_ink_for_any_baseline() {
+        for baseline_offset in [15, 16, 17, 18, 19] {
+            let mut input = TextInput::new("测试一下文字底色");
+            input.select_all();
+            let mut style = style(TextInputMode::SingleLine);
+            style.font_size = 14.0;
+            style.baseline_offset = Some(baseline_offset);
+            let rect = RectI::new(0, 0, 200, 28);
+            let mut frame = Frame::new();
+            frame.begin();
+            draw_text_input(
+                &mut frame,
+                &input,
+                WidgetId::new(1),
+                rect,
+                &style,
+                true,
+                &mut ApproxMeasurer,
+            );
+            let selection = frame
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    rr_frame::DrawCommand::FillRect { rect, color }
+                        if *color == style.selection_color =>
+                    {
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .expect("selection highlight rect");
+            let text_command = frame
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    rr_frame::DrawCommand::Text { baseline_y, .. } => Some(*baseline_y),
+                    _ => None,
+                })
+                .expect("text baseline");
+            let ink_center = text_command - (style.font_size * 0.35).round() as i32;
+            assert_eq!(
+                selection.y + selection.height / 2,
+                ink_center,
+                "selection must be centered on the glyph ink for baseline_offset={baseline_offset}"
+            );
+            let ime = frame.ime_cursor.expect("IME anchor");
+            assert_eq!(ime.y, selection.y);
+            assert_eq!(ime.height, selection.height);
+        }
     }
 
     #[test]

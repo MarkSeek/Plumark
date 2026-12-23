@@ -57,8 +57,6 @@ fn settings_search_style() -> TextInputStyle {
         caret_color: pl_theme::CURSOR,
         placeholder_color: pl_theme::TEXT_MUTED,
         baseline_offset: Some(18),
-        caret_inset: 0,
-        caret_height: 19,
         left_inset: 25,
         right_inset: 6,
     }
@@ -82,8 +80,6 @@ fn llm_input_style(secret: bool) -> TextInputStyle {
         caret_color: pl_theme::CURSOR,
         placeholder_color: pl_theme::TEXT_MUTED,
         baseline_offset: None,
-        caret_inset: 4,
-        caret_height: 16,
         left_inset: 6,
         right_inset: 6,
     }

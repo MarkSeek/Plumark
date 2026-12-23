@@ -146,8 +146,6 @@ fn field_style(rect: RectI) -> TextInputStyle {
         caret_color: pl_theme::CURSOR,
         placeholder_color: pl_theme::TEXT_MUTED,
         baseline_offset: Some(15),
-        caret_inset: 0,
-        caret_height: rect.height - 16,
         left_inset: 2,
         right_inset: 6,
     }
