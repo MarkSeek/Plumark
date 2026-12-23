@@ -12,6 +12,8 @@ const ITEM_HEIGHT: i32 = 28;
 const PADDING: i32 = 4;
 const SEPARATOR_HEIGHT: i32 = 6;
 const SEPARATOR_BEFORE: usize = 2;
+/// The visible center of FONT_HINT glyphs is about 5px above the baseline; compensate accordingly to align with the center of the hover background.
+const MENU_TEXT_BASELINE_OFFSET: i32 = 5;
 
 pub fn menu_height() -> i32 {
     PADDING * 2 + ITEM_HEIGHT * LABELS.len() as i32 + SEPARATOR_HEIGHT
@@ -49,6 +51,11 @@ pub fn is_enabled(state: &AppState, index: usize) -> bool {
         .is_some_and(|menu| !menu.path.as_os_str().is_empty())
 }
 
+/// Item text baseline: place the visible glyph center at the vertical center of the hover background.
+fn item_baseline(item_y: i32) -> i32 {
+    item_y + ITEM_HEIGHT / 2 + MENU_TEXT_BASELINE_OFFSET
+}
+
 /// Draw the file tree menu in logical pixel coordinates and register a hit region for each item.
 pub fn draw_tree_menu(frame: &mut Frame, state: &AppState, rect: RectI) {
     outlined_panel(frame, rect, 6, pl_theme::ELEVATED, pl_theme::BORDER);
@@ -67,7 +74,7 @@ pub fn draw_tree_menu(frame: &mut Frame, state: &AppState, rect: RectI) {
         text(
             frame,
             item_rect.x + 10,
-            item_rect.y + ITEM_HEIGHT - 6,
+            item_baseline(item_rect.y),
             pl_i18n::tr(LABELS[index]),
             pl_theme::FONT_HINT,
             if enabled {
@@ -90,6 +97,15 @@ mod tests {
         assert_eq!(
             menu_height(),
             PADDING * 2 + ITEM_HEIGHT * 4 + SEPARATOR_HEIGHT
+        );
+    }
+
+    #[test]
+    fn item_text_is_vertically_centered_in_hover_background() {
+        let item_rect = RectI::new(0, 0, MENU_WIDTH - 8, ITEM_HEIGHT);
+        assert_eq!(
+            item_baseline(item_rect.y) - MENU_TEXT_BASELINE_OFFSET,
+            item_rect.y + ITEM_HEIGHT / 2
         );
     }
 }
