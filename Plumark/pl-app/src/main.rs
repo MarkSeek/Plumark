@@ -41,6 +41,9 @@ const AGENT_POLL_INTERVAL: Duration = Duration::from_millis(120);
 /// How long to wait after editing stops before writing to disk; each content change resets the timer.
 const AUTO_SAVE_DELAY: Duration = Duration::from_millis(1000);
 
+/// Maximum delay before flushing config/session changes made during a drag, in case no pointer-up arrives.
+const PERSIST_DEBOUNCE_DELAY: Duration = Duration::from_millis(400);
+
 /// Call the native Windows folder-picker dialog; return None when the user cancels.
 #[cfg(windows)]
 fn pick_folder() -> Option<PathBuf> {
@@ -97,6 +100,8 @@ struct PlumarkApp {
     auto_save_deadline: Option<Instant>,
     /// Content version already included in the current debounce timer, used to detect new edits.
     auto_save_revision: u64,
+    /// Deadline for the debounced config/session/chat-history write scheduled during pointer drags.
+    persist_deadline: Option<Instant>,
     /// Sender and receiver for background Agent results; tasks report back only through the channel and never modify state directly.
     agent_tx: Sender<AgentOutcome>,
     agent_rx: Receiver<AgentOutcome>,
@@ -601,9 +606,17 @@ impl App for PlumarkApp {
         if !pointer_move || dragging {
             self.sync_journal_day();
         }
-        self.persist_config();
-        self.persist_session();
-        self.persist_chat_history();
+        if pointer_move {
+            // Dragging resizes splitters or scrolls panes, which changes session state.
+            // Avoid full serialization/hashing and disk writes on every move; the drag end
+            // (pointer up) commits once, and this deadline flushes if pointer up is missed.
+            if dragging {
+                self.persist_deadline = Some(Instant::now() + PERSIST_DEBOUNCE_DELAY);
+            }
+        } else {
+            self.persist_state();
+            self.persist_deadline = None;
+        }
         self.track_auto_save();
         !pointer_move || dragging || self.state.hovered() != hovered
     }
@@ -628,6 +641,9 @@ impl App for PlumarkApp {
 
     fn next_deadline(&self) -> Option<Instant> {
         let mut deadline = self.auto_save_deadline;
+        if let Some(persist) = self.persist_deadline {
+            deadline = Some(deadline.map_or(persist, |value| value.min(persist)));
+        }
         if let Some(poll) = self.agent_poll_deadline {
             deadline = Some(deadline.map_or(poll, |value| value.min(poll)));
         }
@@ -648,6 +664,13 @@ impl App for PlumarkApp {
             self.agent_poll_deadline = Some(now + AGENT_POLL_INTERVAL);
         }
         if self
+            .persist_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.persist_deadline = None;
+            self.persist_state();
+        }
+        if self
             .auto_save_deadline
             .is_some_and(|deadline| now >= deadline)
         {
@@ -658,6 +681,7 @@ impl App for PlumarkApp {
 
     fn flush(&mut self) {
         self.auto_save_deadline = None;
+        self.persist_deadline = None;
         if let Some(day_index) = self.journal_day {
             if self.state.is_journals_active() {
                 self.sync_journal_day();
@@ -665,9 +689,7 @@ impl App for PlumarkApp {
             self.flush_journal_day(day_index);
         }
         self.state.save_current_doc();
-        self.persist_config();
-        self.persist_session();
-        self.persist_chat_history();
+        self.persist_state();
     }
 }
 
@@ -1587,6 +1609,13 @@ impl PlumarkApp {
         let mut hasher = DefaultHasher::new();
         pl_config::render_config(&self.app_config()).hash(&mut hasher);
         hasher.finish()
+    }
+
+    /// Flush config, session, and chat history with revision checks to avoid redundant writes.
+    fn persist_state(&mut self) {
+        self.persist_config();
+        self.persist_session();
+        self.persist_chat_history();
     }
 
     /// Write back the unified settings.json after settings or window geometry change.
@@ -4442,6 +4471,7 @@ fn main() -> Result<()> {
         title_click: None,
         auto_save_deadline: None,
         auto_save_revision: 0,
+        persist_deadline: None,
         agent_tx,
         agent_rx,
         agent_pending: 0,
@@ -4529,6 +4559,7 @@ mod tests {
             title_click: None,
             auto_save_deadline: None,
             auto_save_revision: 0,
+            persist_deadline: None,
             agent_tx,
             agent_rx,
             agent_pending: 0,
@@ -4687,6 +4718,7 @@ mod tests {
             title_click: None,
             auto_save_deadline: None,
             auto_save_revision: 0,
+            persist_deadline: None,
             agent_tx,
             agent_rx,
             agent_pending: 0,
@@ -5027,6 +5059,80 @@ mod tests {
             ));
         }
         assert_eq!(app.state.chat_input_height, original + 30);
+    }
+
+    #[test]
+    fn splitter_drag_defers_session_writes_until_pointer_up() {
+        let mut app = test_app();
+        let config_revision = app.config_revision();
+        app.saved_config_revision = config_revision;
+        app.saved_session_revision = session_revision(&session_state(&app.state));
+        app.saved_chat_history_revision = chat_history_revision(&app.state.chat_history);
+        let session_before = app.saved_session_revision;
+        let sidebar_before = app.state.preferred_sidebar_width();
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+
+        app.state.begin_splitter_drag(Splitter::Sidebar, 200);
+        for x in [210, 220, 230] {
+            app.event(
+                Event::PointerMove { x, y: 100 },
+                &mut focus,
+                Some(ids::SIDEBAR_SPLITTER),
+                &mut measurer,
+            );
+            assert_eq!(app.saved_session_revision, session_before);
+            assert_eq!(app.saved_config_revision, config_revision);
+            assert!(app.persist_deadline.is_some());
+            assert!(app.next_deadline().is_some());
+        }
+        assert_eq!(app.state.preferred_sidebar_width(), sidebar_before + 30);
+
+        app.event(
+            Event::PointerUp {
+                x: 230,
+                y: 100,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::SIDEBAR_SPLITTER),
+            &mut measurer,
+        );
+        assert_eq!(app.state.dragging_splitter(), None);
+        assert_ne!(app.saved_session_revision, session_before);
+        assert_eq!(app.saved_config_revision, config_revision);
+        assert_eq!(app.persist_deadline, None);
+    }
+
+    #[test]
+    fn splitter_drag_flushes_after_debounce_delay_without_pointer_up() {
+        let mut app = test_app();
+        app.saved_config_revision = app.config_revision();
+        app.saved_session_revision = session_revision(&session_state(&app.state));
+        app.saved_chat_history_revision = chat_history_revision(&app.state.chat_history);
+        let session_before = app.saved_session_revision;
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+
+        app.state.begin_splitter_drag(Splitter::Sidebar, 200);
+        app.event(
+            Event::PointerMove { x: 240, y: 100 },
+            &mut focus,
+            Some(ids::SIDEBAR_SPLITTER),
+            &mut measurer,
+        );
+        assert_eq!(app.saved_session_revision, session_before);
+        let deadline = app
+            .next_deadline()
+            .expect("drag schedules a persist deadline");
+        assert!(deadline.saturating_duration_since(Instant::now()) <= PERSIST_DEBOUNCE_DELAY);
+        assert!(!app.tick(deadline - Duration::from_millis(1)));
+        assert_eq!(app.saved_session_revision, session_before);
+        assert!(app.persist_deadline.is_some());
+
+        app.tick(deadline);
+        assert_ne!(app.saved_session_revision, session_before);
+        assert_eq!(app.persist_deadline, None);
     }
 
     #[test]
