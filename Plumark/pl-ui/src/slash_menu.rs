@@ -13,22 +13,30 @@ use rr_core::RectI;
 use rr_frame::Frame;
 
 /// Overall popup width and the height of its header, item list, and footer.
-pub const MENU_WIDTH: i32 = 330;
-pub const HEADER_HEIGHT: i32 = 48;
-pub const LIST_HEIGHT: i32 = 318;
-pub const FOOTER_HEIGHT: i32 = 32;
+pub const MENU_WIDTH: i32 = 300;
+pub const HEADER_HEIGHT: i32 = 42;
+pub const LIST_HEIGHT: i32 = 276;
+pub const FOOTER_HEIGHT: i32 = 26;
 pub const MENU_HEIGHT: i32 = HEADER_HEIGHT + LIST_HEIGHT + FOOTER_HEIGHT;
 
-const FILTER_MARGIN: i32 = 10;
-const FILTER_HEIGHT: i32 = 32;
-const SECTION_HEIGHT: i32 = 24;
-pub const ITEM_HEIGHT: i32 = 52;
-pub const ITEM_GAP: i32 = 2;
+const FILTER_MARGIN: i32 = 8;
+const FILTER_HEIGHT: i32 = 28;
+const SECTION_HEIGHT: i32 = 20;
+pub const ITEM_HEIGHT: i32 = 42;
+pub const ITEM_GAP: i32 = 1;
 /// Wheel step in logical pixels per line of wheel delta, roughly one menu row.
 pub const WHEEL_ROW_PITCH: i32 = ITEM_HEIGHT + ITEM_GAP;
-const ITEM_MARGIN_X: i32 = 6;
-const BADGE_SIZE: i32 = 34;
+const ITEM_MARGIN_X: i32 = 5;
+const BADGE_SIZE: i32 = 28;
 const SCROLL_HIT_WIDTH: i32 = 12;
+
+/// Compact typography used throughout the slash menu.
+const FONT_FILTER: f32 = 12.0;
+const FONT_SECTION: f32 = 10.5;
+const FONT_LABEL: f32 = 13.0;
+const FONT_DESCRIPTION: f32 = 11.0;
+const FONT_FOOTER: f32 = 10.5;
+const FONT_BADGE: f32 = 12.0;
 
 /// Y coordinates of section headers and rows, relative to the top of the item list.
 struct RowLayout {
@@ -38,7 +46,7 @@ struct RowLayout {
 }
 
 fn layout_rows(results: &[usize]) -> RowLayout {
-    let mut y = 6;
+    let mut y = 4;
     let mut section = None;
     let mut sections = Vec::new();
     let mut item_y = Vec::with_capacity(results.len());
@@ -46,7 +54,7 @@ fn layout_rows(results: &[usize]) -> RowLayout {
         let item = &SLASH_ITEMS[index];
         if section != Some(item.section) {
             if section.is_some() {
-                y += 8;
+                y += 6;
             }
             let label = match item.section {
                 SlashSection::Basic => "BASIC BLOCKS",
@@ -62,7 +70,7 @@ fn layout_rows(results: &[usize]) -> RowLayout {
     RowLayout {
         sections,
         item_y,
-        content_height: y + 6,
+        content_height: y + 4,
     }
 }
 
@@ -153,7 +161,7 @@ fn draw_badge(frame: &mut Frame, kind: SlashBlockKind, rect: RectI) {
         SlashBadge::List => (pl_theme::SLASH_BADGE_LIST_BG, pl_theme::SLASH_BADGE_LIST),
         SlashBadge::Advanced => (pl_theme::SLASH_BADGE_ADVANCED_BG, pl_theme::CODE),
     };
-    frame.round_rect(rect, 7, bg);
+    frame.round_rect(rect, 6, bg);
     let cx = rect.x + rect.width / 2;
     let cy = rect.y + rect.height / 2;
     match kind {
@@ -167,82 +175,75 @@ fn draw_badge(frame: &mut Frame, kind: SlashBlockKind, rect: RectI) {
                 SlashBlockKind::Heading2 => "H2",
                 _ => "H3",
             };
-            let width = approx_text_width(label, 14.0).round() as i32;
-            text(frame, cx - width / 2, cy + 5, label, 14.0, fg);
+            let width = approx_text_width(label, FONT_BADGE).round() as i32;
+            text(frame, cx - width / 2, cy + 4, label, FONT_BADGE, fg);
         }
         SlashBlockKind::BulletedList => {
             for row in 0..3 {
-                let y = rect.y + 9 + row * 8;
-                frame.round_rect(RectI::new(rect.x + 8, y, 3, 3), 1, fg);
-                frame.line(rect.x + 15, y + 2, rect.right() - 8, y + 2, 2, fg);
+                let y = rect.y + 6 + row * 7;
+                frame.round_rect(RectI::new(rect.x + 7, y, 3, 3), 1, fg);
+                frame.line(rect.x + 13, y + 2, rect.right() - 6, y + 2, 2, fg);
             }
         }
         SlashBlockKind::NumberedList => {
             for row in 0..3 {
-                let y = rect.y + 18 + row * 8;
-                text(frame, rect.x + 7, y, &(row + 1).to_string(), 9.0, fg);
-                frame.line(rect.x + 16, y - 3, rect.right() - 8, y - 3, 2, fg);
+                let y = rect.y + 13 + row * 7;
+                text(frame, rect.x + 6, y, &(row + 1).to_string(), 8.0, fg);
+                frame.line(rect.x + 14, y - 3, rect.right() - 6, y - 3, 2, fg);
             }
         }
         SlashBlockKind::ToDo => {
-            let x0 = rect.x + 8;
-            let y0 = rect.y + 9;
-            let x1 = x0 + 12;
-            let y1 = y0 + 12;
+            let x0 = rect.x + 5;
+            let y0 = rect.y + 7;
+            let x1 = x0 + 10;
+            let y1 = y0 + 10;
             frame.line(x0, y0, x1, y0, 2, fg);
             frame.line(x0, y1, x1, y1, 2, fg);
             frame.line(x0, y0, x0, y1, 2, fg);
             frame.line(x1, y0, x1, y1, 2, fg);
             frame.line(
-                rect.x + 24,
-                rect.y + 12,
-                rect.right() - 7,
-                rect.y + 12,
+                rect.x + 18,
+                rect.y + 10,
+                rect.right() - 5,
+                rect.y + 10,
                 2,
                 fg,
             );
             frame.line(
-                rect.x + 24,
-                rect.y + 21,
-                rect.right() - 10,
-                rect.y + 21,
+                rect.x + 18,
+                rect.y + 17,
+                rect.right() - 7,
+                rect.y + 17,
                 2,
                 fg,
             );
         }
         SlashBlockKind::Quote => {
-            frame.line(rect.x + 9, rect.y + 9, rect.x + 9, rect.bottom() - 9, 3, fg);
+            frame.line(rect.x + 6, rect.y + 6, rect.x + 6, rect.bottom() - 6, 3, fg);
+            frame.line(rect.x + 11, rect.y + 9, rect.right() - 5, rect.y + 9, 2, fg);
             frame.line(
-                rect.x + 15,
-                rect.y + 12,
+                rect.x + 11,
+                rect.y + 17,
                 rect.right() - 7,
-                rect.y + 12,
-                2,
-                fg,
-            );
-            frame.line(
-                rect.x + 15,
-                rect.y + 21,
-                rect.right() - 10,
-                rect.y + 21,
+                rect.y + 17,
                 2,
                 fg,
             );
         }
         SlashBlockKind::Code => {
             let label = "</>";
-            let width = approx_text_width(label, 13.0).round() as i32;
-            text(frame, cx - width / 2, cy + 4, label, 13.0, fg);
+            let width = approx_text_width(label, FONT_BADGE - 1.0).round() as i32;
+            text(frame, cx - width / 2, cy + 4, label, FONT_BADGE - 1.0, fg);
         }
         SlashBlockKind::Divider => {
-            frame.line(rect.x + 7, cy - 3, rect.right() - 7, cy - 3, 2, fg);
-            frame.line(rect.x + 7, cy + 4, rect.right() - 7, cy + 4, 2, fg);
+            frame.line(rect.x + 5, cy - 2, rect.right() - 5, cy - 2, 2, fg);
+            frame.line(rect.x + 5, cy + 3, rect.right() - 5, cy + 3, 2, fg);
         }
         SlashBlockKind::Table => {
-            let x0 = rect.x + 7;
-            let y0 = rect.y + 8;
-            let x1 = rect.right() - 7;
-            let y1 = rect.bottom() - 8;
+            let x0 = rect.x + 5;
+            let y0 = rect.y + 6;
+            let x1 = rect.right() - 5;
+            let y1 = rect.bottom() - 6;
             let xm = (x0 + x1) / 2;
             let ym = (y0 + y1) / 2;
             frame.line(x0, y0, x1, y0, 1, fg);
@@ -266,17 +267,17 @@ pub fn draw(frame: &mut Frame, state: &AppState, rect: RectI) {
     // Filter display: shows the characters typed after "/" or the italic placeholder.
     let filter = RectI::new(
         rect.x + FILTER_MARGIN,
-        rect.y + 8,
+        rect.y + 7,
         rect.width - FILTER_MARGIN * 2,
         FILTER_HEIGHT,
     );
-    frame.round_rect(filter, 6, pl_theme::INPUT);
+    frame.round_rect(filter, 5, pl_theme::INPUT);
     icons::draw(
         frame,
         Icon::Search,
-        filter.x + 9,
-        filter.y + (FILTER_HEIGHT - 15) / 2,
-        15,
+        filter.x + 8,
+        filter.y + (FILTER_HEIGHT - 13) / 2,
+        13,
         pl_theme::TEXT_MUTED,
     );
     let filter_text = if menu.query.is_empty() {
@@ -286,10 +287,10 @@ pub fn draw(frame: &mut Frame, state: &AppState, rect: RectI) {
     };
     text(
         frame,
-        filter.x + 31,
-        filter.y + FILTER_HEIGHT / 2 + 5,
+        filter.x + 27,
+        filter.y + FILTER_HEIGHT / 2 + 4,
         filter_text,
-        pl_theme::FONT_HINT,
+        FONT_FILTER,
         if menu.query.is_empty() {
             pl_theme::TEXT_MUTED
         } else {
@@ -311,10 +312,10 @@ pub fn draw(frame: &mut Frame, state: &AppState, rect: RectI) {
         }
         text(
             frame,
-            rect.x + 16,
-            section_y + SECTION_HEIGHT / 2 + 4,
+            rect.x + 14,
+            section_y + SECTION_HEIGHT / 2 + 3,
             pl_i18n::tr(label),
-            pl_theme::FONT_META - 1.0,
+            FONT_SECTION,
             pl_theme::TEXT_MUTED,
         );
     }
@@ -337,19 +338,19 @@ pub fn draw(frame: &mut Frame, state: &AppState, rect: RectI) {
             frame.round_rect(item_rect, 6, pl_theme::HOVER);
         }
         let badge_rect = RectI::new(
-            item_rect.x + 8,
+            item_rect.x + 7,
             y + (ITEM_HEIGHT - BADGE_SIZE) / 2,
             BADGE_SIZE,
             BADGE_SIZE,
         );
         draw_badge(frame, SLASH_ITEMS[item_index].kind, badge_rect);
-        let text_x = badge_rect.right() + 12;
+        let text_x = badge_rect.right() + 10;
         text(
             frame,
             text_x,
-            y + 23,
+            y + 19,
             pl_i18n::tr(SLASH_ITEMS[item_index].label),
-            pl_theme::FONT_NAV,
+            FONT_LABEL,
             if selected {
                 pl_theme::ACCENT
             } else {
@@ -359,22 +360,22 @@ pub fn draw(frame: &mut Frame, state: &AppState, rect: RectI) {
         text(
             frame,
             text_x,
-            y + 41,
+            y + 34,
             pl_i18n::tr(SLASH_ITEMS[item_index].description),
-            pl_theme::FONT_META - 0.5,
+            FONT_DESCRIPTION,
             pl_theme::TEXT_MUTED,
         );
         frame.hit_rect(id, item_rect);
     }
     if results.is_empty() {
         let label = pl_i18n::tr("No matching blocks");
-        let width = approx_text_width(&label, pl_theme::FONT_HINT).round() as i32;
+        let width = approx_text_width(&label, FONT_FILTER).round() as i32;
         text(
             frame,
             rect.x + (rect.width - width) / 2,
-            list.y + LIST_HEIGHT / 2 + 5,
+            list.y + LIST_HEIGHT / 2 + 4,
             label,
-            pl_theme::FONT_HINT,
+            FONT_FILTER,
             pl_theme::TEXT_MUTED,
         );
     }
@@ -412,13 +413,13 @@ pub fn draw(frame: &mut Frame, state: &AppState, rect: RectI) {
         pl_theme::BORDER,
     );
     let hint = pl_i18n::tr("↑↓ to navigate · Enter to insert · Esc to dismiss");
-    let hint_width = approx_text_width(&hint, pl_theme::FONT_META - 1.0).round() as i32;
+    let hint_width = approx_text_width(&hint, FONT_FOOTER).round() as i32;
     text(
         frame,
         rect.x + (rect.width - hint_width) / 2,
-        footer_y + FOOTER_HEIGHT / 2 + 4,
+        footer_y + FOOTER_HEIGHT / 2 + 3,
         hint,
-        pl_theme::FONT_META - 1.0,
+        FONT_FOOTER,
         pl_theme::TEXT_MUTED,
     );
 }
