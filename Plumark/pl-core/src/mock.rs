@@ -118,7 +118,7 @@ pub fn sidebar_entries() -> Vec<SidebarEntry> {
             doc_index: 5,
             target: TabTarget::Calendar,
             icon: SidebarIcon::Calendar,
-            offset_y: 87,
+            offset_y: 90,
             show_focus: false,
             in_memory: false,
         },
