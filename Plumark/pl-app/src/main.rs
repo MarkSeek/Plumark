@@ -461,6 +461,7 @@ fn scroll_target(id: WidgetId) -> Option<ScrollTarget> {
         ids::TREE_SCROLL => Some(ScrollTarget::Tree),
         ids::JOURNALS_SCROLL => Some(ScrollTarget::Journals),
         ids::SEARCH_SCROLL => Some(ScrollTarget::Search),
+        ids::SLASH_MENU_SCROLL => Some(ScrollTarget::SlashMenu),
         _ => None,
     }
 }
@@ -502,6 +503,22 @@ fn launch_external_link(url: &str) -> bool {
             .spawn()
             .is_ok()
     }
+}
+
+/// Byte offset where a `/` would be inserted at the start of the current line's content
+/// (only indentation or a block marker before it), or `None` if no selection or IME preedit is active.
+fn slash_line_start(state: &AppState) -> Option<usize> {
+    if state.selection.is_some() || !state.wysiwyg_preedit.is_empty() {
+        return None;
+    }
+    let source = state.source_text();
+    let offset = state.wysiwyg_cursor;
+    if offset > source.len() || !source.is_char_boundary(offset) {
+        return None;
+    }
+    let (line, _) = state.line_col_from_byte(offset);
+    let line_start = state.byte_from_line_col(line, 0);
+    pl_core::is_slash_trigger_prefix(&source[line_start..offset]).then_some(offset)
 }
 
 fn is_modifier_key(key: &str) -> bool {
@@ -975,6 +992,7 @@ impl PlumarkApp {
                 self.state.cancel_tab_drag();
                 self.state.close_context_menu();
                 self.state.close_tab_menu();
+                self.state.close_slash_menu();
             }
             Event::ModifiersChanged { modifiers } => self.state.modifiers = modifiers,
             Event::PointerMove { x, y } => {
@@ -1052,6 +1070,7 @@ impl PlumarkApp {
                             let dialog = pl_ui::dialog_rect(&self.state);
                             pl_ui::max_result_scroll(&self.state, dialog)
                         }
+                        ScrollTarget::SlashMenu => pl_ui::slash_menu::max_scroll(&self.state),
                     };
                     self.state.update_scroll_drag(design_y, max_scroll);
                     self.sync_split_scroll(target, measurer);
@@ -1135,6 +1154,26 @@ impl PlumarkApp {
                         }
                         return;
                     }
+                    if let Some(index) = hit.and_then(ids::slash_item_index) {
+                        let Some(menu) = self.state.slash_menu().cloned() else {
+                            return;
+                        };
+                        let results = pl_core::filter_slash_items(&menu.query);
+                        if let Some(&item_index) = results.get(index) {
+                            self.state.set_slash_selection(index);
+                            let kind = pl_core::SLASH_ITEMS[item_index].kind;
+                            self.apply_slash_item(kind, menu.slash_offset, focus);
+                        }
+                        return;
+                    }
+                    if hit == Some(ids::SLASH_MENU_SCROLL) {
+                        let design_y = pl_view::viewport_to_design(&self.state, (x, y)).1;
+                        self.press_scrollbar(ScrollTarget::SlashMenu, design_y, measurer);
+                        return;
+                    }
+                    if hit == Some(ids::SLASH_MENU) {
+                        return;
+                    }
                     if let Some(index) = hit.and_then(ids::selection_toolbar_index) {
                         self.handle_selection_toolbar_action(index, focus);
                         return;
@@ -1182,7 +1221,8 @@ impl PlumarkApp {
                             || self.state.tab_menu().is_some()
                             || self.state.tab_context_menu().is_some()
                             || self.state.chat_mode_menu().is_some()
-                            || self.state.code_language_menu().is_some())
+                            || self.state.code_language_menu().is_some()
+                            || self.state.slash_menu().is_some())
                     {
                         self.state.close_context_menu();
                         self.state.close_block_menu();
@@ -1191,6 +1231,7 @@ impl PlumarkApp {
                         self.state.close_tab_context_menu();
                         self.state.close_chat_mode_menu();
                         self.state.close_code_language_menu();
+                        self.state.close_slash_menu();
                         return;
                     }
                     if hit != Some(ids::TREE_EDIT) && self.state.tree_edit.is_some() {
@@ -1394,6 +1435,12 @@ impl PlumarkApp {
                 }
                 // The mouse wheel direction is opposite to the content scroll direction; after negation, a positive delta means scrolling down.
                 let delta = -delta;
+                if self.state.slash_menu().is_some() {
+                    let max = pl_ui::slash_menu::max_scroll(&self.state);
+                    self.state
+                        .scroll_slash_menu(pl_ui::slash_menu::wheel_pixels(delta), max);
+                    return;
+                }
                 let design_point = pl_view::viewport_to_design(&self.state, self.state.pointer);
                 if pl_view::is_sidebar_tree_design_point(&self.state, design_point) {
                     let max_scroll = pl_view::sidebar_tree_max_scroll(&self.state);
@@ -1474,6 +1521,7 @@ impl PlumarkApp {
                 }
                 let scroll_before = (self.state.doc_scroll_y, self.state.wysiwyg_scroll_y);
                 self.handle_key(&key, text.as_deref(), focus);
+                self.state.refresh_slash_menu();
                 if self.state.mode == ViewMode::Split {
                     if self.state.doc_scroll_y != scroll_before.0 {
                         self.sync_split_scroll(ScrollTarget::Doc, measurer);
@@ -1519,6 +1567,9 @@ impl PlumarkApp {
                 }
             }
             Event::ImePreedit { text, .. } => {
+                if !text.is_empty() {
+                    self.state.close_slash_menu();
+                }
                 if self.state.tree_edit.is_none() {
                     if self.state.chat_history.open
                         && focus.is_focused(ids::CHAT_HISTORY_SEARCH_INPUT)
@@ -1585,6 +1636,7 @@ impl PlumarkApp {
                         journals.commit_preedit(&text);
                     }
                 }
+                self.state.refresh_slash_menu();
             }
         }
     }
@@ -1661,6 +1713,7 @@ impl PlumarkApp {
             EmojiTarget::Wysiwyg
         };
         self.state.close_tree_edit();
+        self.state.close_slash_menu();
         self.state.open_emoji_picker(target);
         focus.focus(ids::EMOJI_SEARCH_INPUT);
     }
@@ -1809,6 +1862,7 @@ impl PlumarkApp {
         self.state.close_selection_toolbar();
         self.state.close_link_toolbar();
         self.state.close_link_edit();
+        self.state.close_slash_menu();
         if self.state.search.open {
             self.state.close_search();
         }
@@ -2610,6 +2664,13 @@ impl PlumarkApp {
                 let current = self.state.search.scroll_y;
                 let geometry =
                     scrollbar_geometry(list.y, list.height, list.height + max_scroll, current);
+                (geometry, current)
+            }
+            ScrollTarget::SlashMenu => {
+                let Some(geometry) = pl_ui::slash_menu::scrollbar_geometry(&self.state) else {
+                    return;
+                };
+                let current = self.state.slash_menu().map_or(0, |menu| menu.scroll_y);
                 (geometry, current)
             }
         };
@@ -3888,6 +3949,7 @@ impl PlumarkApp {
     fn open_search(&mut self, focus: &mut FocusState) {
         self.state.close_tree_edit();
         self.state.close_selection_toolbar();
+        self.state.close_slash_menu();
         // Rescan the disk so files added to the vault while the app is running can also be searched.
         if !self.state.vault_root.as_os_str().is_empty() {
             let root = self.state.vault_root.clone();
@@ -4176,6 +4238,10 @@ impl PlumarkApp {
             return;
         }
         if key == "Escape" {
+            if self.state.slash_menu().is_some() {
+                self.state.close_slash_menu();
+                return;
+            }
             if let Some(menu) = self.state.block_menu() {
                 if menu.convert_open {
                     self.state.set_block_convert_open(false);
@@ -4363,8 +4429,82 @@ impl PlumarkApp {
         }
     }
 
+    /// Replace the `/query` range with the Markdown prefix of a slash-menu block.
+    fn apply_slash_item(
+        &mut self,
+        kind: pl_core::SlashBlockKind,
+        slash_offset: usize,
+        focus: &mut FocusState,
+    ) {
+        let (prefix, caret_offset) = pl_core::slash_insert(kind);
+        let source = self.state.source_text();
+        let (line, _) = self.state.line_col_from_byte(slash_offset);
+        let line_start = self.state.byte_from_line_col(line, 0);
+        let line_end = self.state.byte_from_line_col(line, usize::MAX);
+        let line_text = &source[line_start..line_end];
+        let indent_len = line_text.len() - line_text.trim_start().len();
+        // When "/" follows an existing block marker, replace that marker too so choosing a
+        // block type converts the current line instead of stacking two markers.
+        let (replace_start, indent) =
+            if slash_offset == line_start + pl_core::block_marker_len(line_text) {
+                (line_start, &line_text[..indent_len])
+            } else {
+                (slash_offset, "")
+            };
+        let end = self.state.wysiwyg_cursor;
+        let replacement = format!("{indent}{prefix}");
+        self.state
+            .replace_document_bytes(replace_start, end, &replacement);
+        self.state
+            .set_wysiwyg_cursor(replace_start + indent.len() + caret_offset);
+        self.state.close_slash_menu();
+        focus.focus(ids::WYSIWYG_PANE);
+    }
+
+    /// Insert the highlighted slash-menu block.
+    fn apply_slash_selection(&mut self, focus: &mut FocusState) {
+        let Some(menu) = self.state.slash_menu().cloned() else {
+            return;
+        };
+        let results = pl_core::filter_slash_items(&menu.query);
+        let Some(&item_index) = results.get(menu.selected) else {
+            self.state.close_slash_menu();
+            return;
+        };
+        let kind = pl_core::SLASH_ITEMS[item_index].kind;
+        self.apply_slash_item(kind, menu.slash_offset, focus);
+    }
+
     fn handle_wysiwyg_key(&mut self, key: &str, text: Option<&str>, focus: &mut FocusState) {
         self.state.set_active_pane(EditorPane::Wysiwyg);
+        if self.state.slash_menu().is_some() {
+            match key {
+                "ArrowDown" => {
+                    self.state.move_slash_selection(1);
+                    pl_ui::ensure_selected_visible(&mut self.state);
+                    return;
+                }
+                "ArrowUp" => {
+                    self.state.move_slash_selection(-1);
+                    pl_ui::ensure_selected_visible(&mut self.state);
+                    return;
+                }
+                "Enter" | "NumpadEnter" | "Tab" => {
+                    self.apply_slash_selection(focus);
+                    return;
+                }
+                "Escape" => {
+                    self.state.close_slash_menu();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let trigger_offset = if text == Some("/") {
+            slash_line_start(&self.state)
+        } else {
+            None
+        };
         match key {
             "Backspace" => pl_edit::backspace_at_cursor(&mut self.state),
             "Delete" => pl_edit::delete_forward_at_cursor(&mut self.state),
@@ -4405,6 +4545,10 @@ impl PlumarkApp {
                 }
             }
         }
+        if let Some(slash_offset) = trigger_offset {
+            self.state.open_slash_menu(slash_offset);
+        }
+        self.state.refresh_slash_menu();
     }
 
     fn move_wysiwyg_line(&mut self, delta: i32) {
@@ -8266,5 +8410,271 @@ mod tests {
         assert!(app.state.can_undo());
         assert!(app.state.undo());
         assert_eq!(app.state.lines, vec!["A", "B", "C"]);
+    }
+
+    fn type_wysiwyg(app: &mut PlumarkApp, value: &str, focus: &mut FocusState) {
+        for character in value.chars() {
+            let key = character.to_string();
+            app.handle_key(&key, Some(&key), focus);
+        }
+        app.state.refresh_slash_menu();
+    }
+
+    #[test]
+    fn slash_at_line_start_opens_menu_and_filters() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        focus.focus(ids::WYSIWYG_PANE);
+        app.state.lines = vec![String::new()];
+        app.state.set_wysiwyg_cursor(0);
+
+        type_wysiwyg(&mut app, "/h2", &mut focus);
+        let menu = app.state.slash_menu().expect("slash menu open");
+        assert_eq!(menu.slash_offset, 0);
+        assert_eq!(menu.query, "h2");
+        assert_eq!(menu.selected, 0);
+        assert_eq!(pl_core::filter_slash_items(&menu.query), vec![2]);
+
+        app.handle_key("Escape", None, &mut focus);
+        assert!(app.state.slash_menu().is_none());
+        assert_eq!(app.state.lines, vec!["/h2"]);
+    }
+
+    #[test]
+    fn slash_arrow_navigation_and_enter_insert_heading() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        focus.focus(ids::WYSIWYG_PANE);
+        app.state.lines = vec![String::new()];
+        app.state.set_wysiwyg_cursor(0);
+
+        type_wysiwyg(&mut app, "/", &mut focus);
+        app.handle_key("ArrowDown", None, &mut focus);
+        app.handle_key("ArrowDown", None, &mut focus);
+        assert_eq!(app.state.slash_menu().unwrap().selected, 2);
+        app.handle_key("Enter", None, &mut focus);
+        assert_eq!(app.state.lines, vec!["## "]);
+        assert_eq!(app.state.wysiwyg_cursor, 3);
+        assert!(app.state.slash_menu().is_none());
+        assert!(focus.is_focused(ids::WYSIWYG_PANE));
+    }
+
+    #[test]
+    fn slash_query_inserts_todo_and_code_blocks() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        focus.focus(ids::WYSIWYG_PANE);
+        app.state.lines = vec![String::new()];
+        app.state.set_wysiwyg_cursor(0);
+
+        type_wysiwyg(&mut app, "/todo", &mut focus);
+        app.handle_key("Enter", None, &mut focus);
+        assert_eq!(app.state.lines, vec!["- [ ] "]);
+        assert_eq!(app.state.wysiwyg_cursor, 6);
+
+        // "/" right after a block marker converts that marker instead of stacking two.
+        type_wysiwyg(&mut app, "/code", &mut focus);
+        assert_eq!(app.state.slash_menu().unwrap().query, "code");
+        app.handle_key("Enter", None, &mut focus);
+        assert_eq!(app.state.source_text(), "```\n\n```");
+        assert_eq!(app.state.wysiwyg_cursor, "```\n".len());
+    }
+
+    #[test]
+    fn slash_menu_closes_on_backspace_mid_line_and_space() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        focus.focus(ids::WYSIWYG_PANE);
+        app.state.lines = vec!["Hello".to_owned()];
+        app.state.set_wysiwyg_cursor(5);
+        type_wysiwyg(&mut app, "/", &mut focus);
+        assert!(app.state.slash_menu().is_none());
+        assert_eq!(app.state.lines, vec!["Hello/"]);
+
+        app.state.lines = vec![String::new()];
+        app.state.set_wysiwyg_cursor(0);
+        type_wysiwyg(&mut app, "/h1 ", &mut focus);
+        assert!(app.state.slash_menu().is_none());
+    }
+
+    #[test]
+    fn slash_menu_dismisses_when_slash_is_deleted() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        focus.focus(ids::WYSIWYG_PANE);
+        app.state.lines = vec![String::new()];
+        app.state.set_wysiwyg_cursor(0);
+        type_wysiwyg(&mut app, "/h1", &mut focus);
+        assert!(app.state.slash_menu().is_some());
+        app.handle_key("Backspace", None, &mut focus);
+        app.handle_key("Backspace", None, &mut focus);
+        assert!(app.state.slash_menu().is_some());
+        app.handle_key("Backspace", None, &mut focus);
+        assert!(app.state.slash_menu().is_none());
+        assert_eq!(app.state.lines, vec![""]);
+    }
+
+    #[test]
+    fn slash_menu_item_click_inserts_block() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        focus.focus(ids::WYSIWYG_PANE);
+        app.state.lines = vec!["/".to_owned()];
+        app.state.set_wysiwyg_cursor(1);
+        app.state.open_slash_menu(0);
+        app.state.refresh_slash_menu();
+        app.state.slash_menu_anchor.set((300, 200));
+
+        let mut measurer = rr_shell::ApproxMeasurer;
+        let mut frame = Frame::new();
+        let mut scratch = Frame::new();
+        App::draw(&app, &mut frame, &mut scratch, &focus, &mut measurer, 1.0);
+        let target = ids::slash_item(4); // Bulleted list
+        let region = frame
+            .hits
+            .regions()
+            .iter()
+            .find(|region| region.id == target)
+            .expect("slash item hit region");
+        let point = (
+            region.rect.x + region.rect.width / 2,
+            region.rect.y + region.rect.height / 2,
+        );
+        assert_eq!(
+            rr_input::hit_test(&frame.hits, point.0, point.1),
+            Some(target)
+        );
+
+        app.dispatch_event(
+            Event::PointerDown {
+                x: point.0,
+                y: point.1,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(target),
+            &mut measurer,
+        );
+        assert_eq!(app.state.lines, vec!["- "]);
+        assert!(app.state.slash_menu().is_none());
+    }
+
+    #[test]
+    fn slash_menu_wheel_scrolls_and_keyboard_auto_scrolls_selection() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        focus.focus(ids::WYSIWYG_PANE);
+        app.state.lines = vec!["/".to_owned()];
+        app.state.set_wysiwyg_cursor(1);
+        app.state.open_slash_menu(0);
+        app.state.refresh_slash_menu();
+        let mut measurer = rr_shell::ApproxMeasurer;
+
+        app.dispatch_event(
+            Event::Wheel {
+                x: 300,
+                y: 200,
+                delta: -3.0,
+            },
+            &mut focus,
+            None,
+            &mut measurer,
+        );
+        assert!(app.state.slash_menu().unwrap().scroll_y > 0);
+        assert_eq!(app.state.lines, vec!["/"]);
+
+        // Arrow navigation keeps the highlighted row within the scrolled viewport.
+        app.state
+            .scroll_slash_menu(-1000, pl_ui::slash_menu::max_scroll(&app.state));
+        for _ in 0..8 {
+            app.handle_key("ArrowDown", None, &mut focus);
+            pl_ui::ensure_selected_visible(&mut app.state);
+        }
+        assert!(
+            app.state.slash_menu().unwrap().scroll_y > 0,
+            "selection: {:?}, scroll: {:?}, max: {}",
+            app.state.slash_menu().map(|m| m.selected),
+            app.state.slash_menu().map(|m| m.scroll_y),
+            pl_ui::slash_menu::max_scroll(&app.state)
+        );
+    }
+
+    #[test]
+    fn slash_menu_wheel_step_moves_about_one_row() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        focus.focus(ids::WYSIWYG_PANE);
+        app.state.lines = vec!["/".to_owned()];
+        app.state.set_wysiwyg_cursor(1);
+        app.state.open_slash_menu(0);
+        app.state.refresh_slash_menu();
+        let mut measurer = rr_shell::ApproxMeasurer;
+
+        let delta = -1.0;
+        app.dispatch_event(
+            Event::Wheel {
+                x: 300,
+                y: 200,
+                delta,
+            },
+            &mut focus,
+            None,
+            &mut measurer,
+        );
+        let scroll = app.state.slash_menu().unwrap().scroll_y;
+        assert_eq!(scroll, pl_ui::slash_menu::wheel_pixels(-delta));
+        assert!(scroll >= pl_ui::slash_menu::ITEM_HEIGHT);
+    }
+
+    #[test]
+    fn slash_menu_scrollbar_click_and_drag() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        focus.focus(ids::WYSIWYG_PANE);
+        app.state.lines = vec!["/".to_owned()];
+        app.state.set_wysiwyg_cursor(1);
+        app.state.open_slash_menu(0);
+        app.state.refresh_slash_menu();
+        let mut measurer = rr_shell::ApproxMeasurer;
+        let geometry = pl_ui::slash_menu::scrollbar_geometry(&app.state).unwrap();
+        assert!(geometry.max_scroll > 0);
+
+        // Click below the thumb to jump down, then drag further down.
+        let y = geometry.thumb_y + geometry.thumb_height + 8;
+        app.dispatch_event(
+            Event::PointerDown {
+                x: 300,
+                y,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::SLASH_MENU_SCROLL),
+            &mut measurer,
+        );
+        let jumped = app.state.slash_menu().unwrap().scroll_y;
+        assert!(jumped > 0);
+        assert_eq!(app.state.dragging_scroll(), Some(ScrollTarget::SlashMenu));
+        assert_eq!(app.state.slash_menu().unwrap().query, "");
+
+        app.dispatch_event(
+            Event::PointerMove { x: 300, y: y + 16 },
+            &mut focus,
+            Some(ids::SLASH_MENU_SCROLL),
+            &mut measurer,
+        );
+        assert!(app.state.slash_menu().unwrap().scroll_y > jumped);
+
+        app.dispatch_event(
+            Event::PointerUp {
+                x: 300,
+                y: y + 16,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::SLASH_MENU_SCROLL),
+            &mut measurer,
+        );
+        assert_eq!(app.state.dragging_scroll(), None);
+        assert!(app.state.slash_menu().is_some());
     }
 }

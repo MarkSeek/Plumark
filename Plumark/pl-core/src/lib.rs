@@ -11,6 +11,7 @@ pub mod link;
 pub mod mock;
 pub mod search;
 pub mod settings;
+pub mod slash_menu;
 pub mod vault;
 
 use std::{
@@ -247,6 +248,10 @@ pub use emoji::{EmojiPickerState, EmojiTarget};
 pub use link::{LinkEditField, LinkEditState, LinkInfo, LinkTextField, LinkToolbarState};
 pub use search::{SearchHit, SearchHitKind, SearchState};
 pub use settings::{SettingId, SettingValue, SettingsCategory, SettingsState, SettingsValues};
+pub use slash_menu::{
+    block_marker_len, filter_slash_items, is_slash_trigger_prefix, slash_badge, slash_insert,
+    SlashBadge, SlashBlockKind, SlashItem, SlashMenuState, SlashSection, SLASH_ITEMS,
+};
 
 /// The layout canvas uses viewport logical pixels directly; 1112x647 is only the initial window size and is no longer a scaling baseline.
 /// Inset of the center and right panels from the window edges, also used as the gap between panels.
@@ -553,6 +558,8 @@ pub enum ScrollTarget {
     Tree,
     Journals,
     Search,
+    /// Scrollable item list of the slash-command menu.
+    SlashMenu,
 }
 
 /// Block-handle drag: records the source range of the dragged block and current pointer position, reordering by drop position on release.
@@ -587,6 +594,9 @@ pub struct AppState {
     pub pointer: (i32, i32),
     hovered: Option<WidgetId>,
     context_menu: Option<ContextMenuState>,
+    slash_menu: Option<SlashMenuState>,
+    /// Logical-pixel caret anchor of the slash menu, refreshed from the real WYSIWYG layout on each draw.
+    pub slash_menu_anchor: Cell<(i32, i32)>,
     selection_toolbar: Option<SelectionToolbarState>,
     block_menu: Option<BlockMenuState>,
     block_drag: Option<BlockDrag>,
@@ -764,6 +774,8 @@ impl AppState {
             pointer: (0, 0),
             hovered: None,
             context_menu: None,
+            slash_menu: None,
+            slash_menu_anchor: Cell::new((0, 0)),
             selection_toolbar: None,
             block_menu: None,
             block_drag: None,
@@ -854,6 +866,7 @@ impl AppState {
         self.close_link_toolbar();
         self.close_link_edit();
         self.close_chat_mode_menu();
+        self.close_slash_menu();
     }
 
     /// Layout canvas width, equal to the viewport width in logical pixels.
@@ -996,6 +1009,117 @@ impl AppState {
         self.context_menu = None;
     }
 
+    /// Currently open slash-command menu.
+    pub fn slash_menu(&self) -> Option<&SlashMenuState> {
+        self.slash_menu.as_ref()
+    }
+
+    /// Open the slash-command menu for a `/` typed at `slash_offset`, dismissing other overlays.
+    pub fn open_slash_menu(&mut self, slash_offset: usize) {
+        self.close_context_menu();
+        self.close_selection_toolbar();
+        self.close_link_toolbar();
+        self.close_link_edit();
+        self.close_block_menu();
+        self.tab_menu = None;
+        self.tab_context_menu = None;
+        self.tree_menu = None;
+        self.close_chat_mode_menu();
+        self.close_code_language_menu();
+        self.slash_menu = Some(SlashMenuState {
+            slash_offset,
+            query: String::new(),
+            selected: 0,
+            scroll_y: 0,
+        });
+    }
+
+    /// Close the slash-command menu.
+    pub fn close_slash_menu(&mut self) {
+        self.slash_menu = None;
+    }
+
+    /// Current filter query of the open slash menu, or `None` when the `/` trigger or caret is no longer valid.
+    ///
+    /// The menu stays open only while the caret sits immediately after a whitespace-free query
+    /// following a `/` at the start of its line, with no selection or IME preedit active.
+    pub fn slash_query(&self) -> Option<String> {
+        let menu = self.slash_menu.as_ref()?;
+        if self.selection.is_some() || !self.wysiwyg_preedit.is_empty() {
+            return None;
+        }
+        let source = self.source_text();
+        let slash = menu.slash_offset;
+        if slash >= source.len()
+            || !source.is_char_boundary(slash)
+            || &source[slash..slash + 1] != "/"
+            || !source.is_char_boundary(self.wysiwyg_cursor)
+        {
+            return None;
+        }
+        let (slash_line, _) = self.line_col_from_byte(slash);
+        let (cursor_line, _) = self.line_col_from_byte(self.wysiwyg_cursor);
+        if cursor_line != slash_line || self.wysiwyg_cursor < slash + 1 {
+            return None;
+        }
+        let line_start = self.byte_from_line_col(slash_line, 0);
+        let line_end = self.byte_from_line_col(slash_line, usize::MAX);
+        if self.wysiwyg_cursor > line_end || !is_slash_trigger_prefix(&source[line_start..slash]) {
+            return None;
+        }
+        let query = &source[slash + 1..self.wysiwyg_cursor];
+        if query.chars().any(char::is_whitespace) {
+            return None;
+        }
+        Some(query.to_owned())
+    }
+
+    /// Re-validate the open slash menu against the document and caret, updating its filter query
+    /// and closing it when the `/` trigger is no longer valid.
+    pub fn refresh_slash_menu(&mut self) {
+        let Some(query) = self.slash_query() else {
+            self.close_slash_menu();
+            return;
+        };
+        let Some(menu) = self.slash_menu.as_mut() else {
+            return;
+        };
+        if menu.query != query {
+            menu.query = query;
+            menu.selected = 0;
+            menu.scroll_y = 0;
+        } else {
+            let max = filter_slash_items(&menu.query).len().saturating_sub(1);
+            menu.selected = menu.selected.min(max);
+        }
+    }
+
+    /// Move the highlighted slash-menu item by `delta` rows, wrapping around the filtered list.
+    pub fn move_slash_selection(&mut self, delta: i32) {
+        let Some(menu) = self.slash_menu.as_mut() else {
+            return;
+        };
+        let count = filter_slash_items(&menu.query).len();
+        if count == 0 {
+            return;
+        }
+        menu.selected = (menu.selected as i32 + delta).rem_euclid(count as i32) as usize;
+    }
+
+    /// Set the highlighted slash-menu item from hover or click.
+    pub fn set_slash_selection(&mut self, index: usize) {
+        if let Some(menu) = self.slash_menu.as_mut() {
+            menu.selected = index;
+        }
+    }
+
+    /// Scroll the slash-menu item list; positive `delta` scrolls down.
+    pub fn scroll_slash_menu(&mut self, delta: i32, max_scroll: i32) {
+        if let Some(menu) = self.slash_menu.as_mut() {
+            menu.scroll_y = (menu.scroll_y + delta).clamp(0, max_scroll.max(0));
+        }
+    }
+
     /// Currently shown selection toolbar.
     pub fn selection_toolbar(&self) -> Option<SelectionToolbarState> {
         self.selection_toolbar
@@ -1058,6 +1182,7 @@ impl AppState {
         self.tree_menu = None;
         self.close_chat_mode_menu();
         self.close_code_language_menu();
+        self.close_slash_menu();
         self.block_menu = Some(BlockMenuState {
             anchor,
             block_start: start,
@@ -2068,6 +2193,7 @@ impl AppState {
             ScrollTarget::Tree => self.tree_scroll_y,
             ScrollTarget::Journals => self.journals.as_ref().map_or(0, |state| state.scroll_y),
             ScrollTarget::Search => self.search.scroll_y,
+            ScrollTarget::SlashMenu => self.slash_menu.as_ref().map_or(0, |menu| menu.scroll_y),
         };
         self.scroll_drag = Some(ScrollDrag {
             target,
@@ -2097,6 +2223,11 @@ impl AppState {
                 }
             }
             ScrollTarget::Search => self.search.scroll_y = scroll,
+            ScrollTarget::SlashMenu => {
+                if let Some(menu) = self.slash_menu.as_mut() {
+                    menu.scroll_y = scroll;
+                }
+            }
         }
     }
 
@@ -2114,6 +2245,11 @@ impl AppState {
                 }
             }
             ScrollTarget::Search => self.search.scroll_y = scroll,
+            ScrollTarget::SlashMenu => {
+                if let Some(menu) = self.slash_menu.as_mut() {
+                    menu.scroll_y = scroll;
+                }
+            }
         }
     }
 
@@ -2180,6 +2316,7 @@ impl AppState {
         self.close_selection_toolbar();
         self.close_block_menu();
         self.close_code_language_menu();
+        self.close_slash_menu();
         self.editor_preedit.clear();
         self.wysiwyg_preedit.clear();
     }
@@ -2193,6 +2330,7 @@ impl AppState {
         self.active_pane = pane;
         self.text_pointer.end_drag();
         self.close_selection_toolbar();
+        self.close_slash_menu();
         self.editor_preedit.clear();
         self.wysiwyg_preedit.clear();
     }
@@ -2297,6 +2435,7 @@ impl AppState {
     pub fn open_journals(&mut self) -> bool {
         self.save_current_doc();
         self.close_selection_toolbar();
+        self.close_slash_menu();
         let created_today = if self.vault_root.as_os_str().is_empty() {
             // With no folder open, no journal files are loaded or created and the page renders empty.
             self.journals = None;
@@ -2324,6 +2463,7 @@ impl AppState {
     pub fn open_calendar(&mut self) {
         self.save_current_doc();
         self.close_selection_toolbar();
+        self.close_slash_menu();
         let target = TabTarget::Calendar;
         if let Some(position) = self.tabs.iter().position(|item| *item == target) {
             self.active_tab = position;
@@ -3898,6 +4038,7 @@ impl AppState {
         self.close_selection_toolbar();
         self.close_block_menu();
         self.close_code_language_menu();
+        self.close_slash_menu();
         self.editor_preedit.clear();
         self.wysiwyg_preedit.clear();
         self.doc_scroll_y = 0;

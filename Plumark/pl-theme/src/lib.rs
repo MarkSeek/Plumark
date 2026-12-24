@@ -228,6 +228,14 @@ pub const CALENDAR_SEGMENT: Color = INPUT;
 pub const CALENDAR_SEGMENT_ACTIVE: Color = CALENDAR_TODAY_CELL;
 pub const CALENDAR_HOVER: Color = Color::rgb(47, 53, 67);
 
+/// Slash-command menu: translucent tints layered over `ELEVATED`, so badges and the
+/// selected row match the accent palette in both dark and light themes.
+pub const SLASH_BADGE_TEXT_BG: Color = Color::rgba(123, 134, 232, 42);
+pub const SLASH_BADGE_LIST_BG: Color = Color::rgba(102, 196, 150, 40);
+pub const SLASH_BADGE_LIST: Color = Color::rgb(116, 204, 164);
+pub const SLASH_BADGE_ADVANCED_BG: Color = Color::rgba(224, 164, 108, 38);
+pub const SLASH_SELECTED_BG: Color = Color::rgba(123, 134, 232, 48);
+
 /// Light theme colors: correspond one-to-one with the Dark constants above, for
 /// unified conversion in draw commands.
 pub mod light {
@@ -278,6 +286,11 @@ pub mod light {
     pub const CALENDAR_OUTSIDE_CELL: Color = Color::rgb(250, 251, 253);
     pub const CALENDAR_TODAY_CELL: Color = Color::rgb(222, 230, 252);
     pub const CALENDAR_HOVER: Color = Color::rgb(232, 236, 246);
+    pub const SLASH_BADGE_TEXT_BG: Color = Color::rgba(58, 78, 190, 28);
+    pub const SLASH_BADGE_LIST_BG: Color = Color::rgba(30, 136, 92, 26);
+    pub const SLASH_BADGE_LIST: Color = Color::rgb(28, 128, 88);
+    pub const SLASH_BADGE_ADVANCED_BG: Color = Color::rgba(180, 110, 40, 26);
+    pub const SLASH_SELECTED_BG: Color = Color::rgba(58, 78, 190, 30);
 
     /// Light-theme colors for pl-highlight syntax tokens.
     pub mod syntax {
@@ -383,6 +396,11 @@ pub fn resolve_color_for(theme: Theme, color: Color) -> Color {
         CALENDAR_OUTSIDE_CELL => light::CALENDAR_OUTSIDE_CELL,
         CALENDAR_TODAY_CELL => light::CALENDAR_TODAY_CELL,
         CALENDAR_HOVER => light::CALENDAR_HOVER,
+        SLASH_BADGE_TEXT_BG => light::SLASH_BADGE_TEXT_BG,
+        SLASH_BADGE_LIST_BG => light::SLASH_BADGE_LIST_BG,
+        SLASH_BADGE_LIST => light::SLASH_BADGE_LIST,
+        SLASH_BADGE_ADVANCED_BG => light::SLASH_BADGE_ADVANCED_BG,
+        SLASH_SELECTED_BG => light::SLASH_SELECTED_BG,
         dark_syntax::KEYWORD => light::syntax::KEYWORD,
         dark_syntax::TYPE => light::syntax::TYPE,
         dark_syntax::CONSTANT => light::syntax::CONSTANT,
@@ -436,6 +454,14 @@ mod tests {
         assert_eq!(
             resolve_color_for(Theme::Light, Color::rgb(187, 148, 233)),
             light::syntax::KEYWORD
+        );
+        assert_eq!(
+            resolve_color_for(Theme::Light, SLASH_SELECTED_BG),
+            light::SLASH_SELECTED_BG
+        );
+        assert_eq!(
+            resolve_color_for(Theme::Light, SLASH_BADGE_LIST),
+            light::SLASH_BADGE_LIST
         );
     }
 

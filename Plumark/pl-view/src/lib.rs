@@ -452,6 +452,39 @@ pub fn context_menu_rect(state: &AppState) -> Option<RectI> {
     ))
 }
 
+/// Logical-pixel rectangle of the slash-command menu, placed below the caret and flipped
+/// above or clamped when it would overflow the canvas.
+pub fn slash_menu_rect(state: &AppState) -> Option<RectI> {
+    state.slash_menu()?;
+    Some(pl_ui::slash_menu::menu_rect(state))
+}
+
+/// Logical-pixel caret anchor `(x, baseline)` in the WYSIWYG pane, used to position popups.
+pub fn wysiwyg_caret_anchor(
+    state: &AppState,
+    cache: &MarkdownCache,
+    layout_cache: &wysiwyg::LayoutCache,
+    measurer: &mut dyn TextMeasurer,
+) -> Option<(i32, i32)> {
+    let (_, rendered) = panes(state);
+    let text_rect = editor_text_rect(rendered);
+    let source = state.source_text();
+    let layout = layout_cache.get_or_layout_with_images_and_details(
+        state.active_doc_index,
+        state.doc_revision,
+        &source,
+        text_rect,
+        cache,
+        measurer,
+        &image_dirs(state),
+        state.settings.values.show_remote_images,
+        &state.collapsed_details,
+        state.details_revision,
+    );
+    let point = wysiwyg::offset_to_point(&layout, state.wysiwyg_cursor)?;
+    Some((point.x, point.baseline - state.wysiwyg_scroll_y))
+}
+
 /// Logical-pixel rectangle of the block-handle menu; flip near the right/bottom edge and clamp inside the canvas.
 pub fn block_menu_rect(state: &AppState) -> Option<RectI> {
     let menu = state.block_menu()?;
@@ -1488,6 +1521,14 @@ fn draw_layout(
             focus.is_focused(ids::EMOJI_SEARCH_INPUT),
             measurer,
         );
+    }
+    if state.slash_menu().is_some() {
+        if let Some(anchor) = wysiwyg_caret_anchor(state, cache, layout_cache, measurer) {
+            state.slash_menu_anchor.set(anchor);
+        }
+        if let Some(rect) = slash_menu_rect(state) {
+            pl_ui::slash_menu::draw(frame, state, rect);
+        }
     }
 }
 

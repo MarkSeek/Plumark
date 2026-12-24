@@ -17,6 +17,7 @@ pub mod search_dialog;
 pub mod selection_toolbar;
 pub mod settings_dialog;
 pub mod sidebar;
+pub mod slash_menu;
 pub mod tree_menu;
 
 use pl_core::{ids, AppState, PANEL_INSET, SIDEBAR_X};
@@ -125,3 +126,8 @@ pub use search_dialog::{
 };
 pub use settings_dialog::{draw_settings_dialog, max_settings_scroll};
 pub use sidebar::draw_sidebar;
+pub use slash_menu::{
+    draw as draw_slash_menu, ensure_selected_visible, max_scroll as max_slash_scroll,
+    menu_rect as slash_menu_rect, scrollbar_geometry as slash_scrollbar_geometry,
+    wheel_pixels as slash_wheel_pixels,
+};

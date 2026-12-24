@@ -262,6 +262,31 @@ fn lookup(source: &str) -> Option<&'static str> {
         "Agent mode: questions may modify notes" => "Agent 模式：提问并允许修改笔记",
         "Q&A" => "问答",
 
+        // Slash-command menu
+        "Filter blocks..." => "筛选块...",
+        "BASIC BLOCKS" => "基础块",
+        "ADVANCED" => "高级",
+        "Text" => "文本",
+        "Plain paragraph" => "普通段落",
+        "Large section heading" => "大节标题",
+        "Medium section heading" => "中节标题",
+        "Small section heading" => "小节标题",
+        "Bulleted list" => "无序列表",
+        "Simple bulleted list" => "简单的项目符号列表",
+        "Numbered list" => "有序列表",
+        "Ordered list with numbers" => "带数字的有序列表",
+        "To-do" => "待办",
+        "Task with a checkbox" => "带复选框的任务",
+        "Capture a quotation" => "摘录一段引文",
+        "Code" => "代码",
+        "Code with syntax highlighting" => "带语法高亮的代码块",
+        "Divider" => "分割线",
+        "Visually separate sections" => "在视觉上分隔内容",
+        "Table" => "表格",
+        "Organize data in rows and columns" => "按行和列组织数据",
+        "No matching blocks" => "没有匹配的块",
+        "↑↓ to navigate · Enter to insert · Esc to dismiss" => "↑↓ 选择 · Enter 插入 · Esc 关闭",
+
         _ => return None,
     })
 }

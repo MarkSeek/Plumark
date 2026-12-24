@@ -322,6 +322,17 @@ const CODE_LANGUAGE_MENU_END: u64 = 810_000;
 /// Id range for hovering the body of a code block; clicks still edit the WYSIWYG document.
 const CODE_BLOCK_HOVER_BASE: u64 = 900_000;
 const CODE_BLOCK_HOVER_END: u64 = 1_000_000;
+/// Slash-command menu: popup body, item list scrollbar, and selectable block rows.
+pub const SLASH_MENU: WidgetId = WidgetId::new(3400);
+pub const SLASH_MENU_SCROLL: WidgetId = WidgetId::new(3401);
+const SLASH_ITEM_BASE: u64 = 3410;
+const SLASH_ITEM_END: u64 = 3510;
+pub fn slash_item(index: usize) -> WidgetId {
+    WidgetId::new(SLASH_ITEM_BASE + index as u64)
+}
+pub fn slash_item_index(id: WidgetId) -> Option<usize> {
+    parse_index(id, SLASH_ITEM_BASE, SLASH_ITEM_END)
+}
 
 pub fn sidebar_doc(index: usize) -> WidgetId {
     WidgetId::new(SIDEBAR_BASE + index as u64)
@@ -721,5 +732,8 @@ mod tests {
         assert_eq!(settings_step_index(settings_step_minus(5)), Some((5, -1)));
         assert_eq!(settings_step_index(settings_step_plus(5)), Some((5, 1)));
         assert_eq!(settings_step_index(settings_row(5)), None);
+        assert_eq!(slash_item_index(slash_item(4)), Some(4));
+        assert_eq!(slash_item_index(SLASH_MENU), None);
+        assert_eq!(slash_item_index(EDITOR), None);
     }
 }
