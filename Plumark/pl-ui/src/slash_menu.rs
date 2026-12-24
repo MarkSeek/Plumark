@@ -180,16 +180,23 @@ fn draw_badge(frame: &mut Frame, kind: SlashBlockKind, rect: RectI) {
         }
         SlashBlockKind::BulletedList => {
             for row in 0..3 {
-                let y = rect.y + 6 + row * 7;
-                frame.round_rect(RectI::new(rect.x + 7, y, 3, 3), 1, fg);
-                frame.line(rect.x + 13, y + 2, rect.right() - 6, y + 2, 2, fg);
+                let row_y = cy - 7 + row * 7;
+                frame.round_rect(RectI::new(rect.x + 6, row_y - 1, 3, 3), 1, fg);
+                frame.line(rect.x + 12, row_y + 1, rect.right() - 6, row_y + 1, 2, fg);
             }
         }
         SlashBlockKind::NumberedList => {
             for row in 0..3 {
-                let y = rect.y + 13 + row * 7;
-                text(frame, rect.x + 6, y, &(row + 1).to_string(), 8.0, fg);
-                frame.line(rect.x + 14, y - 3, rect.right() - 6, y - 3, 2, fg);
+                let row_y = cy - 7 + row * 7;
+                text(
+                    frame,
+                    rect.x + 5,
+                    row_y + 3,
+                    &(row + 1).to_string(),
+                    8.0,
+                    fg,
+                );
+                frame.line(rect.x + 13, row_y + 1, rect.right() - 6, row_y + 1, 2, fg);
             }
         }
         SlashBlockKind::ToDo => {
