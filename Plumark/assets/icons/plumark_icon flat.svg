@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <!-- Flat version of plumark_icon.svg: identical geometry, solid colors only -->
+  <!-- Flat redesign of plumark_icon.svg: identical mark geometry, solid colors only -->
   <defs>
     <!-- Rounded square icon clip path (rx=192 matched to reference corner radius) -->
     <clipPath id="iconClip">
@@ -13,20 +13,24 @@
   </defs>
 
   <g clip-path="url(#iconClip)">
-    <!-- Flat solid background -->
-    <rect x="64" y="64" width="896" height="896" rx="192" ry="192" fill="#37247E" />
+    <!-- Solid plum-violet base -->
+    <rect x="64" y="64" width="896" height="896" rx="192" ry="192" fill="#45239F" />
 
-    <!-- SINGLE UNBROKEN CONTINUOUS PATH: identical coordinates & uniform 58.5px width -->
+    <!-- Flat inner rim (solid translation of the original edge highlight) -->
+    <rect x="68" y="68" width="888" height="888" rx="188" ry="188"
+          fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="6" />
+
+    <!-- SINGLE UNBROKEN CONTINUOUS PATH: identical coordinates & uniform 92px width -->
     <path d="M 293.5 960 L 293.5 575.0 C 293.5 385.0, 398.0 282.5, 545.3 282.5 C 668.0 282.5, 739.3 346.0, 739.3 444.6 C 739.3 592.0, 632.0 704.5, 446.0 704.5 L 64 704.5"
           fill="none"
-          stroke="#F7F5FF"
-          stroke-width="58.5"
+          stroke="#FFFFFF"
+          stroke-width="92"
           stroke-linecap="butt"
           stroke-linejoin="round" />
 
     <!-- LOCALIZED CROSSING OVERLAY: vertical stem over the horizontal bar -->
     <g clip-path="url(#crossingClip)">
-      <line x1="293.5" y1="640" x2="293.5" y2="770" stroke="#F7F5FF" stroke-width="58.5" />
+      <line x1="293.5" y1="640" x2="293.5" y2="770" stroke="#FFFFFF" stroke-width="92" />
     </g>
   </g>
 </svg>
