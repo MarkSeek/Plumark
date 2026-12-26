@@ -3,6 +3,7 @@
 use rr_core::{Result, RrError, WidgetId};
 use rr_font::FontManager;
 use rr_frame::{render_commands, Frame};
+use rr_image::decode;
 use rr_input::{hit_test, CursorKind, Event, FocusState, KeyModifiers, PointerButton};
 use rr_platform::{DpiScale, WindowsSurface};
 use rr_render::Rasterizer;
@@ -16,7 +17,7 @@ use winit::{
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::Key,
     keyboard::ModifiersState,
-    window::{CursorIcon, ResizeDirection, Window, WindowId},
+    window::{CursorIcon, Icon, ResizeDirection, Window, WindowId},
 };
 
 /// Window configuration; width and height are in logical pixels. At runtime they are converted to physical dimensions based on the screen DPI and constrained to the screen.
@@ -31,6 +32,8 @@ pub struct WindowConfig {
     pub position: Option<(i32, i32)>,
     /// Whether to restore the maximized state on startup.
     pub maximized: bool,
+    /// PNG-encoded RGBA icon for the window title bar and taskbar; `None` keeps the system default.
+    pub icon: Option<Vec<u8>>,
 }
 
 impl Default for WindowConfig {
@@ -42,6 +45,7 @@ impl Default for WindowConfig {
             decorations: true,
             position: None,
             maximized: false,
+            icon: None,
         }
     }
 }
@@ -443,6 +447,13 @@ where
                 return;
             }
         };
+        if let Some(bytes) = &config.icon {
+            if let Ok(image) = decode(bytes) {
+                if let Ok(icon) = Icon::from_rgba(image.to_rgba(), image.width, image.height) {
+                    window.set_window_icon(Some(icon));
+                }
+            }
+        }
         // Complete the size adjustment first so later Resized events do not shrink it again.
         fit_window_to_monitor(&window, config);
         self.runner.fitted = true;

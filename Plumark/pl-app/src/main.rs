@@ -4572,6 +4572,7 @@ fn main() -> Result<()> {
         decorations: false,
         position: saved_config.window.position,
         maximized: saved_config.window.maximized,
+        icon: Some(include_bytes!("../../assets/icons/plumark_48.png").to_vec()),
     };
     // Initialize the viewport with the restored window size so session column widths are not clamped against the default size first.
     let mut state = AppState::new(config.width, config.height);

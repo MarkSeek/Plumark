@@ -10,6 +10,7 @@ rr-core = { path = "../rr-core" }
 rr-util = { path = "../rr-util" }
 rr-platform = { path = "../rr-platform" }
 rr-font = { path = "../rr-font" }
+rr-image = { path = "../rr-image" }
 rr-frame = { path = "../rr-frame" }
 rr-input = { path = "../rr-input" }
 rr-render = { path = "../rr-render" }

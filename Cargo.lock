@@ -1957,6 +1957,7 @@ dependencies = [
  "rr-core",
  "rr-font",
  "rr-frame",
+ "rr-image",
  "rr-input",
  "rr-platform",
  "rr-render",

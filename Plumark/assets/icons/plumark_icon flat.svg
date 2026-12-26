@@ -14,7 +14,7 @@
 
   <g clip-path="url(#iconClip)">
     <!-- Solid plum-violet base -->
-    <rect x="64" y="64" width="896" height="896" rx="192" ry="192" fill="#45239F" />
+    <rect x="64" y="64" width="896" height="896" rx="192" ry="192" fill="#684AFC" />
 
     <!-- Flat inner rim (solid translation of the original edge highlight) -->
     <rect x="68" y="68" width="888" height="888" rx="188" ry="188"
