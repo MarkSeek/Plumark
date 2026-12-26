@@ -1,43 +1,43 @@
 //! File tree context menu: drawing and hit regions for New File, Rename, and Delete items.
 
-use crate::primitives::{hline, outlined_panel, text};
+use crate::primitives::menu_style;
 use pl_core::{ids, AppState};
 use rr_core::RectI;
 use rr_frame::Frame;
+use rr_widget::{
+    draw_menu, menu_height as widget_menu_height, place_popup, MenuItem, PopupPlacement,
+};
 
 /// Menu item order matches `pl_core::ids::TREE_MENU_ITEMS`.
 pub const LABELS: [&str; 4] = ["New File", "New Folder", "Rename", "Delete"];
 pub const MENU_WIDTH: i32 = 148;
 const ITEM_HEIGHT: i32 = 28;
-const PADDING: i32 = 4;
 const SEPARATOR_HEIGHT: i32 = 6;
 const SEPARATOR_BEFORE: usize = 2;
 /// The visible center of FONT_HINT glyphs is about 5px above the baseline; compensate accordingly to align with the center of the hover background.
 const MENU_TEXT_BASELINE_OFFSET: i32 = 5;
 
 pub fn menu_height() -> i32 {
-    PADDING * 2 + ITEM_HEIGHT * LABELS.len() as i32 + SEPARATOR_HEIGHT
+    widget_menu_height(&style(), LABELS.len(), 1)
+}
+
+fn style() -> rr_widget::MenuStyle {
+    let mut style = menu_style(
+        ITEM_HEIGHT,
+        SEPARATOR_HEIGHT,
+        ITEM_HEIGHT / 2 + MENU_TEXT_BASELINE_OFFSET,
+    );
+    style.label_x = 10;
+    style
 }
 
 /// Flip the menu left/up and clamp it within the canvas when it overflows the canvas edges.
 pub fn menu_rect(state: &AppState, anchor: (i32, i32)) -> RectI {
-    let width = MENU_WIDTH.min(state.canvas_width());
-    let height = menu_height().min(state.canvas_height());
-    let x = if anchor.0 + width <= state.canvas_width() {
-        anchor.0
-    } else {
-        anchor.0 - width
-    };
-    let y = if anchor.1 + height <= state.canvas_height() {
-        anchor.1
-    } else {
-        anchor.1 - height
-    };
-    RectI::new(
-        x.clamp(0, (state.canvas_width() - width).max(0)),
-        y.clamp(0, (state.canvas_height() - height).max(0)),
-        width,
-        height,
+    place_popup(
+        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
+        anchor,
+        (MENU_WIDTH, menu_height()),
+        PopupPlacement::FlipXY,
     )
 }
 
@@ -52,40 +52,33 @@ pub fn is_enabled(state: &AppState, index: usize) -> bool {
 }
 
 /// Item text baseline: place the visible glyph center at the vertical center of the hover background.
+#[cfg(test)]
 fn item_baseline(item_y: i32) -> i32 {
-    item_y + ITEM_HEIGHT / 2 + MENU_TEXT_BASELINE_OFFSET
+    rr_widget::menu_item_baseline(item_y, &style())
 }
 
 /// Draw the file tree menu in logical pixel coordinates and register a hit region for each item.
 pub fn draw_tree_menu(frame: &mut Frame, state: &AppState, rect: RectI) {
-    outlined_panel(frame, rect, 6, pl_theme::ELEVATED, pl_theme::BORDER);
-    let mut y = rect.y + PADDING;
-    for index in 0..LABELS.len() {
-        if index == SEPARATOR_BEFORE {
-            hline(frame, rect.x + 6, y, rect.width - 12, pl_theme::BORDER);
-            y += SEPARATOR_HEIGHT;
-        }
-        let item_rect = RectI::new(rect.x + 4, y, rect.width - 8, ITEM_HEIGHT);
-        let id = ids::TREE_MENU_ITEMS[index];
-        let enabled = is_enabled(state, index);
-        if enabled && state.is_hovered(id) {
-            frame.round_rect(item_rect, 4, pl_theme::ACTIVE);
-        }
-        text(
-            frame,
-            item_rect.x + 10,
-            item_baseline(item_rect.y),
-            pl_i18n::tr(LABELS[index]),
-            pl_theme::FONT_HINT,
-            if enabled {
-                pl_theme::TEXT
-            } else {
-                pl_theme::TEXT_MUTED
-            },
-        );
-        frame.hit_rect(id, item_rect);
-        y += ITEM_HEIGHT;
-    }
+    let items: Vec<MenuItem<'_>> = (0..LABELS.len())
+        .map(|index| {
+            let id = ids::TREE_MENU_ITEMS[index];
+            let enabled = is_enabled(state, index);
+            MenuItem {
+                id,
+                label: pl_i18n::tr(LABELS[index]),
+                label_color: if enabled {
+                    pl_theme::TEXT
+                } else {
+                    pl_theme::TEXT_MUTED
+                },
+                row_highlight: enabled && state.is_hovered(id),
+                separator_before: index == SEPARATOR_BEFORE,
+                trailing: None,
+                leading: None,
+            }
+        })
+        .collect();
+    draw_menu(frame, rect, &items, &style());
 }
 
 #[cfg(test)]
@@ -94,10 +87,7 @@ mod tests {
 
     #[test]
     fn menu_height_matches_item_layout() {
-        assert_eq!(
-            menu_height(),
-            PADDING * 2 + ITEM_HEIGHT * 4 + SEPARATOR_HEIGHT
-        );
+        assert_eq!(menu_height(), 4 * 2 + ITEM_HEIGHT * 4 + SEPARATOR_HEIGHT);
     }
 
     #[test]

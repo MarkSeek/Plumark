@@ -5,15 +5,17 @@
 //! regions last so they cover the panels below.
 
 use crate::icons::Icon;
-use crate::primitives::{
-    approx_text_width, hline, outlined_panel, scrollbar, search_icon, text, vline,
-};
+use crate::primitives::{approx_text_width, hline, search_icon, text, vline};
 use pl_core::settings::{group_rows, visible_rows, SettingControl, SettingRow};
 use pl_core::{ids, scrollbar_geometry, AppState, SettingId, SettingsCategory};
 use rr_core::{Color, RectI};
 use rr_frame::Frame;
 use rr_text::measure::TextMeasurer;
-use rr_widget::{draw_text_input, hit_text_input_or_measure, TextInputMode, TextInputStyle};
+use rr_widget::{
+    draw_button, draw_dialog_shell, draw_scrollbar, ellipsize_text, hit_text_input_or_measure,
+    outlined_text_input, ButtonStyle, DialogStyle, OutlinedInputStyle, ScrollbarStyle,
+    TextInputMode, TextInputStyle,
+};
 
 const DIALOG_MAX_WIDTH: i32 = 1000;
 const DIALOG_MAX_HEIGHT: i32 = 680;
@@ -273,16 +275,20 @@ pub fn draw_settings_dialog(
     measurer: &mut dyn TextMeasurer,
 ) {
     let dialog = dialog_rect(state);
-    frame.rect(
+    draw_dialog_shell(
+        frame,
         RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
-        pl_theme::SCRIM,
+        dialog,
+        &DialogStyle {
+            scrim: pl_theme::SCRIM,
+            shadow: Color::rgba(0, 0, 0, 110),
+            shadow_offset: (3, 5),
+            radius: 10,
+            fill: pl_theme::ELEVATED,
+            border: pl_theme::BORDER,
+            shell_hit: None,
+        },
     );
-    frame.round_rect(
-        RectI::new(dialog.x + 3, dialog.y + 5, dialog.width, dialog.height),
-        10,
-        Color::rgba(0, 0, 0, 110),
-    );
-    outlined_panel(frame, dialog, 10, pl_theme::ELEVATED, pl_theme::BORDER);
 
     let nav_width = nav_width(dialog);
     frame.rect(
@@ -318,9 +324,7 @@ fn draw_search_input(
     measurer: &mut dyn TextMeasurer,
 ) {
     let input = search_input_rect(dialog);
-    outlined_panel(frame, input, 6, pl_theme::INPUT, pl_theme::BORDER);
-    search_icon(frame, input.x + 10, input.y + 13, pl_theme::ICON);
-    draw_text_input(
+    outlined_text_input(
         frame,
         &state.settings.input,
         ids::SETTINGS_SEARCH_INPUT,
@@ -328,6 +332,14 @@ fn draw_search_input(
         &settings_search_style(),
         focused,
         measurer,
+        Some(&OutlinedInputStyle {
+            radius: 6,
+            fill: pl_theme::INPUT,
+            border: Some(pl_theme::BORDER),
+            leading_offset: (10, 13),
+            leading_color: pl_theme::ICON,
+        }),
+        Some(&|frame, x, y, color| search_icon(frame, x, y, color)),
     );
 }
 
@@ -415,24 +427,34 @@ fn draw_header(frame: &mut Frame, state: &AppState, dialog: RectI) {
     );
 
     let close = close_rect(dialog);
-    frame.round_rect(
+    let close_style = ButtonStyle {
+        radius: 5,
+        fill: pl_theme::INPUT,
+        hover_fill: pl_theme::HOVER,
+        pressed_fill: pl_theme::HOVER,
+        text_color: pl_theme::TEXT_SECONDARY,
+        hover_text_color: pl_theme::TEXT_SECONDARY,
+        pressed_text_color: pl_theme::TEXT_SECONDARY,
+        font_size: pl_theme::FONT_SUBTITLE,
+    };
+    draw_button(
+        frame,
+        Some(ids::SETTINGS_CLOSE),
         close,
-        5,
-        if state.is_hovered(ids::SETTINGS_CLOSE) {
-            pl_theme::HOVER
-        } else {
-            pl_theme::INPUT
+        state.is_hovered(ids::SETTINGS_CLOSE),
+        false,
+        &close_style,
+        |frame, rect, color| {
+            text(
+                frame,
+                rect.x + 9,
+                rect.y + 20,
+                "×",
+                pl_theme::FONT_SUBTITLE,
+                color,
+            )
         },
     );
-    text(
-        frame,
-        close.x + 9,
-        close.y + 20,
-        "×",
-        pl_theme::FONT_SUBTITLE,
-        pl_theme::TEXT_SECONDARY,
-    );
-    frame.hit_rect(ids::SETTINGS_CLOSE, close);
     hline(
         frame,
         content.x,
@@ -507,15 +529,15 @@ fn draw_content(
     if max_scroll > 0 {
         let geometry =
             scrollbar_geometry(content.y, content.height, content_height(state), scroll_y);
-        scrollbar(
+        draw_scrollbar(
             frame,
             content.right() - 8,
-            geometry.track_top,
-            geometry.track_height,
-            geometry.thumb_y,
-            geometry.thumb_height,
-            pl_theme::SCROLL_TRACK,
-            pl_theme::SCROLL_THUMB,
+            geometry,
+            &ScrollbarStyle {
+                track: pl_theme::SCROLL_TRACK,
+                thumb: pl_theme::SCROLL_THUMB,
+                thin: false,
+            },
         );
         frame.hit_rect(
             ids::SETTINGS_SCROLL,
@@ -607,39 +629,51 @@ fn draw_row(
         SettingControl::Stepper { .. } => {
             let minus = RectI::new(rect.right() - 96, rect.y + 19, 26, 26);
             let plus = RectI::new(rect.right() - 28, rect.y + 19, 26, 26);
-            frame.round_rect(
+            let step_style = ButtonStyle {
+                radius: 5,
+                fill: pl_theme::ELEVATED,
+                hover_fill: pl_theme::HOVER,
+                pressed_fill: pl_theme::HOVER,
+                text_color: pl_theme::TEXT_SECONDARY,
+                hover_text_color: pl_theme::TEXT_SECONDARY,
+                pressed_text_color: pl_theme::TEXT_SECONDARY,
+                font_size: pl_theme::FONT_HINT,
+            };
+            draw_button(
+                frame,
+                None,
                 minus,
-                5,
-                if state.is_hovered(ids::settings_step_minus(index)) {
-                    pl_theme::HOVER
-                } else {
-                    pl_theme::ELEVATED
+                state.is_hovered(ids::settings_step_minus(index)),
+                false,
+                &step_style,
+                |frame, rect, color| {
+                    text(
+                        frame,
+                        rect.x + 8,
+                        rect.y + 18,
+                        "−",
+                        pl_theme::FONT_HINT,
+                        color,
+                    )
                 },
             );
-            frame.round_rect(
+            draw_button(
+                frame,
+                None,
                 plus,
-                5,
-                if state.is_hovered(ids::settings_step_plus(index)) {
-                    pl_theme::HOVER
-                } else {
-                    pl_theme::ELEVATED
+                state.is_hovered(ids::settings_step_plus(index)),
+                false,
+                &step_style,
+                |frame, rect, color| {
+                    text(
+                        frame,
+                        rect.x + 7,
+                        rect.y + 18,
+                        "+",
+                        pl_theme::FONT_HINT,
+                        color,
+                    )
                 },
-            );
-            text(
-                frame,
-                minus.x + 8,
-                minus.y + 18,
-                "−",
-                pl_theme::FONT_HINT,
-                pl_theme::TEXT_SECONDARY,
-            );
-            text(
-                frame,
-                plus.x + 7,
-                plus.y + 18,
-                "+",
-                pl_theme::FONT_HINT,
-                pl_theme::TEXT_SECONDARY,
             );
             let label_width = approx_text_width(&value, pl_theme::FONT_HINT) as i32;
             text(
@@ -661,26 +695,28 @@ fn draw_row(
                 LLM_INPUT_WIDTH,
                 LLM_INPUT_HEIGHT,
             );
-            outlined_panel(
-                frame,
-                input,
-                6,
-                if state.settings.focused_input == Some(row.id) {
-                    pl_theme::ELEVATED
-                } else {
-                    pl_theme::INPUT
-                },
-                pl_theme::BORDER,
-            );
+            let focused_input = state.settings.focused_input == Some(row.id);
             if let Some(field) = state.settings.text_field(row.id) {
-                draw_text_input(
+                outlined_text_input(
                     frame,
                     field,
                     id,
                     input,
                     &llm_input_style(secret),
-                    state.settings.focused_input == Some(row.id),
+                    focused_input,
                     measurer,
+                    Some(&OutlinedInputStyle {
+                        radius: 6,
+                        fill: if focused_input {
+                            pl_theme::ELEVATED
+                        } else {
+                            pl_theme::INPUT
+                        },
+                        border: Some(pl_theme::BORDER),
+                        leading_offset: (0, 0),
+                        leading_color: pl_theme::ICON,
+                    }),
+                    None,
                 );
             }
         }
@@ -700,19 +736,7 @@ fn draw_row(
 
 /// Truncate long text by estimated width so description text does not overlap controls.
 fn fit_text(value: &str, max_width: f32, font: f32) -> String {
-    if approx_text_width(value, font) <= max_width {
-        return value.to_owned();
-    }
-    let mut result = String::new();
-    for character in value.chars() {
-        let candidate = format!("{result}{character}…");
-        if approx_text_width(&candidate, font) > max_width {
-            break;
-        }
-        result.push(character);
-    }
-    result.push('…');
-    result
+    ellipsize_text(value, max_width, font)
 }
 
 #[cfg(test)]

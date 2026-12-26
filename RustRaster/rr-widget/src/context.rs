@@ -10,6 +10,8 @@ pub struct WidgetCtx<'a> {
     pub pointer: (i32, i32),
     pub focus: &'a FocusState,
     pub clicked: Option<WidgetId>,
+    /// Last-frame hovered widget ID, when hover state is supplied by the application.
+    pub hovered: Option<WidgetId>,
 }
 
 impl WidgetCtx<'_> {

@@ -7,9 +7,13 @@ use pl_core::{ids, scrollbar_geometry, AppState};
 use rr_core::RectI;
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
-use rr_widget::{draw_text_input, hit_text_input_or_measure, TextInputMode, TextInputStyle};
+use rr_widget::{
+    draw_dialog_shell, draw_scrollbar, ensure_visible, hit_text_input_or_measure,
+    outlined_text_input, DialogStyle, OutlinedInputStyle, ScrollbarStyle, TextInputMode,
+    TextInputStyle,
+};
 
-use crate::primitives::{outlined_panel, scrollbar, text};
+use crate::primitives::text;
 
 /// Dialog dimensions and grid cell size.
 const DIALOG_WIDTH: i32 = 460;
@@ -99,15 +103,9 @@ pub fn reveal_selected(state: &mut AppState) {
     let step = CELL_SIZE + CELL_GAP;
     let top = (index / columns) as i32 * step;
     let bottom = top + CELL_SIZE;
-    if top < state.emoji_picker.scroll_y {
-        state.emoji_picker.scroll_y = top;
-    } else if bottom > state.emoji_picker.scroll_y + grid.height {
-        state.emoji_picker.scroll_y = bottom - grid.height;
-    }
-    state.emoji_picker.scroll_y = state
-        .emoji_picker
-        .scroll_y
-        .clamp(0, max_scroll(state, dialog));
+    state.emoji_picker.scroll_y =
+        ensure_visible(top, bottom, state.emoji_picker.scroll_y, grid.height)
+            .clamp(0, max_scroll(state, dialog));
 }
 
 /// Visual style of the emoji search box.
@@ -153,17 +151,20 @@ pub fn draw(
     measurer: &mut dyn TextMeasurer,
 ) {
     let dialog = dialog_rect(state);
-    frame.rect(
+    draw_dialog_shell(
+        frame,
         RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
-        pl_theme::SCRIM,
+        dialog,
+        &DialogStyle {
+            scrim: pl_theme::SCRIM,
+            shadow: rr_core::Color::rgba(0, 0, 0, 110),
+            shadow_offset: (3, 4),
+            radius: 10,
+            fill: pl_theme::ELEVATED,
+            border: pl_theme::BORDER,
+            shell_hit: Some(ids::EMOJI_DIALOG),
+        },
     );
-    frame.round_rect(
-        RectI::new(dialog.x + 3, dialog.y + 4, dialog.width, dialog.height),
-        10,
-        rr_core::Color::rgba(0, 0, 0, 110),
-    );
-    outlined_panel(frame, dialog, 10, pl_theme::ELEVATED, pl_theme::BORDER);
-    frame.hit_rect(ids::EMOJI_DIALOG, dialog);
 
     text(
         frame,
@@ -186,8 +187,7 @@ pub fn draw(
     frame.hit_rect(ids::EMOJI_CLOSE, close);
 
     let input = search_input_rect(dialog);
-    frame.round_rect(input, 6, pl_theme::HOVER);
-    draw_text_input(
+    outlined_text_input(
         frame,
         &state.emoji_picker.input,
         ids::EMOJI_SEARCH_INPUT,
@@ -195,6 +195,14 @@ pub fn draw(
         &search_style(),
         input_focused,
         measurer,
+        Some(&OutlinedInputStyle {
+            radius: 6,
+            fill: pl_theme::HOVER,
+            border: None,
+            leading_offset: (0, 0),
+            leading_color: pl_theme::ICON,
+        }),
+        None,
     );
 
     let grid = grid_rect(dialog);
@@ -221,15 +229,15 @@ pub fn draw(
     let content = content_height(grid, results.len());
     let geometry = scrollbar_geometry(grid.y, grid.height, content, scroll_y);
     if geometry.max_scroll > 0 {
-        scrollbar(
+        draw_scrollbar(
             frame,
             grid.right() - 5,
-            geometry.track_top,
-            geometry.track_height,
-            geometry.thumb_y,
-            geometry.thumb_height,
-            pl_theme::BORDER,
-            pl_theme::TEXT_FAINT,
+            geometry,
+            &ScrollbarStyle {
+                track: pl_theme::BORDER,
+                thumb: pl_theme::TEXT_FAINT,
+                thin: false,
+            },
         );
     }
 

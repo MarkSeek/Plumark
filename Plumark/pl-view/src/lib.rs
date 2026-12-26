@@ -25,6 +25,7 @@ use rr_frame::{scale_commands, DrawCommand, Frame};
 use rr_image::RgbaImage;
 use rr_input::FocusState;
 use rr_text::TextMeasurer;
+use rr_widget::{place_popup, PopupPlacement};
 
 /// Width of the splitter hit region used for dragging. It sits inside the center panel so it does not consume the left column or the gap between columns.
 const SPLITTER_HIT_WIDTH: i32 = 4;
@@ -392,64 +393,50 @@ fn resize_handles(state: &AppState) -> Vec<(rr_core::WidgetId, RectI)> {
 /// Logical-pixel rectangle of the selection toolbar: by default centered above the mouse, flipped below when there is not enough room, and clamped inside the canvas.
 pub fn selection_toolbar_rect(state: &AppState) -> Option<RectI> {
     let toolbar = state.selection_toolbar()?;
-    let width = pl_ui::selection_toolbar::TOOLBAR_WIDTH.min(state.canvas_width());
-    let height = pl_ui::selection_toolbar::TOOLBAR_HEIGHT.min(state.canvas_height());
-    let x = toolbar.anchor.0 - width / 2;
-    let above = toolbar.anchor.1 - height - 10;
-    let y = if above >= 0 {
-        above
-    } else {
-        toolbar.anchor.1 + 14
-    };
-    Some(RectI::new(
-        x.clamp(0, (state.canvas_width() - width).max(0)),
-        y.clamp(0, (state.canvas_height() - height).max(0)),
-        width,
-        height,
+    Some(place_popup(
+        canvas(state),
+        toolbar.anchor,
+        (
+            pl_ui::selection_toolbar::TOOLBAR_WIDTH,
+            pl_ui::selection_toolbar::TOOLBAR_HEIGHT,
+        ),
+        PopupPlacement::AboveOrBelow {
+            above_gap: 10,
+            below_gap: 14,
+        },
     ))
 }
 
 /// Logical-pixel rectangle of the link toolbar: like the selection toolbar, centered above the click position.
 pub fn link_toolbar_rect(state: &AppState) -> Option<RectI> {
     let toolbar = state.link_toolbar()?;
-    let width = pl_ui::link_toolbar_width().min(state.canvas_width());
-    let height = pl_ui::LINK_TOOLBAR_HEIGHT.min(state.canvas_height());
-    let x = toolbar.anchor.0 - width / 2;
-    let above = toolbar.anchor.1 - height - 10;
-    let y = if above >= 0 {
-        above
-    } else {
-        toolbar.anchor.1 + 14
-    };
-    Some(RectI::new(
-        x.clamp(0, (state.canvas_width() - width).max(0)),
-        y.clamp(0, (state.canvas_height() - height).max(0)),
-        width,
-        height,
+    Some(place_popup(
+        canvas(state),
+        toolbar.anchor,
+        (pl_ui::link_toolbar_width(), pl_ui::LINK_TOOLBAR_HEIGHT),
+        PopupPlacement::AboveOrBelow {
+            above_gap: 10,
+            below_gap: 14,
+        },
     ))
 }
 
 /// Logical-pixel rectangle of the context menu; flip left/up near the right/bottom edge and clamp inside the canvas.
 pub fn context_menu_rect(state: &AppState) -> Option<RectI> {
     let anchor = state.context_menu()?.anchor;
-    let width = pl_ui::context_menu::MENU_WIDTH.min(state.canvas_width());
-    let height = pl_ui::context_menu::menu_height().min(state.canvas_height());
-    let x = if anchor.0 + width <= state.canvas_width() {
-        anchor.0
-    } else {
-        anchor.0 - width
-    };
-    let y = if anchor.1 + height <= state.canvas_height() {
-        anchor.1
-    } else {
-        anchor.1 - height
-    };
-    Some(RectI::new(
-        x.clamp(0, (state.canvas_width() - width).max(0)),
-        y.clamp(0, (state.canvas_height() - height).max(0)),
-        width,
-        height,
+    Some(place_popup(
+        canvas(state),
+        anchor,
+        (
+            pl_ui::context_menu::MENU_WIDTH,
+            pl_ui::context_menu::menu_height(),
+        ),
+        PopupPlacement::FlipXY,
     ))
+}
+
+fn canvas(state: &AppState) -> RectI {
+    RectI::new(0, 0, state.canvas_width(), state.canvas_height())
 }
 
 /// Logical-pixel rectangle of the slash-command menu, placed below the caret and flipped
@@ -488,23 +475,14 @@ pub fn wysiwyg_caret_anchor(
 /// Logical-pixel rectangle of the block-handle menu; flip near the right/bottom edge and clamp inside the canvas.
 pub fn block_menu_rect(state: &AppState) -> Option<RectI> {
     let menu = state.block_menu()?;
-    let width = pl_ui::block_handle::MENU_WIDTH.min(state.canvas_width());
-    let height = pl_ui::block_handle::menu_height().min(state.canvas_height());
-    let x = if menu.anchor.0 + width <= state.canvas_width() {
-        menu.anchor.0
-    } else {
-        menu.anchor.0 - width
-    };
-    let y = if menu.anchor.1 + height <= state.canvas_height() {
-        menu.anchor.1
-    } else {
-        menu.anchor.1 - height
-    };
-    Some(RectI::new(
-        x.clamp(0, (state.canvas_width() - width).max(0)),
-        y.clamp(0, (state.canvas_height() - height).max(0)),
-        width,
-        height,
+    Some(place_popup(
+        canvas(state),
+        menu.anchor,
+        (
+            pl_ui::block_handle::MENU_WIDTH,
+            pl_ui::block_handle::menu_height(),
+        ),
+        PopupPlacement::FlipXY,
     ))
 }
 
@@ -515,20 +493,14 @@ pub fn block_convert_menu_rect(state: &AppState) -> Option<RectI> {
         return None;
     }
     let main = block_menu_rect(state)?;
-    let width = pl_ui::block_handle::CONVERT_MENU_WIDTH.min(state.canvas_width());
-    let height = pl_ui::block_handle::convert_menu_height().min(state.canvas_height());
-    let gap = 6;
-    let right = main.right() + gap;
-    let x = if right + width <= state.canvas_width() {
-        right
-    } else {
-        main.x - width - gap
-    };
-    Some(RectI::new(
-        x.clamp(0, (state.canvas_width() - width).max(0)),
-        main.y.clamp(0, (state.canvas_height() - height).max(0)),
-        width,
-        height,
+    Some(place_popup(
+        canvas(state),
+        (main.right(), main.y),
+        (
+            pl_ui::block_handle::CONVERT_MENU_WIDTH,
+            pl_ui::block_handle::convert_menu_height(),
+        ),
+        PopupPlacement::FlipX { gap: 6 },
     ))
 }
 

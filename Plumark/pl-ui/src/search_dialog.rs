@@ -2,14 +2,15 @@
 //!
 //! Like the context menu, it is drawn in logical pixel coordinates, with hit regions registered last to keep it above all panels.
 
-use crate::primitives::{
-    approx_text_width, file_icon, hline, outlined_panel, rich_text, scrollbar, search_icon, text,
-};
+use crate::primitives::{approx_text_width, file_icon, hline, rich_text, search_icon, text};
 use pl_core::{ids, scrollbar_geometry, AppState, SearchHit, SearchHitKind};
 use rr_core::{Color, RectI};
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
-use rr_widget::{draw_text_input, hit_text_input_or_measure, TextInputMode, TextInputStyle};
+use rr_widget::{
+    draw_dialog_shell, draw_scrollbar, hit_text_input_or_measure, outlined_text_input, DialogStyle,
+    OutlinedInputStyle, ScrollbarStyle, TextInputMode, TextInputStyle,
+};
 
 const DIALOG_WIDTH: i32 = 660;
 const DIALOG_HEIGHT: i32 = 448;
@@ -105,11 +106,8 @@ pub fn reveal_search_hit(state: &mut AppState, index: usize) {
     let list = result_list_rect(dialog_rect(state));
     let top = index as i32 * RESULT_HEIGHT;
     let bottom = top + RESULT_HEIGHT;
-    if top < state.search.scroll_y {
-        state.search.scroll_y = top;
-    } else if bottom > state.search.scroll_y + list.height {
-        state.search.scroll_y = bottom - list.height;
-    }
+    state.search.scroll_y =
+        rr_widget::ensure_visible(top, bottom, state.search.scroll_y, list.height);
 }
 
 /// Case-sensitivity toggle rectangle.
@@ -247,19 +245,22 @@ pub fn draw_search_dialog(
     measurer: &mut dyn TextMeasurer,
 ) {
     let dialog = dialog_rect(state);
-    frame.rect(
-        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
-        pl_theme::SCRIM,
-    );
-    frame.round_rect(
-        RectI::new(dialog.x + 3, dialog.y + 4, dialog.width, dialog.height),
-        10,
-        Color::rgba(0, 0, 0, 110),
-    );
-    outlined_panel(frame, dialog, 10, pl_theme::ELEVATED, pl_theme::BORDER);
     // Register the whole dialog hit region first so clicks on blank areas do not fall through to panels below and close the overlay;
     // the input, buttons, and result rows registered afterwards are higher in the hit order and remain clickable.
-    frame.hit_rect(ids::SEARCH_DIALOG, dialog);
+    draw_dialog_shell(
+        frame,
+        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
+        dialog,
+        &DialogStyle {
+            scrim: pl_theme::SCRIM,
+            shadow: Color::rgba(0, 0, 0, 110),
+            shadow_offset: (3, 4),
+            radius: 10,
+            fill: pl_theme::ELEVATED,
+            border: pl_theme::BORDER,
+            shell_hit: Some(ids::SEARCH_DIALOG),
+        },
+    );
 
     // Title row: magnifying glass, title, case toggle, and close button.
     search_icon(frame, dialog.x + 18, dialog.y + 15, pl_theme::ICON);
@@ -323,9 +324,7 @@ pub fn draw_search_dialog(
 
     // Query input uses the shared RustRaster text-input widget.
     let input = search_input_rect(dialog);
-    outlined_panel(frame, input, 6, pl_theme::INPUT, pl_theme::BORDER);
-    search_icon(frame, input.x + 10, input.y + 14, pl_theme::ICON);
-    draw_text_input(
+    outlined_text_input(
         frame,
         &state.search.input,
         ids::SEARCH_INPUT,
@@ -333,6 +332,14 @@ pub fn draw_search_dialog(
         &search_style(),
         input_focused,
         measurer,
+        Some(&OutlinedInputStyle {
+            radius: 6,
+            fill: pl_theme::INPUT,
+            border: Some(pl_theme::BORDER),
+            leading_offset: (10, 14),
+            leading_color: pl_theme::ICON,
+        }),
+        Some(&|frame, x, y, color| search_icon(frame, x, y, color)),
     );
     hline(
         frame,
@@ -471,15 +478,15 @@ pub fn draw_search_dialog(
         let content_height = visible_row_count(state) as i32 * RESULT_HEIGHT;
         let geometry =
             scrollbar_geometry(list.y, list.height, content_height, state.search.scroll_y);
-        scrollbar(
+        draw_scrollbar(
             frame,
             list.right() - 8,
-            geometry.track_top,
-            geometry.track_height,
-            geometry.thumb_y,
-            geometry.thumb_height,
-            pl_theme::SCROLL_TRACK,
-            pl_theme::SCROLL_THUMB,
+            geometry,
+            &ScrollbarStyle {
+                track: pl_theme::SCROLL_TRACK,
+                thumb: pl_theme::SCROLL_THUMB,
+                thin: false,
+            },
         );
         // Register after the result rows so hit testing selects the scrollbar rather than the rows it covers.
         frame.hit_rect(ids::SEARCH_SCROLL, scroll_track_rect(dialog));

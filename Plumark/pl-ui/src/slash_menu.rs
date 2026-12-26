@@ -5,7 +5,11 @@
 //! registers hit regions and the scroll region in logical-pixel coordinates.
 
 use crate::icons::{self, Icon};
-use crate::primitives::{approx_text_width, hline, outlined_panel, scrollbar, text};
+use rr_widget::{
+    draw_menu_shell, draw_scrollbar, ensure_visible, place_popup, PopupPlacement, ScrollbarStyle,
+};
+
+use crate::primitives::{approx_text_width, hline, text};
 use pl_core::{
     slash_badge, AppState, ScrollbarGeometry, SlashBadge, SlashBlockKind, SlashSection, SLASH_ITEMS,
 };
@@ -113,39 +117,21 @@ pub fn ensure_selected_visible(state: &mut AppState) {
     };
     let max = (rows.content_height - LIST_HEIGHT).max(0);
     let scroll = menu.scroll_y.clamp(0, max);
-    let target = if item_y < scroll {
-        item_y
-    } else if item_y + ITEM_HEIGHT > scroll + LIST_HEIGHT {
-        item_y + ITEM_HEIGHT - LIST_HEIGHT
-    } else {
-        scroll
-    };
+    let target = ensure_visible(item_y, item_y + ITEM_HEIGHT, scroll, LIST_HEIGHT);
     state.scroll_slash_menu(target - scroll, max);
 }
 
 /// Popup rectangle near the caret, flipped above or clamped inside the canvas when needed.
 pub fn menu_rect(state: &AppState) -> RectI {
-    let anchor = state.slash_menu_anchor.get();
-    let width = MENU_WIDTH.min(state.canvas_width());
-    let height = MENU_HEIGHT.min(state.canvas_height());
-    let mut x = anchor.0 - 12;
-    let mut y = anchor.1 + 10;
-    if x + width > state.canvas_width() {
-        x = state.canvas_width() - width;
-    }
-    if y + height > state.canvas_height() {
-        let above = anchor.1 - height - 24;
-        y = if above >= 0 {
-            above
-        } else {
-            state.canvas_height() - height
-        };
-    }
-    RectI::new(
-        x.clamp(0, (state.canvas_width() - width).max(0)),
-        y.clamp(0, (state.canvas_height() - height).max(0)),
-        width,
-        height,
+    place_popup(
+        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
+        state.slash_menu_anchor.get(),
+        (MENU_WIDTH, MENU_HEIGHT),
+        PopupPlacement::BelowOrAbove {
+            x_offset: -12,
+            below_gap: 10,
+            above_gap: 24,
+        },
     )
 }
 
@@ -268,7 +254,16 @@ pub fn draw(frame: &mut Frame, state: &AppState, rect: RectI) {
     let Some(menu) = state.slash_menu() else {
         return;
     };
-    outlined_panel(frame, rect, 8, pl_theme::ELEVATED, pl_theme::BORDER);
+    draw_menu_shell(
+        frame,
+        rect,
+        &rr_widget::MenuStyle {
+            panel_radius: 8,
+            fill: pl_theme::ELEVATED,
+            border: pl_theme::BORDER,
+            ..crate::primitives::menu_style(ITEM_HEIGHT, 0, 0)
+        },
+    );
     frame.hit_rect(pl_core::ids::SLASH_MENU, rect);
 
     // Filter display: shows the characters typed after "/" or the italic placeholder.
@@ -390,15 +385,15 @@ pub fn draw(frame: &mut Frame, state: &AppState, rect: RectI) {
 
     if let Some(geometry) = scrollbar_geometry(state) {
         let track_x = rect.right() - 8;
-        scrollbar(
+        draw_scrollbar(
             frame,
             track_x,
-            geometry.track_top,
-            geometry.track_height,
-            geometry.thumb_y,
-            geometry.thumb_height,
-            pl_theme::SCROLL_TRACK,
-            pl_theme::SCROLL_THUMB,
+            geometry,
+            &ScrollbarStyle {
+                track: pl_theme::SCROLL_TRACK,
+                thumb: pl_theme::SCROLL_THUMB,
+                thin: false,
+            },
         );
         frame.hit_rect(
             pl_core::ids::SLASH_MENU_SCROLL,

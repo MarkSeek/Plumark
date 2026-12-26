@@ -119,7 +119,7 @@ pub use link::{
     dialog_rect as link_dialog_rect, draw_link_dialog, draw_link_toolbar,
     toolbar_width as link_toolbar_width, TOOLBAR_HEIGHT as LINK_TOOLBAR_HEIGHT,
 };
-pub use primitives::{caret, wrap_text};
+pub use primitives::wrap_text;
 pub use search_dialog::{
     dialog_rect, draw_search_dialog, max_result_scroll, reveal_search_hit, scroll_search_results,
     visible_row_count,

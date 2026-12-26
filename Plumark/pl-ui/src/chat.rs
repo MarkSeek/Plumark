@@ -12,13 +12,18 @@ use pl_core::{
 };
 use rr_core::{RectI, WidgetId};
 use rr_frame::Frame;
-use rr_widget::{paint_text_input, TextInputMode, TextInputStyle};
+use rr_widget::{
+    draw_menu, draw_scrollbar, ellipsize_text, menu_height as widget_menu_height,
+    paint_highlight_spans, paint_hover_background, paint_text_input, place_popup,
+    scrollbar_geometry, HighlightRange, HighlightSpan, MenuItem, PopupPlacement, ScrollbarStyle,
+    TextInputMode, TextInputStyle,
+};
 
 use crate::chrome::draw_window_controls;
 use crate::icons::{self, Icon};
 use crate::primitives::{
-    approx_text_width, chat_icon, hover_background, outlined_panel, panel, related_icon, scrollbar,
-    send_icon, text, top_bar_y,
+    approx_text_width, chat_icon, menu_style, outlined_panel, panel, related_icon, send_icon, text,
+    top_bar_y,
 };
 
 /// Icon sizes and baseline compensation for the top Chat/Related tabs: the visible center of the glyphs is about 5px above the baseline.
@@ -148,84 +153,84 @@ pub fn chat_input_resize_rect(rect: RectI, height: i32) -> RectI {
 /// Chat mode selection menu: two items of equal height and width, opening near the button and flipping at canvas edges.
 const CHAT_MODE_MENU_WIDTH: i32 = 112;
 const CHAT_MODE_MENU_ITEM_HEIGHT: i32 = 30;
-const CHAT_MODE_MENU_PADDING: i32 = 4;
+
+fn chat_mode_menu_style() -> rr_widget::MenuStyle {
+    let mut style = menu_style(
+        CHAT_MODE_MENU_ITEM_HEIGHT,
+        0,
+        CHAT_MODE_MENU_ITEM_HEIGHT - 9,
+    );
+    style.label_x = 30;
+    style
+}
 
 pub fn chat_mode_menu_height() -> i32 {
-    CHAT_MODE_MENU_PADDING * 2 + CHAT_MODE_MENU_ITEM_HEIGHT * 2
+    widget_menu_height(&chat_mode_menu_style(), 2, 0)
 }
 
 /// Logical-pixel rectangle of the chat mode selection menu; flips left/up and clamps within the canvas when near the right/bottom edge.
 pub fn chat_mode_menu_rect(state: &AppState, anchor: (i32, i32)) -> RectI {
-    let width = CHAT_MODE_MENU_WIDTH.min(state.canvas_width());
-    let height = chat_mode_menu_height().min(state.canvas_height());
-    let x = if anchor.0 + width <= state.canvas_width() {
-        anchor.0
-    } else {
-        anchor.0 - width
-    };
-    let y = if anchor.1 + height <= state.canvas_height() {
-        anchor.1
-    } else {
-        anchor.1 - height
-    };
-    RectI::new(
-        x.clamp(0, (state.canvas_width() - width).max(0)),
-        y.clamp(0, (state.canvas_height() - height).max(0)),
-        width,
-        height,
+    place_popup(
+        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
+        anchor,
+        (CHAT_MODE_MENU_WIDTH, chat_mode_menu_height()),
+        PopupPlacement::FlipXY,
     )
 }
 
 /// Draw the chat mode selection menu and register the hit region of each of the two items.
 pub fn draw_chat_mode_menu(frame: &mut Frame, state: &AppState, rect: RectI) {
-    outlined_panel(frame, rect, 6, pl_theme::ELEVATED, pl_theme::BORDER);
-    for (index, mode) in [ChatMode::Qa, ChatMode::Agent].into_iter().enumerate() {
-        let id = ids::chat_mode_menu(index);
-        let item_rect = RectI::new(
-            rect.x + 4,
-            rect.y + CHAT_MODE_MENU_PADDING + index as i32 * CHAT_MODE_MENU_ITEM_HEIGHT,
-            rect.width - 8,
-            CHAT_MODE_MENU_ITEM_HEIGHT,
-        );
-        let active = state.chat_mode == mode;
-        if active || state.is_hovered(id) {
-            frame.round_rect(item_rect, 4, pl_theme::ACTIVE);
-        }
-        let icon = match mode {
-            ChatMode::Qa => Icon::Spark,
-            ChatMode::Agent => Icon::Agent,
-        };
-        let icon_rect = RectI::new(
-            item_rect.x + 8,
-            item_rect.y + (CHAT_MODE_MENU_ITEM_HEIGHT - 14) / 2,
-            14,
-            14,
-        );
-        icons::draw_centered(
-            frame,
-            icon,
-            icon_rect,
-            14,
-            if active {
-                pl_theme::ACCENT
-            } else {
-                pl_theme::ICON
-            },
-        );
-        text(
-            frame,
-            item_rect.x + 30,
-            item_rect.y + CHAT_MODE_MENU_ITEM_HEIGHT - 9,
-            mode.label(),
-            pl_theme::FONT_HINT,
-            if active {
-                pl_theme::ACCENT
-            } else {
-                pl_theme::TEXT
-            },
-        );
-        frame.hit_rect(id, item_rect);
+    let modes = [ChatMode::Qa, ChatMode::Agent];
+    let leaders: Vec<Box<dyn Fn(&mut Frame, RectI, rr_core::Color)>> = modes
+        .into_iter()
+        .map(|mode| {
+            let active = state.chat_mode == mode;
+            let icon = match mode {
+                ChatMode::Qa => Icon::Spark,
+                ChatMode::Agent => Icon::Agent,
+            };
+            Box::new(
+                move |frame: &mut Frame, icon_rect: RectI, _: rr_core::Color| {
+                    icons::draw_centered(
+                        frame,
+                        icon,
+                        icon_rect,
+                        14,
+                        if active {
+                            pl_theme::ACCENT
+                        } else {
+                            pl_theme::ICON
+                        },
+                    );
+                },
+            ) as Box<dyn Fn(&mut Frame, RectI, rr_core::Color)>
+        })
+        .collect();
+    let mut items: Vec<MenuItem<'_>> = modes
+        .into_iter()
+        .enumerate()
+        .map(|(index, mode)| {
+            let id = ids::chat_mode_menu(index);
+            let active = state.chat_mode == mode;
+            MenuItem {
+                id,
+                label: mode.label().to_owned(),
+                label_color: if active {
+                    pl_theme::ACCENT
+                } else {
+                    pl_theme::TEXT
+                },
+                row_highlight: active || state.is_hovered(id),
+                separator_before: false,
+                trailing: None,
+                leading: None,
+            }
+        })
+        .collect();
+    for (item, leader) in items.iter_mut().zip(leaders.iter()) {
+        item.leading = Some(leader.as_ref());
     }
+    draw_menu(frame, rect, &items, &chat_mode_menu_style());
 }
 
 /// Scrollable area of the Chat message list, shared by drawing and hit testing.
@@ -395,26 +400,39 @@ fn draw_plain_message_selection(
     if start >= end {
         return;
     }
+    let range = [HighlightRange {
+        start,
+        end,
+        color: pl_theme::SELECTION_DIM,
+    }];
+    let y = first_baseline - 13;
+    let height = CHAT_MESSAGE_LINE_HEIGHT - 2;
     let mut offset = 0usize;
     for (index, line) in lines.iter().enumerate() {
         let line_start = offset;
         let line_end = line_start + line.len();
-        let from = start.max(line_start).min(line_end);
-        let to = end.min(line_end).max(from);
-        if to > from {
-            let left = line_x(&text[line_start..line_end])
-                + approx_text_width(&text[line_start..from], CHAT_TEXT_FONT_SIZE) as i32;
-            let width = approx_text_width(&text[from..to], CHAT_TEXT_FONT_SIZE).max(1.0) as i32;
-            frame.rect(
-                RectI::new(
-                    left,
-                    first_baseline + index as i32 * CHAT_MESSAGE_LINE_HEIGHT - 13,
-                    width,
-                    CHAT_MESSAGE_LINE_HEIGHT - 2,
-                ),
-                pl_theme::SELECTION_DIM,
-            );
+        let mut spans = Vec::new();
+        let mut x = line_x(&text[line_start..line_end]) as f32;
+        for (relative, character) in line.char_indices() {
+            let from = line_start + relative;
+            let to = from + character.len_utf8();
+            let width = approx_text_width(&text[from..to], CHAT_TEXT_FONT_SIZE);
+            spans.push(HighlightSpan {
+                x,
+                width,
+                start: from,
+                end: to,
+            });
+            x += width;
         }
+        paint_highlight_spans(
+            frame,
+            &spans,
+            &range,
+            y + index as i32 * CHAT_MESSAGE_LINE_HEIGHT,
+            height,
+            0.0,
+        );
         offset = line_end + 1;
     }
 }
@@ -443,11 +461,23 @@ fn draw_chat_content(
         pl_theme::TEXT_MUTED,
     );
     let new_chat = RectI::new(rect.right() - 60, section_y + 3, 22, 22);
-    hover_background(frame, new_chat, state, ids::CHAT_NEW);
+    paint_hover_background(
+        frame,
+        new_chat,
+        state.is_hovered(ids::CHAT_NEW),
+        pl_theme::RADIUS,
+        pl_theme::HOVER,
+    );
     icons::draw_centered(frame, Icon::NewChat, new_chat, 13, pl_theme::ICON);
     frame.hit_rect(ids::CHAT_NEW, new_chat);
     let chat_history = RectI::new(rect.right() - 32, section_y + 3, 22, 22);
-    hover_background(frame, chat_history, state, ids::CHAT_HISTORY);
+    paint_hover_background(
+        frame,
+        chat_history,
+        state.is_hovered(ids::CHAT_HISTORY),
+        pl_theme::RADIUS,
+        pl_theme::HOVER,
+    );
     icons::draw_centered(frame, Icon::History, chat_history, 13, pl_theme::ICON);
     frame.hit_rect(ids::CHAT_HISTORY, chat_history);
 
@@ -610,7 +640,13 @@ fn draw_chat_content(
                     bubble_width - 16,
                     CHAT_TOOL_LINE_HEIGHT,
                 );
-                hover_background(frame, header, state, ids::CHAT_TOOLS_TOGGLE);
+                paint_hover_background(
+                    frame,
+                    header,
+                    state.is_hovered(ids::CHAT_TOOLS_TOGGLE),
+                    pl_theme::RADIUS,
+                    pl_theme::HOVER,
+                );
                 icons::draw_centered(
                     frame,
                     if state.chat_tools_expanded {
@@ -711,19 +747,21 @@ fn draw_chat_content(
 
         let max_scroll = state.max_chat_scroll();
         if max_scroll > 0 {
-            let ratio = (state.chat_scroll_y as f32 / max_scroll as f32).clamp(0.0, 1.0);
-            let thumb_height = 42;
-            let thumb_y =
-                list_top + ((list_rect.height - thumb_height) as f32 * ratio).max(0.0) as i32;
-            scrollbar(
-                frame,
-                chat_scrollbar_rect(rect, input_height).right() - 8,
+            let geometry = scrollbar_geometry(
                 list_top,
                 list_rect.height,
-                thumb_y,
-                thumb_height,
-                pl_theme::SCROLL_TRACK,
-                pl_theme::SCROLL_THUMB,
+                list_top + list_rect.height + max_scroll,
+                state.chat_scroll_y,
+            );
+            draw_scrollbar(
+                frame,
+                chat_scrollbar_rect(rect, input_height).right() - 8,
+                geometry,
+                &ScrollbarStyle {
+                    track: pl_theme::SCROLL_TRACK,
+                    thumb: pl_theme::SCROLL_THUMB,
+                    thin: false,
+                },
             );
         }
     }
@@ -882,7 +920,13 @@ fn draw_related_content(frame: &mut Frame, rect: RectI, state: &AppState) {
                 pl_core::RELATED_OUTLINE_ROW_HEIGHT,
             );
             let id = ids::related_detail_row(index);
-            hover_background(frame, hit, state, id);
+            paint_hover_background(
+                frame,
+                hit,
+                state.is_hovered(id),
+                pl_theme::RADIUS,
+                pl_theme::HOVER,
+            );
             related_outline_row(frame, card, row_y, &info.outline[index], index == 0);
             frame.hit_rect(id, hit);
         },
@@ -905,7 +949,13 @@ fn draw_related_content(frame: &mut Frame, rect: RectI, state: &AppState) {
                 pl_core::RELATED_OUTLINE_ROW_HEIGHT,
             );
             let id = ids::related_detail_row(info.outline.len() + index);
-            hover_background(frame, hit, state, id);
+            paint_hover_background(
+                frame,
+                hit,
+                state.is_hovered(id),
+                pl_theme::RADIUS,
+                pl_theme::HOVER,
+            );
             related_task_row(frame, card, row_y, &info.tasks[index]);
             frame.hit_rect(id, hit);
         },
@@ -994,7 +1044,13 @@ fn related_section_header(
         card.width - 20,
         pl_core::RELATED_SECTION_HEADER_HEIGHT,
     );
-    hover_background(frame, header, state, toggle);
+    paint_hover_background(
+        frame,
+        header,
+        state.is_hovered(toggle),
+        pl_theme::RADIUS,
+        pl_theme::HOVER,
+    );
     icons::draw_centered(
         frame,
         if expanded {
@@ -1162,19 +1218,7 @@ fn related_task_row(frame: &mut Frame, card: RectI, y: i32, task: &pl_core::Rela
 
 /// Truncate a single line of text by estimated width to avoid overflowing the right panel.
 fn fit_single_line(value: &str, max_width: f32) -> String {
-    if approx_text_width(value, pl_theme::FONT_META) <= max_width {
-        return value.to_owned();
-    }
-    let mut result = String::new();
-    for character in value.chars() {
-        result.push(character);
-        if approx_text_width(&result, pl_theme::FONT_META) > max_width - 10.0 {
-            result.pop();
-            break;
-        }
-    }
-    result.push('…');
-    result
+    ellipsize_text(value, max_width - 10.0, pl_theme::FONT_META)
 }
 
 #[cfg(test)]

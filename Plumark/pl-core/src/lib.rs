@@ -280,9 +280,10 @@ pub const MIN_SPLIT_PANE_WIDTH: i32 = 160;
 /// Lower and upper bounds of the source-pane ratio, preventing either side from being squeezed to unusability when dragging the splitter.
 pub const MIN_SPLIT_RATIO: f32 = 0.2;
 pub const MAX_SPLIT_RATIO: f32 = 0.8;
-/// Padding of the scrollbar track from the top and bottom edges of the content area, and the minimum visible height of the thumb.
-pub const SCROLL_TRACK_MARGIN: i32 = 8;
-const SCROLL_MIN_THUMB: i32 = 28;
+/// Scrollbar geometry and constants are shared with the RustRaster engine.
+pub use rr_core::scroll::{
+    scrollbar_geometry, ScrollbarGeometry, SCROLL_MIN_THUMB, SCROLL_TRACK_MARGIN,
+};
 /// Single-row height of the sidebar file tree, shared by drawing and scrolling.
 pub const TREE_ROW_HEIGHT: i32 = 28;
 
@@ -353,65 +354,6 @@ struct SplitterDrag {
 struct ChatInputDrag {
     start_y: i32,
     start_height: i32,
-}
-
-/// Scrollbar geometry: track, thumb, and maximum scroll offset are all derived from the content height.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScrollbarGeometry {
-    /// Logical-pixel y coordinate of the track top.
-    pub track_top: i32,
-    /// Track height.
-    pub track_height: i32,
-    /// Logical-pixel y coordinate of the thumb top.
-    pub thumb_y: i32,
-    /// Thumb height.
-    pub thumb_height: i32,
-    /// Maximum scroll offset for the current content.
-    pub max_scroll: i32,
-}
-
-impl ScrollbarGeometry {
-    /// Distance the thumb can move, i.e. the denominator for drag mapping.
-    pub fn travel(self) -> i32 {
-        (self.track_height - self.thumb_height).max(0)
-    }
-}
-
-/// Derive scrollbar geometry from viewport and content height; drawing and dragging share the same result.
-pub fn scrollbar_geometry(
-    view_top: i32,
-    viewport_height: i32,
-    content_height: i32,
-    scroll_y: i32,
-) -> ScrollbarGeometry {
-    let viewport_height = viewport_height.max(0);
-    let margin = SCROLL_TRACK_MARGIN.min(viewport_height / 2);
-    let track_top = view_top + margin;
-    let track_height = (viewport_height - margin * 2).max(0);
-    let max_scroll = (content_height - viewport_height).max(0);
-
-    let thumb_height = if max_scroll > 0 && track_height > 0 {
-        let proportional =
-            (track_height as f32 * viewport_height as f32 / content_height as f32).round() as i32;
-        proportional.clamp(SCROLL_MIN_THUMB.min(track_height), track_height)
-    } else {
-        track_height
-    };
-    let travel = (track_height - thumb_height).max(0);
-    let ratio = if max_scroll > 0 {
-        scroll_y.clamp(0, max_scroll) as f32 / max_scroll as f32
-    } else {
-        0.0
-    };
-    let thumb_y = track_top + (travel as f32 * ratio).round() as i32;
-
-    ScrollbarGeometry {
-        track_top,
-        track_height,
-        thumb_y,
-        thumb_height,
-        max_scroll,
-    }
 }
 
 /// Region that accepts mouse text selection.
@@ -1964,11 +1906,8 @@ impl AppState {
         let top = index as i32 * TREE_ROW_HEIGHT;
         let bottom = top + TREE_ROW_HEIGHT;
         let max_scroll = self.tree_max_scroll(viewport_height);
-        if top < self.tree_scroll_y {
-            self.tree_scroll_y = top;
-        } else if bottom > self.tree_scroll_y + viewport_height {
-            self.tree_scroll_y = bottom - viewport_height;
-        }
+        self.tree_scroll_y =
+            rr_core::ensure_visible(top, bottom, self.tree_scroll_y, viewport_height);
         self.clamp_tree_scroll(max_scroll);
     }
 

@@ -9,6 +9,7 @@ use pl_ui::primitives::{approx_text_width, outlined_panel, text};
 use rr_core::RectI;
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
+use rr_widget::{draw_button, ellipsize_text, paint_hover_background, ButtonStyle};
 
 const PAD_X: i32 = 30;
 const TITLE_BASELINE: i32 = 54;
@@ -158,9 +159,7 @@ pub fn cell_date(layout: &CalendarLayout, index: usize) -> Option<CalendarDate> 
 }
 
 fn draw_nav_button(frame: &mut Frame, rect: RectI, label: &str, hovered: bool) {
-    if hovered {
-        frame.round_rect(rect, 8, pl_theme::CALENDAR_HOVER);
-    }
+    paint_hover_background(frame, rect, hovered, 8, pl_theme::CALENDAR_HOVER);
     centered_text(
         frame,
         rect,
@@ -193,18 +192,7 @@ fn draw_task_check(frame: &mut Frame, checked: bool, x: i32, y: i32) {
 
 /// Truncate task text to an estimated width so long titles do not overflow the date cell.
 fn fit_task_text(value: &str, max_width: f32) -> String {
-    if approx_text_width(value, TASK_FONT) <= max_width {
-        return value.to_owned();
-    }
-    let mut fitted = String::new();
-    for character in value.chars() {
-        if approx_text_width(&format!("{fitted}{character}…"), TASK_FONT) > max_width {
-            break;
-        }
-        fitted.push(character);
-    }
-    fitted.push('…');
-    fitted
+    ellipsize_text(value, max_width, TASK_FONT)
 }
 
 /// Hit rectangle of a task row inside a date cell; row indices start at 0.
@@ -300,24 +288,34 @@ pub fn draw(frame: &mut Frame, state: &AppState, rect: RectI, layout: &CalendarL
     frame.hit_rect(ids::CALENDAR_NEXT_MONTH, layout.next_rect);
 
     let today_rect = layout.today_rect;
-    frame.round_rect(
+    let today_style = ButtonStyle {
+        radius: CONTROLS_HEIGHT / 2,
+        fill: pl_theme::CALENDAR_ACCENT,
+        hover_fill: pl_theme::CALENDAR_ACCENT.with_alpha(220),
+        pressed_fill: pl_theme::CALENDAR_ACCENT.with_alpha(220),
+        text_color: pl_theme::SELECTION_TEXT,
+        hover_text_color: pl_theme::SELECTION_TEXT,
+        pressed_text_color: pl_theme::SELECTION_TEXT,
+        font_size: pl_theme::FONT_HINT,
+    };
+    draw_button(
+        frame,
+        Some(ids::CALENDAR_TODAY),
         today_rect,
-        CONTROLS_HEIGHT / 2,
-        if state.is_hovered(ids::CALENDAR_TODAY) {
-            pl_theme::CALENDAR_ACCENT.with_alpha(220)
-        } else {
-            pl_theme::CALENDAR_ACCENT
+        state.is_hovered(ids::CALENDAR_TODAY),
+        false,
+        &today_style,
+        |frame, rect, color| {
+            centered_text(
+                frame,
+                rect,
+                rect.y + 22,
+                "Today",
+                pl_theme::FONT_HINT,
+                color,
+            )
         },
     );
-    centered_text(
-        frame,
-        today_rect,
-        today_rect.y + 22,
-        "Today",
-        pl_theme::FONT_HINT,
-        pl_theme::SELECTION_TEXT,
-    );
-    frame.hit_rect(ids::CALENDAR_TODAY, today_rect);
 
     let first = layout
         .cells

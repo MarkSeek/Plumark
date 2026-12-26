@@ -3,10 +3,10 @@
 use pl_core::{ids, scrollbar_geometry, AppState};
 use pl_markdown::MarkdownCache;
 use pl_ui::icons::{self, Icon};
-use pl_ui::primitives::scrollbar;
 use rr_core::RectI;
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
+use rr_widget::{draw_scrollbar, ScrollbarStyle};
 
 use crate::wysiwyg::{self, LayoutCache};
 
@@ -249,15 +249,15 @@ pub fn draw_document(
     if geometry.max_scroll <= 0 {
         return;
     }
-    scrollbar(
+    draw_scrollbar(
         frame,
         rect.right() - 6,
-        geometry.track_top,
-        geometry.track_height,
-        geometry.thumb_y,
-        geometry.thumb_height,
-        pl_theme::SCROLL_TRACK,
-        pl_theme::SCROLL_THUMB,
+        geometry,
+        &ScrollbarStyle {
+            track: pl_theme::SCROLL_TRACK,
+            thumb: pl_theme::SCROLL_THUMB,
+            thin: false,
+        },
     );
 }
 

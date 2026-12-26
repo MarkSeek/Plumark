@@ -76,6 +76,7 @@ impl App for DemoApp {
             pointer: self.pointer,
             focus,
             clicked: self.clicked,
+            hovered: None,
         };
         label(
             &mut ctx,

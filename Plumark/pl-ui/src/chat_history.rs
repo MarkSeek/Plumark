@@ -3,12 +3,15 @@
 //! It is drawn inside the Chat panel rather than covering the whole window; the hit entry index refers to the filtered list.
 
 use crate::icons::{self, Icon};
-use crate::primitives::{approx_text_width, hline, outlined_panel, scrollbar, text};
+use crate::primitives::{approx_text_width, hline, text};
 use pl_core::{ids, scrollbar_geometry, AppState, CHAT_LIST_HEADER_HEIGHT};
 use rr_core::RectI;
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
-use rr_widget::{draw_text_input, hit_text_input_or_measure, TextInputMode, TextInputStyle};
+use rr_widget::{
+    draw_scrollbar, ellipsize_text, hit_text_input_or_measure, outlined_text_input,
+    OutlinedInputStyle, ScrollbarStyle, TextInputMode, TextInputStyle,
+};
 
 const SEARCH_HEIGHT: i32 = 42;
 const SEARCH_TEXT_X_OFFSET: i32 = 36;
@@ -224,15 +227,15 @@ pub fn draw(frame: &mut Frame, state: &AppState, panel: RectI, measurer: &mut dy
             content_height(state),
             state.chat_history.scroll_y,
         );
-        scrollbar(
+        draw_scrollbar(
             frame,
             track.x,
-            geometry.track_top,
-            geometry.track_height,
-            geometry.thumb_y,
-            geometry.thumb_height,
-            pl_theme::INPUT,
-            pl_theme::BORDER,
+            geometry,
+            &ScrollbarStyle {
+                track: pl_theme::INPUT,
+                thumb: pl_theme::BORDER,
+                thin: false,
+            },
         );
         frame.hit_rect(ids::CHAT_HISTORY_SCROLL, track);
     }
@@ -240,16 +243,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, panel: RectI, measurer: &mut dy
 
 fn draw_search(frame: &mut Frame, state: &AppState, panel: RectI, measurer: &mut dyn TextMeasurer) {
     let search = search_rect(panel);
-    outlined_panel(frame, search, 6, pl_theme::INPUT, pl_theme::BORDER);
-    icons::draw(
-        frame,
-        Icon::Search,
-        search.x + 11,
-        search.y + (SEARCH_HEIGHT - 17) / 2,
-        17,
-        pl_theme::ICON,
-    );
-    draw_text_input(
+    outlined_text_input(
         frame,
         &state.chat_history.input,
         ids::CHAT_HISTORY_SEARCH_INPUT,
@@ -257,6 +251,14 @@ fn draw_search(frame: &mut Frame, state: &AppState, panel: RectI, measurer: &mut
         &search_style(),
         true,
         measurer,
+        Some(&OutlinedInputStyle {
+            radius: 6,
+            fill: pl_theme::INPUT,
+            border: Some(pl_theme::BORDER),
+            leading_offset: (11, (SEARCH_HEIGHT - 17) / 2),
+            leading_color: pl_theme::ICON,
+        }),
+        Some(&|frame, x, y, color| icons::draw(frame, Icon::Search, x, y, 17, color)),
     );
 }
 
@@ -308,19 +310,7 @@ fn draw_row(
 
 /// Truncate the title to the available width so it does not overlap the timestamp on the right.
 fn ellipsize(value: &str, max_width: f32) -> String {
-    if approx_text_width(value, pl_theme::FONT_META) <= max_width {
-        return value.to_owned();
-    }
-    let mut output = String::new();
-    for character in value.chars() {
-        output.push(character);
-        if approx_text_width(&output, pl_theme::FONT_META) + 10.0 > max_width {
-            output.pop();
-            output.push('…');
-            break;
-        }
-    }
-    output
+    ellipsize_text(value, max_width - 10.0, pl_theme::FONT_META)
 }
 
 /// Relative time description; future timestamps are shown as "just now".

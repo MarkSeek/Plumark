@@ -1,52 +1,41 @@
-//! Common drawing primitives: text, separators, icons, and scrollbars.
+//! Common drawing primitives: engine re-exports plus application-specific icon and layout helpers.
 //!
-//! Icons come from SVGs in `assets/icons` and are rasterized by the `icons` module before drawing.
+//! Generic drawing lives in `rr-widget::primitives`; icons come from SVGs in `assets/icons` and
+//! are rasterized by the `icons` module before drawing.
 
 use crate::icons::{self, Icon};
-use pl_core::{AppState, PANEL_INSET, SIDEBAR_X};
-use rr_core::{Color, RectI, WidgetId};
+use pl_core::{PANEL_INSET, SIDEBAR_X};
+use rr_core::{Color, RectI};
 use rr_frame::Frame;
+use rr_widget::MenuStyle;
 
-pub use pl_core::text_layout::{approx_text_width, wrap_text};
+pub use rr_widget::{
+    approx_text_width, approx_wrap_text as wrap_text, dot, ellipsize_text, ellipsize_text_measured,
+    hline, ink_baseline, outlined_panel, panel, rich_text, text, vline,
+};
 
-/// Draw a line of text at baseline_y.
-pub fn text(
-    frame: &mut Frame,
-    x: i32,
-    baseline_y: i32,
-    value: impl Into<String>,
-    font_size: f32,
-    color: Color,
-) {
-    frame.text(x, baseline_y, value, font_size, color, None);
-}
-
-/// Color a line of text segment by segment, returning the cumulative width.
-pub fn rich_text(
-    frame: &mut Frame,
-    x: i32,
-    baseline_y: i32,
-    segments: &[(&str, Color)],
-    font_size: f32,
-) -> i32 {
-    let mut advance = 0.0;
-    for (value, color) in segments {
-        text(
-            frame,
-            x + advance as i32,
-            baseline_y,
-            *value,
-            font_size,
-            *color,
-        );
-        advance += approx_text_width(value, font_size);
-    }
-    advance as i32
-}
-
-pub fn hline(frame: &mut Frame, x: i32, y: i32, width: i32, color: Color) {
-    if width > 0 {
-        frame.line(x, y, x + width, y, 1, color);
+/// Shared style of the application's standard popup menus, parameterized by row geometry.
+pub fn menu_style(item_height: i32, separator_height: i32, baseline_offset: i32) -> MenuStyle {
+    MenuStyle {
+        padding: 4,
+        item_height,
+        separator_height,
+        separator_inset: 6,
+        item_inset: 4,
+        item_radius: 4,
+        panel_radius: 6,
+        baseline_offset,
+        label_x: 9,
+        font_size: pl_theme::FONT_HINT,
+        fill: pl_theme::ELEVATED,
+        border: pl_theme::BORDER,
+        hover_fill: pl_theme::ACTIVE,
+        separator_color: pl_theme::BORDER,
+        trailing_right_padding: 18,
+        trailing_slack: 14,
+        leading_x: 8,
+        leading_y: (item_height - 14) / 2,
+        leading_size: 14,
     }
 }
 
@@ -72,34 +61,6 @@ pub fn sidebar_toggle_rect() -> RectI {
         TOOL_BUTTON_SIZE,
         TOOL_BUTTON_SIZE,
     )
-}
-
-pub fn vline(frame: &mut Frame, x: i32, y: i32, height: i32, color: Color) {
-    if height > 0 {
-        frame.line(x, y, x, y + height, 1, color);
-    }
-}
-
-pub fn panel(frame: &mut Frame, rect: RectI, color: Color, radius: i32) {
-    frame.round_rect(rect, radius, color);
-}
-
-/// Rounded panel with a 1px stroke: draw the outer frame first, then fill the inset area.
-pub fn outlined_panel(frame: &mut Frame, rect: RectI, radius: i32, fill: Color, stroke: Color) {
-    if rect.width < 2 || rect.height < 2 {
-        frame.round_rect(rect, radius, fill);
-        return;
-    }
-    frame.round_rect(rect, radius, stroke);
-    frame.round_rect(
-        RectI::new(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2),
-        (radius - 1).max(0),
-        fill,
-    );
-}
-
-pub fn dot(frame: &mut Frame, x: i32, y: i32, diameter: i32, color: Color) {
-    frame.round_rect(RectI::new(x, y, diameter, diameter), diameter / 2, color);
 }
 
 /// Magnifying glass icon.
@@ -156,13 +117,6 @@ pub fn plus_icon(frame: &mut Frame, x: i32, y: i32, color: Color) {
 pub const TOOL_BUTTON_SIZE: i32 = 26;
 pub const TOOL_ICON_SIZE: i32 = 16;
 
-/// Draw the hover background when the mouse is over a button; call this before drawing the icon.
-pub fn hover_background(frame: &mut Frame, rect: RectI, state: &AppState, id: WidgetId) {
-    if state.is_hovered(id) {
-        frame.round_rect(rect, pl_theme::RADIUS, pl_theme::HOVER);
-    }
-}
-
 /// Draw an icon without a background frame, centered in the button's hit region.
 pub fn tool_button(frame: &mut Frame, rect: RectI, icon: Icon, color: Color) {
     icons::draw_centered(
@@ -179,36 +133,6 @@ pub fn tool_button(frame: &mut Frame, rect: RectI, icon: Icon, color: Color) {
     );
 }
 
-/// Static scrollbar: track and thumb at the top.
-pub fn scrollbar(
-    frame: &mut Frame,
-    x: i32,
-    y: i32,
-    height: i32,
-    thumb_y: i32,
-    thumb_height: i32,
-    track: Color,
-    thumb: Color,
-) {
-    frame.rect(RectI::new(x, y, 4, height), track);
-    frame.round_rect(RectI::new(x - 1, thumb_y, 6, thumb_height), 3, thumb);
-}
-
-/// Thin scrollbar for lists where the scrollbar should be visually subdued, such as the MEMORY file tree.
-pub fn thin_scrollbar(
-    frame: &mut Frame,
-    x: i32,
-    y: i32,
-    height: i32,
-    thumb_y: i32,
-    thumb_height: i32,
-    track: Color,
-    thumb: Color,
-) {
-    frame.rect(RectI::new(x, y, 2, height), track);
-    frame.round_rect(RectI::new(x - 1, thumb_y, 3, thumb_height), 1, thumb);
-}
-
 /// Send icon.
 pub fn send_icon(frame: &mut Frame, x: i32, y: i32, color: Color) {
     icons::draw(frame, Icon::Send, x, y, 16, color);
@@ -222,11 +146,6 @@ pub fn chat_icon(frame: &mut Frame, x: i32, y: i32, color: Color) {
 /// Related/two-card icon.
 pub fn related_icon(frame: &mut Frame, x: i32, y: i32, color: Color) {
     icons::draw(frame, Icon::Related, x, y, 18, color);
-}
-
-/// Text insertion caret.
-pub fn caret(frame: &mut Frame, x: i32, top: i32, bottom: i32, color: Color) {
-    frame.line(x, top, x, bottom, 1, color);
 }
 
 #[cfg(test)]

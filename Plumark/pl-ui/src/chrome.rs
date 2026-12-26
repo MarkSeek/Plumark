@@ -4,10 +4,15 @@ use pl_core::{ids, AppState, TabTarget};
 use rr_core::{Color, RectI};
 use rr_frame::Frame;
 
+use rr_widget::{
+    draw_button, draw_menu, ellipsize_text, menu_height as widget_menu_height,
+    paint_hover_background, place_popup, ButtonStyle, MenuItem, MenuItemTrailing, PopupPlacement,
+};
+
 use crate::icons::{self, Icon};
 use crate::primitives::{
-    approx_text_width, hline, hover_background, outlined_panel, panel, sidebar_toggle_rect, text,
-    tool_button, top_bar_y, vline, TOOL_BUTTON_SIZE, TOOL_ICON_SIZE,
+    approx_text_width, panel, sidebar_toggle_rect, text, tool_button, top_bar_y, vline,
+    TOOL_BUTTON_SIZE, TOOL_ICON_SIZE,
 };
 
 /// The tab background pill and the top-bar mode button share a unified height, spacing, and minimum clickable width.
@@ -41,6 +46,7 @@ const DOTS_GAP: i32 = 4;
 /// Dimensions of the tab bar "more" menu.
 const TAB_MENU_WIDTH: i32 = 188;
 const TAB_MENU_ITEM_HEIGHT: i32 = 28;
+#[cfg(test)]
 const TAB_MENU_PADDING: i32 = 4;
 /// Dimensions and items of the tab context menu; order matches `ids::TAB_CONTEXT_MENU_ITEMS`.
 const TAB_CONTEXT_MENU_WIDTH: i32 = 168;
@@ -126,22 +132,33 @@ pub fn draw_window_controls(frame: &mut Frame, rect: RectI, state: &AppState, ma
     ];
     for (id, button_rect, icon) in controls {
         let hovered = state.is_hovered(id);
-        if hovered {
-            // Window buttons use the square hover frame of the system title bar, not the generic rounded button style.
-            let background = if id == ids::WINDOW_CLOSE {
-                pl_theme::WINDOW_CLOSE_HOVER
-            } else {
-                pl_theme::HOVER
-            };
-            frame.rect(button_rect, background);
-        }
-        let color = if hovered {
-            pl_theme::TEXT
+        // Window buttons use the square hover frame of the system title bar, not the generic rounded button style.
+        let background = if id == ids::WINDOW_CLOSE {
+            pl_theme::WINDOW_CLOSE_HOVER
         } else {
-            pl_theme::ICON
+            pl_theme::HOVER
         };
-        icons::draw_centered(frame, icon, button_rect, WINDOW_ICON_SIZE, color);
-        frame.hit_rect(id, button_rect);
+        let style = ButtonStyle {
+            radius: 0,
+            fill: Color::TRANSPARENT,
+            hover_fill: background,
+            pressed_fill: background,
+            text_color: pl_theme::ICON,
+            hover_text_color: pl_theme::TEXT,
+            pressed_text_color: pl_theme::TEXT,
+            font_size: pl_theme::FONT_META,
+        };
+        draw_button(
+            frame,
+            Some(id),
+            button_rect,
+            hovered,
+            false,
+            &style,
+            |frame, rect, color| {
+                icons::draw_centered(frame, icon, rect, WINDOW_ICON_SIZE, color);
+            },
+        );
     }
 }
 
@@ -265,46 +282,31 @@ fn tab_insert_x(metrics: &TabBarMetrics, insert_at: usize) -> Option<i32> {
 
 /// Truncate a tab title to the available width when it is too long.
 fn fit_tab_label(value: &str, max_width: f32) -> String {
-    if approx_text_width(value, pl_theme::FONT_TAB) <= max_width {
-        return value.to_owned();
-    }
-    let ellipsis = approx_text_width("…", pl_theme::FONT_TAB);
-    let mut fitted = String::new();
-    for character in value.chars() {
-        let candidate = format!("{fitted}{character}");
-        if approx_text_width(&candidate, pl_theme::FONT_TAB) + ellipsis > max_width {
-            break;
-        }
-        fitted = candidate;
-    }
-    fitted.push('…');
-    fitted
+    ellipsize_text(value, max_width, pl_theme::FONT_TAB)
+}
+
+fn menu_style() -> rr_widget::MenuStyle {
+    let mut style = crate::primitives::menu_style(
+        TAB_MENU_ITEM_HEIGHT,
+        7,
+        TAB_MENU_ITEM_HEIGHT / 2 + MENU_TEXT_BASELINE_OFFSET,
+    );
+    style.label_x = 10;
+    style
 }
 
 /// Overall height of the tab bar "more" menu.
 pub fn tab_menu_height(state: &AppState) -> i32 {
-    TAB_MENU_PADDING * 2 + TAB_MENU_ITEM_HEIGHT * state.tabs.len() as i32
+    widget_menu_height(&menu_style(), state.tabs.len(), 0)
 }
 
 /// Flip the popup menu left/up and clamp it within the canvas when it overflows the canvas edges.
 fn popup_rect(state: &AppState, anchor: (i32, i32), width: i32, height: i32) -> RectI {
-    let width = width.min(state.canvas_width());
-    let height = height.min(state.canvas_height());
-    let x = if anchor.0 + width <= state.canvas_width() {
-        anchor.0
-    } else {
-        anchor.0 - width
-    };
-    let y = if anchor.1 + height <= state.canvas_height() {
-        anchor.1
-    } else {
-        anchor.1 - height
-    };
-    RectI::new(
-        x.clamp(0, (state.canvas_width() - width).max(0)),
-        y.clamp(0, (state.canvas_height() - height).max(0)),
-        width,
-        height,
+    place_popup(
+        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
+        anchor,
+        (width, height),
+        PopupPlacement::FlipXY,
     )
 }
 
@@ -315,9 +317,11 @@ pub fn tab_menu_rect(state: &AppState, anchor: (i32, i32)) -> RectI {
 
 /// Overall height of the tab context menu.
 pub fn tab_context_menu_height() -> i32 {
-    TAB_MENU_PADDING * 2
-        + TAB_MENU_ITEM_HEIGHT * TAB_CONTEXT_MENU_LABELS.len() as i32
-        + 7 * TAB_CONTEXT_SEPARATORS_BEFORE.len() as i32
+    widget_menu_height(
+        &menu_style(),
+        TAB_CONTEXT_MENU_LABELS.len(),
+        TAB_CONTEXT_SEPARATORS_BEFORE.len(),
+    )
 }
 
 /// Flip the tab context menu left/up and clamp it within the canvas when it overflows the canvas edges.
@@ -352,78 +356,60 @@ pub fn tab_context_menu_is_enabled(state: &AppState, index: usize) -> bool {
 
 /// Draw the tab context menu and register a hit region for each item.
 pub fn draw_tab_context_menu(frame: &mut Frame, state: &AppState, rect: RectI) {
-    outlined_panel(frame, rect, 6, pl_theme::ELEVATED, pl_theme::BORDER);
-    let mut y = rect.y + TAB_MENU_PADDING;
-    for index in 0..TAB_CONTEXT_MENU_LABELS.len() {
-        if TAB_CONTEXT_SEPARATORS_BEFORE.contains(&index) {
-            hline(frame, rect.x + 6, y, rect.width - 12, pl_theme::BORDER);
-            y += 7;
-        }
-        let item_rect = RectI::new(rect.x + 4, y, rect.width - 8, TAB_MENU_ITEM_HEIGHT);
-        let id = ids::TAB_CONTEXT_MENU_ITEMS[index];
-        let enabled = tab_context_menu_is_enabled(state, index);
-        if enabled && state.is_hovered(id) {
-            frame.round_rect(item_rect, 4, pl_theme::ACTIVE);
-        }
-        text(
-            frame,
-            item_rect.x + 10,
-            item_rect.y + TAB_MENU_ITEM_HEIGHT / 2 + MENU_TEXT_BASELINE_OFFSET,
-            pl_i18n::tr(TAB_CONTEXT_MENU_LABELS[index]),
-            pl_theme::FONT_HINT,
-            if enabled {
-                pl_theme::TEXT
-            } else {
-                pl_theme::TEXT_MUTED
-            },
-        );
-        frame.hit_rect(id, item_rect);
-        y += TAB_MENU_ITEM_HEIGHT;
-    }
+    let items: Vec<MenuItem<'_>> = (0..TAB_CONTEXT_MENU_LABELS.len())
+        .map(|index| {
+            let id = ids::TAB_CONTEXT_MENU_ITEMS[index];
+            let enabled = tab_context_menu_is_enabled(state, index);
+            let mut item = MenuItem::plain(
+                id,
+                pl_i18n::tr(TAB_CONTEXT_MENU_LABELS[index]),
+                if enabled {
+                    pl_theme::TEXT
+                } else {
+                    pl_theme::TEXT_MUTED
+                },
+            );
+            item.row_highlight = enabled && state.is_hovered(id);
+            item.separator_before = TAB_CONTEXT_SEPARATORS_BEFORE.contains(&index);
+            item
+        })
+        .collect();
+    draw_menu(frame, rect, &items, &menu_style());
 }
 
 /// Draw the tab bar "more" menu: list all open tabs, including those squeezed out, and switch to a tab on click.
 pub fn draw_tab_menu(frame: &mut Frame, state: &AppState, rect: RectI) {
-    outlined_panel(frame, rect, 6, pl_theme::ELEVATED, pl_theme::BORDER);
-    let current = approx_text_width(&pl_i18n::tr("Current"), pl_theme::FONT_META) as i32;
-    for index in 0..state.tabs.len() {
-        let item_rect = RectI::new(
-            rect.x + 4,
-            rect.y + TAB_MENU_PADDING + index as i32 * TAB_MENU_ITEM_HEIGHT,
-            rect.width - 8,
-            TAB_MENU_ITEM_HEIGHT,
-        );
-        let id = ids::tab_menu(index);
-        let active = index == state.active_tab;
-        if active || state.is_hovered(id) {
-            frame.round_rect(item_rect, 4, pl_theme::ACTIVE);
-        }
-        let baseline = item_rect.y + TAB_MENU_ITEM_HEIGHT - 7;
-        let label_width = (item_rect.width - 18 - current - 8).max(0) as f32;
-        text(
-            frame,
-            item_rect.x + 10,
-            baseline,
-            &fit_tab_label(tab_title(state, index), label_width),
-            pl_theme::FONT_HINT,
-            if active {
-                pl_theme::ACCENT
-            } else {
-                pl_theme::TEXT
-            },
-        );
-        if active {
-            text(
-                frame,
-                item_rect.right() - 10 - current,
-                baseline,
-                pl_i18n::tr("Current"),
-                pl_theme::FONT_META,
-                pl_theme::TEXT_MUTED,
-            );
-        }
-        frame.hit_rect(id, item_rect);
-    }
+    let mut style = menu_style();
+    style.baseline_offset = TAB_MENU_ITEM_HEIGHT - 7;
+    let current = pl_i18n::tr("Current");
+    let current_width = approx_text_width(&current, pl_theme::FONT_META) as i32;
+    let items: Vec<MenuItem<'_>> = (0..state.tabs.len())
+        .map(|index| {
+            let id = ids::tab_menu(index);
+            let active = index == state.active_tab;
+            let item_width = rect.width - 8;
+            let label_width = (item_width - 18 - current_width - 8).max(0) as f32;
+            MenuItem {
+                id,
+                label: fit_tab_label(tab_title(state, index), label_width),
+                label_color: if active {
+                    pl_theme::ACCENT
+                } else {
+                    pl_theme::TEXT
+                },
+                row_highlight: active || state.is_hovered(id),
+                separator_before: false,
+                trailing: active.then_some(MenuItemTrailing {
+                    text: &current,
+                    font_size: pl_theme::FONT_META,
+                    color: pl_theme::TEXT_MUTED,
+                    right_offset: Some(10 + current_width),
+                }),
+                leading: None,
+            }
+        })
+        .collect();
+    draw_menu(frame, rect, &items, &style);
 }
 
 /// Draw the tab bar at the top of the middle document area; `window_controls` indicates that space for window buttons must be reserved here when the right panel is collapsed.
@@ -439,7 +425,13 @@ pub fn draw_tab_bar(frame: &mut Frame, rect: RectI, state: &AppState, window_con
         None
     };
     if let Some(toggle_rect) = sidebar_toggle {
-        hover_background(frame, toggle_rect, state, ids::SIDEBAR_TOGGLE);
+        paint_hover_background(
+            frame,
+            toggle_rect,
+            state.is_hovered(ids::SIDEBAR_TOGGLE),
+            pl_theme::RADIUS,
+            pl_theme::HOVER,
+        );
         tool_button(frame, toggle_rect, Icon::SidebarExpand, pl_theme::ICON);
         frame.hit_rect(ids::SIDEBAR_TOGGLE, toggle_rect);
     }
@@ -469,7 +461,13 @@ pub fn draw_tab_bar(frame: &mut Frame, rect: RectI, state: &AppState, window_con
                 );
             }
         }
-        hover_background(frame, tab_rect, state, ids::tab(index));
+        paint_hover_background(
+            frame,
+            tab_rect,
+            state.is_hovered(ids::tab(index)),
+            pl_theme::RADIUS,
+            pl_theme::HOVER,
+        );
         if active {
             panel(
                 frame,
@@ -536,7 +534,13 @@ pub fn draw_tab_bar(frame: &mut Frame, rect: RectI, state: &AppState, window_con
                 16,
                 18,
             );
-            hover_background(frame, close_rect, state, ids::tab_close(index));
+            paint_hover_background(
+                frame,
+                close_rect,
+                state.is_hovered(ids::tab_close(index)),
+                pl_theme::RADIUS,
+                pl_theme::HOVER,
+            );
             icons::draw_centered(
                 frame,
                 Icon::TabClose,
@@ -565,7 +569,13 @@ pub fn draw_tab_bar(frame: &mut Frame, rect: RectI, state: &AppState, window_con
     let dots_x = tab_x + DOTS_GAP;
     if dots_x + DOTS_WIDTH <= tabs_limit {
         let more_rect = RectI::new(dots_x - 4, tab_y + (TAB_HEIGHT - 20) / 2, DOTS_WIDTH, 20);
-        hover_background(frame, more_rect, state, ids::TAB_MORE);
+        paint_hover_background(
+            frame,
+            more_rect,
+            state.is_hovered(ids::TAB_MORE),
+            pl_theme::RADIUS,
+            pl_theme::HOVER,
+        );
         icons::draw_centered(frame, Icon::More, more_rect, 16, pl_theme::ICON);
         frame.hit_rect(ids::TAB_MORE, more_rect);
     }
@@ -576,7 +586,13 @@ pub fn draw_tab_bar(frame: &mut Frame, rect: RectI, state: &AppState, window_con
         pl_theme::ELEVATED,
         pl_theme::RADIUS,
     );
-    hover_background(frame, mode_toggle_rect, state, ids::MODE_TOGGLE);
+    paint_hover_background(
+        frame,
+        mode_toggle_rect,
+        state.is_hovered(ids::MODE_TOGGLE),
+        pl_theme::RADIUS,
+        pl_theme::HOVER,
+    );
     text(
         frame,
         mode_toggle_rect.x + 7,
@@ -592,7 +608,13 @@ pub fn draw_tab_bar(frame: &mut Frame, rect: RectI, state: &AppState, window_con
     } else {
         Icon::RightSidebarCollapse
     };
-    hover_background(frame, chat_toggle_rect, state, ids::CHAT_TOGGLE);
+    paint_hover_background(
+        frame,
+        chat_toggle_rect,
+        state.is_hovered(ids::CHAT_TOGGLE),
+        pl_theme::RADIUS,
+        pl_theme::HOVER,
+    );
     tool_button(frame, chat_toggle_rect, chat_toggle_icon, pl_theme::ICON);
     frame.hit_rect(ids::CHAT_TOGGLE, chat_toggle_rect);
 }

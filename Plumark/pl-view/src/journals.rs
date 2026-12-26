@@ -7,10 +7,11 @@ use std::rc::Rc;
 
 use pl_core::{ids, scrollbar_geometry, AppState};
 use pl_markdown::MarkdownCache;
-use pl_ui::primitives::{approx_text_width, hline, scrollbar, text};
+use pl_ui::primitives::{approx_text_width, hline, text};
 use rr_core::RectI;
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
+use rr_widget::{draw_scrollbar, ScrollbarStyle};
 
 use crate::wysiwyg::{self, LayoutCache};
 
@@ -276,15 +277,15 @@ pub fn draw(
     let max = max_scroll(layout, rect);
     if max > 0 {
         let geometry = scrollbar_geometry(rect.y, rect.height, layout.content_height, scroll_y);
-        scrollbar(
+        draw_scrollbar(
             frame,
             rect.right() - SCROLLBAR_WIDTH / 2,
-            geometry.track_top,
-            geometry.track_height,
-            geometry.thumb_y,
-            geometry.thumb_height,
-            pl_theme::BORDER,
-            pl_theme::TEXT_FAINT,
+            geometry,
+            &ScrollbarStyle {
+                track: pl_theme::BORDER,
+                thumb: pl_theme::TEXT_FAINT,
+                thin: false,
+            },
         );
     }
 }

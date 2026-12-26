@@ -6,8 +6,9 @@ use crate::icons::{self, Icon};
 use crate::primitives::{approx_text_width, outlined_panel, text, vline};
 use pl_core::ids;
 use pl_core::{AppState, TextTarget};
-use rr_core::RectI;
+use rr_core::{Color, RectI};
 use rr_frame::Frame;
+use rr_widget::{centered_text_x, draw_button, ink_baseline, ButtonStyle};
 
 const BUTTON_SIZE: i32 = 30;
 const BUTTON_GAP: i32 = 3;
@@ -60,17 +61,6 @@ pub fn markdown_markers(index: usize) -> Option<(&'static str, &'static str, &'s
     }
 }
 
-fn centered_text_x(button: RectI, value: &str, font_size: f32) -> i32 {
-    let width = approx_text_width(value, font_size) as i32;
-    button.x + (button.width - width) / 2
-}
-
-/// Text is drawn using a baseline; place the visible glyph center at the button center according to the font size.
-fn centered_baseline(button: RectI, font_size: f32) -> i32 {
-    let center = button.y + button.height / 2;
-    center + (font_size * 0.36).round() as i32
-}
-
 /// Draw the floating toolbar and register button hit regions.
 pub fn draw(frame: &mut Frame, state: &AppState, rect: RectI, target: TextTarget) {
     if matches!(target, TextTarget::Chat | TextTarget::ChatMessage(_)) {
@@ -86,43 +76,77 @@ pub fn draw(frame: &mut Frame, state: &AppState, rect: RectI, target: TextTarget
     let buttons = button_rects(rect);
     for (index, button) in buttons.iter().enumerate() {
         let id = ids::SELECTION_TOOL_ITEMS[index];
-        let hovered = state.is_hovered(id);
-        if hovered {
-            frame.round_rect(*button, 5, pl_theme::ACTIVE);
-        }
-        let color = if hovered {
-            pl_theme::TEXT
-        } else {
-            pl_theme::TEXT_SECONDARY
+        let style = ButtonStyle {
+            radius: 5,
+            fill: Color::TRANSPARENT,
+            hover_fill: pl_theme::ACTIVE,
+            pressed_fill: pl_theme::ACTIVE,
+            text_color: pl_theme::TEXT_SECONDARY,
+            hover_text_color: pl_theme::TEXT,
+            pressed_text_color: pl_theme::TEXT,
+            font_size: pl_theme::FONT_HINT,
         };
-        match index {
-            0 => {
-                let x = centered_text_x(*button, "B", pl_theme::FONT_HINT);
-                let baseline = centered_baseline(*button, pl_theme::FONT_HINT);
-                text(frame, x, baseline, "B", pl_theme::FONT_HINT, color);
-            }
-            1 => {
-                let x = centered_text_x(*button, "I", pl_theme::FONT_HINT);
-                let baseline = centered_baseline(*button, pl_theme::FONT_HINT);
-                text(frame, x, baseline, "I", pl_theme::FONT_HINT, color);
-            }
-            2 => {
-                let x = centered_text_x(*button, "S", pl_theme::FONT_HINT);
-                let baseline = centered_baseline(*button, pl_theme::FONT_HINT);
-                text(frame, x, baseline, "S", pl_theme::FONT_HINT, color);
-                let width = approx_text_width("S", pl_theme::FONT_HINT).round() as i32;
-                let strike_y = button.y + button.height / 2;
-                frame.line(x - 1, strike_y, x + width + 1, strike_y, 1, color);
-            }
-            3 => {
-                let x = centered_text_x(*button, "</>", pl_theme::FONT_META);
-                let baseline = centered_baseline(*button, pl_theme::FONT_META);
-                text(frame, x, baseline, "</>", pl_theme::FONT_META, color);
-            }
-            4 => icons::draw_centered(frame, Icon::Link, *button, LINK_ICON_SIZE, color),
-            _ => {}
-        }
-        frame.hit_rect(id, *button);
+        draw_button(
+            frame,
+            Some(id),
+            *button,
+            state.is_hovered(id),
+            false,
+            &style,
+            |frame, button, color| {
+                let center = button.y + button.height / 2;
+                match index {
+                    0 => {
+                        let x = centered_text_x(button.x, button.width, "B", pl_theme::FONT_HINT);
+                        text(
+                            frame,
+                            x,
+                            ink_baseline(center, pl_theme::FONT_HINT),
+                            "B",
+                            pl_theme::FONT_HINT,
+                            color,
+                        );
+                    }
+                    1 => {
+                        let x = centered_text_x(button.x, button.width, "I", pl_theme::FONT_HINT);
+                        text(
+                            frame,
+                            x,
+                            ink_baseline(center, pl_theme::FONT_HINT),
+                            "I",
+                            pl_theme::FONT_HINT,
+                            color,
+                        );
+                    }
+                    2 => {
+                        let x = centered_text_x(button.x, button.width, "S", pl_theme::FONT_HINT);
+                        text(
+                            frame,
+                            x,
+                            ink_baseline(center, pl_theme::FONT_HINT),
+                            "S",
+                            pl_theme::FONT_HINT,
+                            color,
+                        );
+                        let width = approx_text_width("S", pl_theme::FONT_HINT).round() as i32;
+                        frame.line(x - 1, center, x + width + 1, center, 1, color);
+                    }
+                    3 => {
+                        let x = centered_text_x(button.x, button.width, "</>", pl_theme::FONT_META);
+                        text(
+                            frame,
+                            x,
+                            ink_baseline(center, pl_theme::FONT_META),
+                            "</>",
+                            pl_theme::FONT_META,
+                            color,
+                        );
+                    }
+                    4 => icons::draw_centered(frame, Icon::Link, button, LINK_ICON_SIZE, color),
+                    _ => {}
+                }
+            },
+        );
     }
 }
 
@@ -149,7 +173,7 @@ mod tests {
     fn label_baselines_center_glyphs_in_button() {
         let button = button_rects(RectI::new(10, 20, TOOLBAR_WIDTH, TOOLBAR_HEIGHT))[0];
         for font_size in [pl_theme::FONT_META, pl_theme::FONT_HINT] {
-            let baseline = centered_baseline(button, font_size);
+            let baseline = ink_baseline(button.y + button.height / 2, font_size);
             let visual_center = baseline - (font_size * 0.36).round() as i32;
             assert_eq!(visual_center, button.y + button.height / 2);
         }

@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Exact deep indigo to vibrant violet gradient matched to reference image -->
+    <linearGradient id="bgGrad" x1="15%" y1="10%" x2="88%" y2="92%">
+      <stop offset="0%" stop-color="#201948" />
+      <stop offset="45%" stop-color="#37247E" />
+      <stop offset="78%" stop-color="#5328B8" />
+      <stop offset="100%" stop-color="#6B2FE3" />
+    </linearGradient>
+
+    <!-- Top-left deep shadow vignette -->
+    <radialGradient id="topLeftVignette" cx="18%" cy="18%" r="65%">
+      <stop offset="0%" stop-color="#181238" stop-opacity="0.55" />
+      <stop offset="70%" stop-color="#2B1E66" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Bottom-right bright violet glow -->
+    <radialGradient id="bottomRightLight" cx="84%" cy="86%" r="62%">
+      <stop offset="0%" stop-color="#7635F0" stop-opacity="0.55" />
+      <stop offset="100%" stop-color="#5328B8" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Outer translucent glass casing (subtle cool mint-cyan tint at upper-left, soft lavender-white elsewhere) -->
+    <linearGradient id="tubeOuterGrad" x1="25%" y1="20%" x2="80%" y2="85%">
+      <stop offset="0%" stop-color="#DDF8FA" stop-opacity="0.92" />
+      <stop offset="45%" stop-color="#F6F4FF" stop-opacity="0.90" />
+      <stop offset="100%" stop-color="#E4DCFF" stop-opacity="0.88" />
+    </linearGradient>
+
+    <!-- Mid-layer frosted translucent glass body -->
+    <linearGradient id="tubeMidGrad" x1="20%" y1="20%" x2="85%" y2="85%">
+      <stop offset="0%" stop-color="#ECFEFF" stop-opacity="0.72" />
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.68" />
+      <stop offset="100%" stop-color="#EFEAFF" stop-opacity="0.64" />
+    </linearGradient>
+
+    <!-- Inner bright specular core -->
+    <linearGradient id="tubeCoreGrad" x1="25%" y1="15%" x2="80%" y2="85%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95" />
+      <stop offset="60%" stop-color="#FAF7FF" stop-opacity="0.86" />
+      <stop offset="100%" stop-color="#EDE4FF" stop-opacity="0.78" />
+    </linearGradient>
+
+    <!-- Subtle top/edge glass bevel rim -->
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.32" />
+      <stop offset="50%" stop-color="#C4B5FD" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.22" />
+    </linearGradient>
+
+    <!-- Rounded square icon clip path (rx=192 matched to reference corner radius) -->
+    <clipPath id="iconClip">
+      <rect x="64" y="64" width="896" height="896" rx="192" ry="192" />
+    </clipPath>
+
+    <!-- Localized clip path strictly around the bottom-left straight crossing (293.5, 704.5) -->
+    <clipPath id="crossingClip">
+      <rect x="240" y="655" width="107" height="99" />
+    </clipPath>
+
+    <!-- Soft ambient glow around the glass tube -->
+    <filter id="ambientGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="18" result="blur" />
+      <feComposite in="SourceGraphic" in2="blur" operator="over" />
+    </filter>
+
+    <!-- Subtle drop shadow strictly at the vertical-over-horizontal intersection -->
+    <filter id="crossingShadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="0" stdDeviation="5" flood-color="#18113A" flood-opacity="0.42" />
+    </filter>
+  </defs>
+
+  <g clip-path="url(#iconClip)">
+    <!-- Base Rounded Square Background -->
+    <rect x="64" y="64" width="896" height="896" rx="192" ry="192" fill="url(#bgGrad)" />
+    <rect x="64" y="64" width="896" height="896" rx="192" ry="192" fill="url(#topLeftVignette)" />
+    <rect x="64" y="64" width="896" height="896" rx="192" ry="192" fill="url(#bottomRightLight)" />
+
+    <!-- Subtle inner border highlight -->
+    <rect x="66.5" y="66.5" width="891" height="891" rx="189.5" ry="189.5" fill="none" stroke="url(#rimGrad)" stroke-width="5" />
+
+    <!-- Soft outer ambient glow behind the continuous 'p' glass tube -->
+    <path d="M 293.5 960 L 293.5 575.0 C 293.5 385.0, 398.0 282.5, 545.3 282.5 C 668.0 282.5, 739.3 346.0, 739.3 444.6 C 739.3 592.0, 632.0 704.5, 446.0 704.5 L 64 704.5"
+          fill="none"
+          stroke="#A78BFA"
+          stroke-width="72"
+          stroke-linecap="butt"
+          stroke-linejoin="round"
+          opacity="0.32"
+          filter="url(#ambientGlow)" />
+
+    <!-- SINGLE UNBROKEN CONTINUOUS PATH: Pixel-matched coordinates & uniform 58.5px width -->
+    <!-- Layer 1: Outer glass casing -->
+    <path d="M 293.5 960 L 293.5 575.0 C 293.5 385.0, 398.0 282.5, 545.3 282.5 C 668.0 282.5, 739.3 346.0, 739.3 444.6 C 739.3 592.0, 632.0 704.5, 446.0 704.5 L 64 704.5"
+          fill="none"
+          stroke="url(#tubeOuterGrad)"
+          stroke-width="58.5"
+          stroke-linecap="butt"
+          stroke-linejoin="round" />
+
+    <!-- Layer 2: Mid frosted translucent wall -->
+    <path d="M 293.5 960 L 293.5 575.0 C 293.5 385.0, 398.0 282.5, 545.3 282.5 C 668.0 282.5, 739.3 346.0, 739.3 444.6 C 739.3 592.0, 632.0 704.5, 446.0 704.5 L 64 704.5"
+          fill="none"
+          stroke="url(#tubeMidGrad)"
+          stroke-width="41"
+          stroke-linecap="butt"
+          stroke-linejoin="round" />
+
+    <!-- Layer 3: Inner bright specular ridge -->
+    <path d="M 293.5 960 L 293.5 575.0 C 293.5 385.0, 398.0 282.5, 545.3 282.5 C 668.0 282.5, 739.3 346.0, 739.3 444.6 C 739.3 592.0, 632.0 704.5, 446.0 704.5 L 64 704.5"
+          fill="none"
+          stroke="url(#tubeCoreGrad)"
+          stroke-width="17"
+          stroke-linecap="butt"
+          stroke-linejoin="round" />
+
+    <!-- LOCALIZED CROSSING OVERLAY: Clipped strictly to the straight intersection at (293.5, 704.5) -->
+    <g clip-path="url(#crossingClip)">
+      <g filter="url(#crossingShadow)">
+        <line x1="293.5" y1="640" x2="293.5" y2="770" stroke="url(#tubeOuterGrad)" stroke-width="58.5" />
+      </g>
+      <line x1="293.5" y1="640" x2="293.5" y2="770" stroke="url(#tubeMidGrad)" stroke-width="41" />
+      <line x1="293.5" y1="640" x2="293.5" y2="770" stroke="url(#tubeCoreGrad)" stroke-width="17" />
+    </g>
+  </g>
+</svg>

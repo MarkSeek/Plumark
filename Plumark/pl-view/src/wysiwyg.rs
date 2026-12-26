@@ -16,6 +16,9 @@ use rr_core::{Color, RectI};
 use rr_frame::Frame;
 use rr_image::RgbaImage;
 use rr_text::TextMeasurer;
+use rr_widget::{
+    caret_bounds, caret_with_ime, paint_highlight_spans, HighlightRange, HighlightSpan,
+};
 
 /// Visual kind of a block, used when drawing backgrounds and borders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,12 +91,8 @@ struct CaretBounds {
 
 impl CaretBounds {
     fn new(font_size: f32) -> Self {
-        let ascent = (font_size * 0.92).round().max(1.0) as i32;
-        let descent = (font_size * 0.16).round().max(1.0) as i32;
-        Self {
-            top: -ascent,
-            bottom: descent,
-        }
+        let (top, bottom) = caret_bounds(font_size, 0.92, 0.16);
+        Self { top, bottom }
     }
 
     fn height(self) -> i32 {
@@ -1857,38 +1856,31 @@ fn highlight_ranges(
         if span.text.is_empty() {
             continue;
         }
-        for character in &span.chars {
-            if character.width <= 0.0 || character.source.start >= character.source.end {
-                continue;
-            }
-            for &(start, end) in ranges {
-                let from = character.source.start.max(start);
-                let to = character.source.end.min(end);
-                if from >= to {
-                    continue;
-                }
-                let char_len = (character.source.end - character.source.start) as f32;
-                let char_x = span.x + character.x.round() as i32;
-                let char_end = span.x + (character.x + character.width).round() as i32;
-                let x1 = char_x
-                    + (((from - character.source.start) as f32 / char_len)
-                        * (char_end - char_x) as f32)
-                        .round() as i32;
-                let x2 = char_x
-                    + (((to - character.source.start) as f32 / char_len)
-                        * (char_end - char_x) as f32)
-                        .round() as i32;
-                frame.rect(
-                    RectI::new(
-                        x1,
-                        baseline + bounds.top - pl_theme::SELECTION_PADDING_Y,
-                        (x2 - x1).max(1),
-                        bounds.height() + pl_theme::SELECTION_PADDING_Y * 2,
-                    ),
-                    color,
-                );
-            }
-        }
+        let hl_ranges: Vec<HighlightRange> = ranges
+            .iter()
+            .map(|&(start, end)| HighlightRange { start, end, color })
+            .collect();
+        let hl_spans: Vec<HighlightSpan> = span
+            .chars
+            .iter()
+            .filter(|character| {
+                character.width > 0.0 && character.source.start < character.source.end
+            })
+            .map(|character| HighlightSpan {
+                x: span.x as f32 + character.x,
+                width: character.width,
+                start: character.source.start,
+                end: character.source.end,
+            })
+            .collect();
+        paint_highlight_spans(
+            frame,
+            &hl_spans,
+            &hl_ranges,
+            baseline + bounds.top - pl_theme::SELECTION_PADDING_Y,
+            bounds.height() + pl_theme::SELECTION_PADDING_Y * 2,
+            0.0,
+        );
     }
 }
 
@@ -2208,15 +2200,14 @@ pub fn draw(
             }
             let bounds = CaretBounds::new(point.font_size);
             let caret_top = baseline + bounds.top;
-            frame.line(
+            caret_with_ime(
+                frame,
                 point.x,
                 caret_top,
-                point.x,
                 baseline + bounds.bottom,
-                1,
+                bounds.height(),
                 pl_theme::CURSOR,
             );
-            frame.set_ime_cursor(RectI::new(point.x, caret_top, 1, bounds.height()));
         }
     }
 }

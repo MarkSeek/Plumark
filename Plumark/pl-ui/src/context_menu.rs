@@ -2,10 +2,11 @@
 //!
 //! The menu is drawn in logical pixel coordinates, with hit regions registered last to ensure it sits above all panels.
 
-use crate::primitives::{approx_text_width, hline, outlined_panel, text};
+use crate::primitives::menu_style;
 use pl_core::{ids, AppState, TextTarget};
 use rr_core::RectI;
 use rr_frame::Frame;
+use rr_widget::{draw_menu, menu_height as widget_menu_height, MenuItem, MenuItemTrailing};
 
 /// Menu width and single-row height.
 pub const MENU_WIDTH: i32 = 188;
@@ -32,15 +33,17 @@ pub const SHORTCUTS: [&str; 10] = [
 const SEPARATORS_BEFORE: [usize; 3] = [2, 5, 7];
 /// The visible center of FONT_HINT glyphs is about 5px above the baseline; compensate accordingly to align with the center of the hover background.
 const MENU_TEXT_BASELINE_OFFSET: i32 = 5;
-/// Distance between the shortcut hint and the right edge of the menu item, plus a safety margin for the estimated text width.
-const SHORTCUT_RIGHT_PADDING: i32 = 18;
-const SHORTCUT_WIDTH_SLACK: i32 = 14;
-
 /// Overall menu height, used for edge flipping.
 pub fn menu_height() -> i32 {
-    MENU_PADDING * 2
-        + ITEM_HEIGHT * LABELS.len() as i32
-        + SEPARATOR_HEIGHT * SEPARATORS_BEFORE.len() as i32
+    widget_menu_height(&style(), LABELS.len(), SEPARATORS_BEFORE.len())
+}
+
+fn style() -> rr_widget::MenuStyle {
+    menu_style(
+        ITEM_HEIGHT,
+        SEPARATOR_HEIGHT,
+        ITEM_HEIGHT / 2 + MENU_TEXT_BASELINE_OFFSET,
+    )
 }
 
 /// Whether the current input has a non-empty selection.
@@ -68,60 +71,44 @@ pub fn is_enabled(state: &AppState, target: TextTarget, index: usize) -> bool {
 }
 
 /// Item text baseline: place the visible glyph center at the vertical center of the hover background.
+#[cfg(test)]
 fn item_baseline(item_y: i32) -> i32 {
-    item_y + ITEM_HEIGHT / 2 + MENU_TEXT_BASELINE_OFFSET
-}
-
-/// Right-aligned shortcut position: estimated width plus a safety margin, ensuring it stays within the hover background and away from the menu's right edge.
-fn shortcut_x(item_right: i32, shortcut: &str) -> i32 {
-    let width = approx_text_width(shortcut, pl_theme::FONT_META).ceil() as i32;
-    item_right - SHORTCUT_RIGHT_PADDING - width - SHORTCUT_WIDTH_SLACK
+    rr_widget::menu_item_baseline(item_y, &style())
 }
 
 /// Draw the popup menu in logical pixel coordinates and register a hit region for each item.
 pub fn draw_context_menu(frame: &mut Frame, state: &AppState, rect: RectI, target: TextTarget) {
-    outlined_panel(frame, rect, 6, pl_theme::ELEVATED, pl_theme::BORDER);
-    let mut y = rect.y + MENU_PADDING;
-    for index in 0..LABELS.len() {
-        if SEPARATORS_BEFORE.contains(&index) {
-            hline(frame, rect.x + 6, y, rect.width - 12, pl_theme::BORDER);
-            y += SEPARATOR_HEIGHT;
-        }
-        let item_rect = RectI::new(rect.x + 4, y, rect.width - 8, ITEM_HEIGHT);
-        let id = ids::CONTEXT_MENU_ITEMS[index];
-        let enabled = is_enabled(state, target, index);
-        if enabled && state.is_hovered(id) {
-            frame.round_rect(item_rect, 4, pl_theme::ACTIVE);
-        }
-        let baseline = item_baseline(item_rect.y);
-        text(
-            frame,
-            item_rect.x + 9,
-            baseline,
-            pl_i18n::tr(LABELS[index]),
-            pl_theme::FONT_HINT,
-            if enabled {
-                pl_theme::TEXT
-            } else {
-                pl_theme::TEXT_MUTED
-            },
-        );
-        text(
-            frame,
-            shortcut_x(item_rect.right(), SHORTCUTS[index]),
-            baseline,
-            SHORTCUTS[index],
-            pl_theme::FONT_META,
-            pl_theme::TEXT_MUTED,
-        );
-        frame.hit_rect(id, item_rect);
-        y += ITEM_HEIGHT;
-    }
+    let items: Vec<MenuItem<'_>> = (0..LABELS.len())
+        .map(|index| {
+            let id = ids::CONTEXT_MENU_ITEMS[index];
+            let enabled = is_enabled(state, target, index);
+            MenuItem {
+                id,
+                label: pl_i18n::tr(LABELS[index]),
+                label_color: if enabled {
+                    pl_theme::TEXT
+                } else {
+                    pl_theme::TEXT_MUTED
+                },
+                row_highlight: enabled && state.is_hovered(id),
+                separator_before: SEPARATORS_BEFORE.contains(&index),
+                trailing: Some(MenuItemTrailing {
+                    text: SHORTCUTS[index],
+                    font_size: pl_theme::FONT_META,
+                    color: pl_theme::TEXT_MUTED,
+                    right_offset: None,
+                }),
+                leading: None,
+            }
+        })
+        .collect();
+    draw_menu(frame, rect, &items, &style());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::primitives::approx_text_width;
 
     #[test]
     fn menu_height_matches_item_layout() {
@@ -143,13 +130,17 @@ mod tests {
     #[test]
     fn shortcut_hints_stay_inside_hover_item_with_right_margin() {
         let item_rect = RectI::new(0, 0, MENU_WIDTH - 8, ITEM_HEIGHT);
+        let style = style();
         for shortcut in SHORTCUTS.iter().copied().filter(|value| !value.is_empty()) {
-            let x = shortcut_x(item_rect.right(), shortcut);
             let estimated_width = approx_text_width(shortcut, pl_theme::FONT_META).ceil() as i32;
+            let x = item_rect.right()
+                - style.trailing_right_padding
+                - estimated_width
+                - style.trailing_slack;
             assert!(x >= item_rect.x);
             assert!(
-                x + estimated_width + SHORTCUT_WIDTH_SLACK
-                    <= item_rect.right() - SHORTCUT_RIGHT_PADDING
+                x + estimated_width + style.trailing_slack
+                    <= item_rect.right() - style.trailing_right_padding
             );
         }
     }

@@ -10,8 +10,11 @@ use pl_highlight::source_line_colors;
 use rr_core::{Color, RectI};
 use rr_frame::Frame;
 
-use pl_ui::primitives::{caret, scrollbar, text};
+use pl_ui::primitives::text;
 use rr_text::TextMeasurer;
+use rr_widget::{
+    caret_with_ime, draw_scrollbar, paint_line_highlights, HighlightRange, ScrollbarStyle,
+};
 
 /// A visual line produced by wrapping a source line, recording its byte range within the line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,72 +359,56 @@ pub fn draw_source(
         }
 
         // Draw search-hit backgrounds first; the selection drawn afterwards covers the current hit to highlight the jump target.
-        for &(match_start, match_end) in &search_matches {
-            let seg_start = line_offset + visual.start;
-            let seg_end = line_offset + visual.end;
-            if match_end <= seg_start || match_start >= seg_end {
-                continue;
-            }
-            let from = (match_start.max(seg_start) - seg_start).min(segment.len());
-            let to = (match_end.min(seg_end) - seg_start).min(segment.len());
-            if from >= to {
-                continue;
-            }
-            let x1 = layout.prefix_width(visual_index, visual.start + from);
-            let x2 = layout.prefix_width(visual_index, visual.start + to);
-            frame.rect(
-                RectI::new(
-                    text_x + x1 as i32,
-                    baseline - SOURCE_ASCENT - pl_theme::SELECTION_PADDING_Y,
-                    (x2 - x1).max(1.0) as i32,
-                    SOURCE_ASCENT + SOURCE_DESCENT + pl_theme::SELECTION_PADDING_Y * 2,
-                ),
-                pl_theme::SEARCH_HIGHLIGHT,
-            );
-        }
-
+        let seg_start = line_offset + visual.start;
+        let seg_end = line_offset + visual.end;
+        let mut ranges: Vec<HighlightRange> = search_matches
+            .iter()
+            .map(|&(start, end)| HighlightRange {
+                start,
+                end,
+                color: pl_theme::SEARCH_HIGHLIGHT,
+            })
+            .collect();
         if let Some((start, end)) = selection {
-            let seg_start = line_offset + visual.start;
-            let seg_end = line_offset + visual.end;
-            let (x1, width) = if segment.is_empty() {
-                // Empty lines have no glyph width, but a visible selection block must still be drawn for the adjacent newline bytes.
-                let (line_start, line_end) = if visual.line + 1 < state.lines.len() {
-                    (line_offset, line_offset + 1)
-                } else if line_offset > 0 {
-                    (line_offset - 1, line_offset)
-                } else {
-                    (line_offset, line_offset)
-                };
-                if end > line_start && start < line_end {
-                    (0.0, blank_selection_width)
-                } else {
-                    (0.0, 0.0)
-                }
-            } else if end > seg_start && start < seg_end {
-                let from = (start.max(seg_start) - seg_start).min(segment.len());
-                let to = (end.min(seg_end) - seg_start).min(segment.len());
-                if from < to {
-                    let from_x = layout.prefix_width(visual_index, visual.start + from);
-                    let to_x = layout.prefix_width(visual_index, visual.start + to);
-                    (from_x, (to_x - from_x).max(1.0))
-                } else {
-                    (0.0, 0.0)
-                }
-            } else {
-                (0.0, 0.0)
-            };
-            if width > 0.0 {
-                frame.rect(
-                    RectI::new(
-                        text_x + x1 as i32,
-                        baseline - SOURCE_ASCENT - pl_theme::SELECTION_PADDING_Y,
-                        width as i32,
-                        SOURCE_ASCENT + SOURCE_DESCENT + pl_theme::SELECTION_PADDING_Y * 2,
-                    ),
-                    pl_theme::SELECTION_DIM,
-                );
-            }
+            ranges.push(HighlightRange {
+                start,
+                end,
+                color: pl_theme::SELECTION_DIM,
+            });
         }
+        let (hl_start, hl_end) = if segment.is_empty() {
+            // Empty lines have no glyph width, but a visible selection block must still be drawn for the adjacent newline bytes.
+            if visual.line + 1 < state.lines.len() {
+                (line_offset, line_offset + 1)
+            } else if line_offset > 0 {
+                (line_offset - 1, line_offset)
+            } else {
+                (line_offset, line_offset)
+            }
+        } else {
+            (seg_start, seg_end)
+        };
+        let x_at = |offset: usize| {
+            if segment.is_empty() {
+                (hl_start..=hl_end)
+                    .contains(&offset)
+                    .then_some(text_x as f32)
+            } else if offset >= seg_start && offset <= seg_end {
+                Some(text_x as f32 + layout.prefix_width(visual_index, offset - line_offset))
+            } else {
+                None
+            }
+        };
+        paint_line_highlights(
+            frame,
+            hl_start,
+            hl_end,
+            &ranges,
+            x_at,
+            baseline - SOURCE_ASCENT - pl_theme::SELECTION_PADDING_Y,
+            SOURCE_ASCENT + SOURCE_DESCENT + pl_theme::SELECTION_PADDING_Y * 2,
+            blank_selection_width,
+        );
 
         let token_colors = layout
             .line_colors
@@ -468,19 +455,14 @@ pub fn draw_source(
             if focused {
                 let caret_x = text_x + advance as i32;
                 let caret_top = baseline - SOURCE_ASCENT;
-                caret(
+                caret_with_ime(
                     frame,
                     caret_x,
                     caret_top,
                     baseline + SOURCE_DESCENT,
+                    SOURCE_ASCENT + SOURCE_DESCENT,
                     pl_theme::CURSOR,
                 );
-                frame.set_ime_cursor(RectI::new(
-                    caret_x,
-                    caret_top,
-                    1,
-                    SOURCE_ASCENT + SOURCE_DESCENT,
-                ));
             }
         }
     }
@@ -492,15 +474,15 @@ pub fn draw_source(
     if geometry.max_scroll <= 0 {
         return;
     }
-    scrollbar(
+    draw_scrollbar(
         frame,
         rect.right() - 6,
-        geometry.track_top,
-        geometry.track_height,
-        geometry.thumb_y,
-        geometry.thumb_height,
-        pl_theme::SCROLL_TRACK,
-        pl_theme::SCROLL_THUMB,
+        geometry,
+        &ScrollbarStyle {
+            track: pl_theme::SCROLL_TRACK,
+            thumb: pl_theme::SCROLL_THUMB,
+            thin: false,
+        },
     );
 }
 

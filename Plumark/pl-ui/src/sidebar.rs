@@ -4,13 +4,16 @@ use pl_core::{ids, mock::SidebarIcon, scrollbar_geometry, AppState};
 use rr_core::{Color, RectI, WidgetId};
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
-use rr_widget::{draw_text_input, hit_text_input_or_measure, TextInputMode, TextInputStyle};
+use rr_widget::{
+    draw_scrollbar, draw_text_input, ellipsize_text, ellipsize_text_measured,
+    hit_text_input_or_measure, paint_hover_background, ScrollbarStyle, TextInputMode,
+    TextInputStyle,
+};
 
 use crate::icons::{self, Icon};
 use crate::primitives::{
-    approx_text_width, chevron, file_icon, folder_icon, hover_background, outlined_panel, panel,
-    sidebar_toggle_rect, text, thin_scrollbar, tool_button, tree_file_icon, wrap_text, ROW_ICON_X,
-    TREE_FILE_ICON_Y_OFFSET,
+    approx_text_width, chevron, file_icon, folder_icon, outlined_panel, panel, sidebar_toggle_rect,
+    text, tool_button, tree_file_icon, wrap_text, ROW_ICON_X, TREE_FILE_ICON_Y_OFFSET,
 };
 
 /// Offset of the MEMORY heading relative to the top of the sidebar.
@@ -241,20 +244,7 @@ pub fn tree_edit_cursor_at(
 
 /// Truncate a filename to the available width so long names do not overlap the scrollbar.
 fn fit_label(value: &str, max_width: f32, font_size: f32) -> String {
-    if approx_text_width(value, font_size) <= max_width {
-        return value.to_owned();
-    }
-    let ellipsis = approx_text_width("…", font_size);
-    let mut fitted = String::new();
-    for character in value.chars() {
-        let candidate = format!("{fitted}{character}");
-        if approx_text_width(&candidate, font_size) + ellipsis > max_width {
-            break;
-        }
-        fitted = candidate;
-    }
-    fitted.push('…');
-    fitted
+    ellipsize_text(value, max_width, font_size)
 }
 
 /// Leave one English character of space between the vault name and the chevron (the advance of `0`, i.e. 1ch).
@@ -279,20 +269,7 @@ fn truncate_to_width(
     font_size: f32,
     measurer: &mut dyn TextMeasurer,
 ) -> String {
-    if measurer.measure(value, font_size, None) <= max_width {
-        return value.to_owned();
-    }
-    let ellipsis = measurer.measure("…", font_size, None);
-    let mut fitted = String::new();
-    for character in value.chars() {
-        let candidate = format!("{fitted}{character}");
-        if measurer.measure(&candidate, font_size, None) + ellipsis > max_width {
-            break;
-        }
-        fitted = candidate;
-    }
-    fitted.push('…');
-    fitted
+    ellipsize_text_measured(value, max_width, font_size, measurer)
 }
 
 /// Draw the notes directory tree: the root row plus child rows expanded according to state, registering hit regions only within the viewport.
@@ -337,7 +314,13 @@ fn draw_file_tree(
             pl_theme::TEXT_SECONDARY
         };
 
-        hover_background(frame, row_rect, state, id);
+        paint_hover_background(
+            frame,
+            row_rect,
+            state.is_hovered(id),
+            pl_theme::RADIUS,
+            pl_theme::HOVER,
+        );
         if selected {
             panel(frame, row_rect, pl_theme::SELECTION, pl_theme::RADIUS);
         }
@@ -438,15 +421,15 @@ fn draw_file_tree(
         let hit_width = (rect.right() - viewport.right()).max(1);
         let hit = RectI::new(viewport.right(), viewport.y, hit_width, viewport.height);
         // The track hugs the right edge of the hit region, near the sidebar's right edge; the hit region occupies only the right padding of the background, without covering row backgrounds or entering the middle column.
-        thin_scrollbar(
+        draw_scrollbar(
             frame,
             hit.right() - 2,
-            geometry.track_top,
-            geometry.track_height,
-            geometry.thumb_y,
-            geometry.thumb_height,
-            pl_theme::TREE_SCROLL_TRACK,
-            pl_theme::TREE_SCROLL_THUMB,
+            geometry,
+            &ScrollbarStyle {
+                track: pl_theme::TREE_SCROLL_TRACK,
+                thumb: pl_theme::TREE_SCROLL_THUMB,
+                thin: true,
+            },
         );
         frame.hit_rect(ids::TREE_SCROLL, hit);
     }
@@ -464,7 +447,13 @@ fn draw_item(
     show_focus: bool,
 ) {
     let row = sidebar_row_rect(rect, y, 30);
-    hover_background(frame, row, state, id);
+    paint_hover_background(
+        frame,
+        row,
+        state.is_hovered(id),
+        pl_theme::RADIUS,
+        pl_theme::HOVER,
+    );
     if selected {
         panel(frame, row, pl_theme::SIDEBAR_SELECTION, pl_theme::RADIUS);
     }
@@ -648,7 +637,13 @@ pub fn draw_sidebar(
     frame.rect(rect, pl_theme::WINDOW);
 
     let toggle_rect = sidebar_toggle_rect();
-    hover_background(frame, toggle_rect, state, ids::SIDEBAR_TOGGLE);
+    paint_hover_background(
+        frame,
+        toggle_rect,
+        state.is_hovered(ids::SIDEBAR_TOGGLE),
+        pl_theme::RADIUS,
+        pl_theme::HOVER,
+    );
     tool_button(frame, toggle_rect, Icon::SidebarCollapse, pl_theme::ICON);
     frame.hit_rect(ids::SIDEBAR_TOGGLE, toggle_rect);
 

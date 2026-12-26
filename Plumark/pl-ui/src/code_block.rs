@@ -5,7 +5,11 @@ use rr_core::RectI;
 use rr_frame::Frame;
 
 use crate::icons::{self, Icon};
-use crate::primitives::{outlined_panel, text};
+use crate::primitives::{menu_style, text};
+use rr_widget::{
+    draw_button, draw_menu, menu_height as widget_menu_height, place_popup, ButtonStyle, MenuItem,
+    PopupPlacement,
+};
 
 /// Common languages offered by the code-block language selector.
 pub const LANGUAGES: [&str; 14] = [
@@ -31,29 +35,38 @@ const MENU_PADDING: i32 = 4;
 
 /// Height of the complete language menu.
 pub fn menu_height() -> i32 {
-    MENU_PADDING * 2 + ITEM_HEIGHT * LANGUAGES.len() as i32
+    widget_menu_height(&style(), LANGUAGES.len(), 0)
+}
+
+fn style() -> rr_widget::MenuStyle {
+    let mut style = menu_style(ITEM_HEIGHT, 0, ITEM_HEIGHT - 8);
+    style.padding = MENU_PADDING;
+    style.item_inset = MENU_PADDING;
+    style.label_x = 10;
+    style
 }
 
 /// Logical-pixel rectangle of the language menu; flips near the canvas edges and clamps inside it.
 pub fn language_menu_rect(state: &AppState, anchor: (i32, i32)) -> RectI {
-    let width = MENU_WIDTH.min(state.canvas_width());
-    let height = menu_height().min(state.canvas_height());
-    let x = if anchor.0 + width <= state.canvas_width() {
-        anchor.0
-    } else {
-        anchor.0 - width
-    };
-    let y = if anchor.1 + height <= state.canvas_height() {
-        anchor.1
-    } else {
-        anchor.1 - height
-    };
-    RectI::new(
-        x.clamp(0, (state.canvas_width() - width).max(0)),
-        y.clamp(0, (state.canvas_height() - height).max(0)),
-        width,
-        height,
+    place_popup(
+        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
+        anchor,
+        (MENU_WIDTH, menu_height()),
+        PopupPlacement::FlipXY,
     )
+}
+
+fn button_style(fill: rr_core::Color, hover_fill: rr_core::Color) -> ButtonStyle {
+    ButtonStyle {
+        radius: 4,
+        fill,
+        hover_fill,
+        pressed_fill: hover_fill,
+        text_color: pl_theme::CODE,
+        hover_text_color: pl_theme::CODE,
+        pressed_text_color: pl_theme::CODE,
+        font_size: pl_theme::FONT_HINT,
+    }
 }
 
 /// Draw the language selector that replaces the raw info-string line.
@@ -64,84 +77,87 @@ pub fn draw_language_button(
     hovered: bool,
     open: bool,
 ) {
-    if hovered || open {
-        frame.round_rect(rect, 4, pl_theme::ACTIVE);
-    }
-    text(
+    let style = button_style(pl_theme::ELEVATED, pl_theme::ACTIVE);
+    draw_button(
         frame,
-        rect.x + 8,
-        rect.y + 18,
-        language,
-        pl_theme::FONT_HINT,
-        pl_theme::CODE,
-    );
-    icons::draw(
-        frame,
-        Icon::ChevronDown,
-        rect.right() - 16,
-        rect.y + 6,
-        12,
-        if open {
-            pl_theme::ACCENT
-        } else {
-            pl_theme::TEXT_MUTED
+        None,
+        rect,
+        hovered || open,
+        false,
+        &style,
+        |frame, rect, _| {
+            text(
+                frame,
+                rect.x + 8,
+                rect.y + 18,
+                language,
+                pl_theme::FONT_HINT,
+                pl_theme::CODE,
+            );
+            icons::draw(
+                frame,
+                Icon::ChevronDown,
+                rect.right() - 16,
+                rect.y + 6,
+                12,
+                if open {
+                    pl_theme::ACCENT
+                } else {
+                    pl_theme::TEXT_MUTED
+                },
+            );
         },
     );
 }
 
 /// Draw the copy button shown while the pointer is over the code block.
 pub fn draw_copy_button(frame: &mut Frame, rect: RectI, hovered: bool) {
-    frame.round_rect(
-        rect,
-        4,
-        if hovered {
-            pl_theme::ACTIVE
-        } else {
-            pl_theme::ELEVATED
-        },
-    );
-    icons::draw_centered(
+    let style = button_style(pl_theme::ELEVATED, pl_theme::ACTIVE);
+    draw_button(
         frame,
-        Icon::Copy,
+        None,
         rect,
-        14,
-        if hovered {
-            pl_theme::ACCENT
-        } else {
-            pl_theme::TEXT_SECONDARY
+        hovered,
+        false,
+        &style,
+        |frame, rect, _| {
+            icons::draw_centered(
+                frame,
+                Icon::Copy,
+                rect,
+                14,
+                if hovered {
+                    pl_theme::ACCENT
+                } else {
+                    pl_theme::TEXT_SECONDARY
+                },
+            );
         },
     );
 }
 
 /// Draw the language menu and register one hit region per item.
 pub fn draw_language_menu(frame: &mut Frame, state: &AppState, rect: RectI, current: &str) {
-    outlined_panel(frame, rect, 6, pl_theme::ELEVATED, pl_theme::BORDER);
-    for (index, language) in LANGUAGES.iter().enumerate() {
-        let id = ids::code_language_menu(index);
-        let item_rect = RectI::new(
-            rect.x + MENU_PADDING,
-            rect.y + MENU_PADDING + index as i32 * ITEM_HEIGHT,
-            rect.width - MENU_PADDING * 2,
-            ITEM_HEIGHT,
-        );
-        let active = *language == current;
-        if active || state.is_hovered(id) {
-            frame.round_rect(item_rect, 4, pl_theme::ACTIVE);
-        }
-        text(
-            frame,
-            item_rect.x + 10,
-            item_rect.y + ITEM_HEIGHT - 8,
-            *language,
-            pl_theme::FONT_HINT,
-            if active {
-                pl_theme::ACCENT
-            } else {
-                pl_theme::TEXT
-            },
-        );
-        frame.hit_rect(id, item_rect);
-    }
+    let items: Vec<MenuItem<'_>> = LANGUAGES
+        .iter()
+        .enumerate()
+        .map(|(index, language)| {
+            let id = ids::code_language_menu(index);
+            let active = *language == current;
+            let mut item = MenuItem::plain(
+                id,
+                *language,
+                if active {
+                    pl_theme::ACCENT
+                } else {
+                    pl_theme::TEXT
+                },
+            );
+            item.row_highlight = active || state.is_hovered(id);
+            item
+        })
+        .collect();
+    draw_menu(frame, rect, &items, &style());
 }
 
 #[cfg(test)]

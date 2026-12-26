@@ -365,6 +365,49 @@ fn layout_single_line(
     }
 }
 
+/// Optional shell and leading icon drawn around a shared [`TextInput`].
+#[derive(Debug, Clone, Copy)]
+pub struct OutlinedInputStyle {
+    pub radius: i32,
+    pub fill: Color,
+    /// When `None`, only the fill is painted (no 1px border).
+    pub border: Option<Color>,
+    /// Leading icon offset from the input rect's top-left corner.
+    pub leading_offset: (i32, i32),
+    pub leading_color: Color,
+}
+
+/// Draw an outlined input shell, optional leading icon, and the shared text input in hit order.
+pub fn outlined_text_input(
+    frame: &mut Frame,
+    input: &TextInput,
+    id: WidgetId,
+    rect: RectI,
+    style: &TextInputStyle,
+    focused: bool,
+    measurer: &mut dyn TextMeasurer,
+    shell: Option<&OutlinedInputStyle>,
+    leading: Option<&dyn Fn(&mut Frame, i32, i32, Color)>,
+) {
+    if let Some(shell) = shell {
+        match shell.border {
+            Some(border) => {
+                crate::outlined_panel(frame, rect, shell.radius, shell.fill, border);
+            }
+            None => frame.round_rect(rect, shell.radius, shell.fill),
+        }
+        if let Some(icon) = leading {
+            icon(
+                frame,
+                rect.x + shell.leading_offset.0,
+                rect.y + shell.leading_offset.1,
+                shell.leading_color,
+            );
+        }
+    }
+    draw_text_input(frame, input, id, rect, style, focused, measurer);
+}
+
 /// Draw a text input box and store its measured layout on `input` for subsequent event handling.
 pub fn draw_text_input(
     frame: &mut Frame,

@@ -7,7 +7,11 @@ use rr_core::RectI;
 use rr_core::WidgetId;
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
-use rr_widget::{draw_text_input, hit_text_input_or_measure, TextInputMode, TextInputStyle};
+use rr_widget::{
+    draw_button as widget_button, draw_dialog_shell, hit_text_input_or_measure,
+    outlined_text_input, ButtonStyle, DialogStyle, OutlinedInputStyle, TextInputMode,
+    TextInputStyle,
+};
 
 use crate::icons::{self, Icon};
 use crate::primitives::{approx_text_width, outlined_panel, text, vline};
@@ -114,17 +118,27 @@ pub fn draw_link_toolbar(frame: &mut Frame, state: &AppState, rect: RectI) {
     );
     for (index, button) in buttons.into_iter().enumerate() {
         let id = ids::LINK_TOOLBAR_ITEMS[index];
-        let hovered = state.is_hovered(id);
-        if hovered {
-            frame.round_rect(button, 5, pl_theme::ACTIVE);
-        }
-        let color = if hovered {
-            pl_theme::TEXT
-        } else {
-            pl_theme::TEXT_SECONDARY
+        let style = ButtonStyle {
+            radius: 5,
+            fill: rr_core::Color::TRANSPARENT,
+            hover_fill: pl_theme::ACTIVE,
+            pressed_fill: pl_theme::ACTIVE,
+            text_color: pl_theme::TEXT_SECONDARY,
+            hover_text_color: pl_theme::TEXT,
+            pressed_text_color: pl_theme::TEXT,
+            font_size: FONT,
         };
-        icons::draw_centered(frame, ICONS[index], button, ICON_SIZE, color);
-        frame.hit_rect(id, button);
+        widget_button(
+            frame,
+            Some(id),
+            button,
+            state.is_hovered(id),
+            false,
+            &style,
+            |frame, rect, color| {
+                icons::draw_centered(frame, ICONS[index], rect, ICON_SIZE, color);
+            },
+        );
     }
 }
 
@@ -184,17 +198,20 @@ pub fn draw_link_dialog(
         return;
     };
     let dialog = dialog_rect(state);
-    frame.rect(
+    draw_dialog_shell(
+        frame,
         RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
-        pl_theme::SCRIM,
+        dialog,
+        &DialogStyle {
+            scrim: pl_theme::SCRIM,
+            shadow: pl_theme::SCRIM,
+            shadow_offset: (3, 4),
+            radius: 10,
+            fill: pl_theme::ELEVATED,
+            border: pl_theme::BORDER,
+            shell_hit: Some(ids::LINK_DIALOG),
+        },
     );
-    frame.round_rect(
-        RectI::new(dialog.x + 3, dialog.y + 4, dialog.width, dialog.height),
-        10,
-        pl_theme::SCRIM,
-    );
-    outlined_panel(frame, dialog, 10, pl_theme::ELEVATED, pl_theme::BORDER);
-    frame.hit_rect(ids::LINK_DIALOG, dialog);
 
     text(
         frame,
@@ -262,8 +279,7 @@ fn draw_field(
     focused: bool,
     measurer: &mut dyn TextMeasurer,
 ) {
-    outlined_panel(frame, rect, 6, pl_theme::INPUT, pl_theme::BORDER);
-    draw_text_input(
+    outlined_text_input(
         frame,
         field,
         id,
@@ -271,6 +287,14 @@ fn draw_field(
         &field_style(rect),
         focused,
         measurer,
+        Some(&OutlinedInputStyle {
+            radius: 6,
+            fill: pl_theme::INPUT,
+            border: Some(pl_theme::BORDER),
+            leading_offset: (0, 0),
+            leading_color: pl_theme::ICON,
+        }),
+        None,
     );
 }
 
@@ -281,25 +305,35 @@ fn draw_button(
     id: rr_core::WidgetId,
     label: &str,
 ) {
-    frame.round_rect(
+    let style = ButtonStyle {
+        radius: 5,
+        fill: pl_theme::HOVER,
+        hover_fill: pl_theme::ACTIVE,
+        pressed_fill: pl_theme::ACTIVE,
+        text_color: pl_theme::TEXT,
+        hover_text_color: pl_theme::TEXT,
+        pressed_text_color: pl_theme::TEXT,
+        font_size: FONT,
+    };
+    widget_button(
+        frame,
+        Some(id),
         rect,
-        5,
-        if state.is_hovered(id) {
-            pl_theme::ACTIVE
-        } else {
-            pl_theme::HOVER
+        state.is_hovered(id),
+        false,
+        &style,
+        |frame, rect, color| {
+            let width = approx_text_width(label, FONT) as i32;
+            text(
+                frame,
+                rect.x + (rect.width - width) / 2,
+                rect.y + 20,
+                label,
+                FONT,
+                color,
+            );
         },
     );
-    let width = approx_text_width(label, FONT) as i32;
-    text(
-        frame,
-        rect.x + (rect.width - width) / 2,
-        rect.y + 20,
-        label,
-        FONT,
-        pl_theme::TEXT,
-    );
-    frame.hit_rect(id, rect);
 }
 
 #[cfg(test)]
