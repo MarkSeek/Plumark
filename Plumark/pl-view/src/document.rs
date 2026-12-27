@@ -15,10 +15,29 @@ const HANDLE_SIZE: i32 = 16;
 const HANDLE_HIT_PADDING: i32 = 4;
 const HANDLE_GAP: i32 = 6;
 
-/// Handle icon and hit region; the icon is vertically aligned with the block's first line in the margin left of the body text.
-fn handle_geometry(text_rect: RectI, block_top: i32) -> (RectI, RectI) {
+/// Baseline and font size of the first visible text span in `block`, used to align the handle with the line's ink.
+fn block_first_line(layout: &wysiwyg::DocLayout, block: &wysiwyg::LaidBlock) -> (i32, f32) {
+    layout
+        .spans
+        .iter()
+        .find(|span| {
+            !span.hidden
+                && !span.text.is_empty()
+                && span.source.start >= block.source.start
+                && span.source.start < block.source.end
+        })
+        .map(|span| (span.baseline, span.font_size))
+        .unwrap_or((
+            block.y + pl_theme::wysiwyg_line_height() - wysiwyg::TEXT_BASELINE_INSET,
+            pl_theme::body_font_size(),
+        ))
+}
+
+/// Handle icon and hit region; the icon is vertically centered on the block's first line of text in the margin left of the body text.
+fn handle_geometry(text_rect: RectI, first_baseline: i32, font_size: f32) -> (RectI, RectI) {
     let x = text_rect.x - HANDLE_SIZE - HANDLE_GAP;
-    let icon = RectI::new(x, block_top + 2, HANDLE_SIZE, HANDLE_SIZE);
+    let text_center = first_baseline - (font_size * 0.36).round() as i32;
+    let icon = RectI::new(x, text_center - HANDLE_SIZE / 2, HANDLE_SIZE, HANDLE_SIZE);
     let hit = RectI::new(
         icon.x - HANDLE_HIT_PADDING,
         icon.y - HANDLE_HIT_PADDING,
@@ -56,7 +75,8 @@ fn draw_block_handles(
         if !active {
             continue;
         }
-        let (icon, hit) = handle_geometry(text_rect, top);
+        let (baseline, font_size) = block_first_line(layout, block);
+        let (icon, hit) = handle_geometry(text_rect, baseline - state.wysiwyg_scroll_y, font_size);
         let color = if hovered || state.has_block_drag() {
             pl_theme::ACCENT
         } else {
@@ -474,5 +494,155 @@ mod tests {
             .collect();
         assert!(targets.contains(&definition));
         assert!(targets.contains(&reference));
+    }
+
+    #[test]
+    fn block_handle_centers_on_first_line_text() {
+        let source = "Bold, *italic*, and `code`.\nSecond line.\n";
+        let mut state = AppState::default();
+        state.lines = source.lines().map(str::to_owned).collect();
+        state.doc_revision += 1;
+        state.pointer = (10, 40);
+        let rect = RectI::new(0, 0, 600, 400);
+        let cache = MarkdownCache::new();
+        let layout_cache = LayoutCache::new();
+        let mut measurer = rr_text::ApproxMeasurer;
+        let text_rect = crate::editor_text_rect(rect);
+        let layout = layout_cache.get_or_layout_with_images_and_details(
+            state.active_doc_index,
+            state.doc_revision,
+            &source,
+            text_rect,
+            &cache,
+            &mut measurer,
+            &crate::image_dirs(&state),
+            state.settings.values.show_remote_images,
+            &state.collapsed_details,
+            state.details_revision,
+        );
+        let block = &layout.blocks[0];
+        let span = layout
+            .spans
+            .iter()
+            .find(|span| {
+                !span.hidden
+                    && !span.text.is_empty()
+                    && span.source.start >= block.source.start
+                    && span.source.start < block.source.end
+            })
+            .unwrap();
+        let expected_center = span.baseline - (span.font_size * 0.36).round() as i32;
+
+        let mut frame = Frame::new();
+        draw_document(
+            &mut frame,
+            rect,
+            &state,
+            &cache,
+            &layout_cache,
+            false,
+            &mut measurer,
+        );
+        let handle = frame
+            .hits
+            .regions()
+            .iter()
+            .find(|region| ids::block_handle_offset(region.id) == Some(0))
+            .expect("block handle hit region");
+        assert_eq!(handle.rect.y + handle.rect.height / 2, expected_center);
+        assert!(expected_center > block.y + HANDLE_SIZE / 2 + 2);
+
+        state.wysiwyg_scroll_y = 10;
+        state.pointer = (10, 30);
+        let mut frame = Frame::new();
+        draw_document(
+            &mut frame,
+            rect,
+            &state,
+            &cache,
+            &layout_cache,
+            false,
+            &mut measurer,
+        );
+        let scrolled = frame
+            .hits
+            .regions()
+            .iter()
+            .find(|region| ids::block_handle_offset(region.id) == Some(0))
+            .expect("scrolled block handle hit region");
+        assert_eq!(
+            scrolled.rect.y + scrolled.rect.height / 2,
+            expected_center - 10
+        );
+    }
+
+    #[test]
+    fn block_handle_follows_heading_font_size() {
+        let source = "# Heading\n\nBody\n";
+        let mut state = AppState::default();
+        state.lines = source.lines().map(str::to_owned).collect();
+        state.doc_revision += 1;
+        state.pointer = (10, 40);
+        let rect = RectI::new(0, 0, 600, 400);
+        let cache = MarkdownCache::new();
+        let layout_cache = LayoutCache::new();
+        let mut measurer = rr_text::ApproxMeasurer;
+        let text_rect = crate::editor_text_rect(rect);
+        let layout = layout_cache.get_or_layout_with_images_and_details(
+            state.active_doc_index,
+            state.doc_revision,
+            &source,
+            text_rect,
+            &cache,
+            &mut measurer,
+            &crate::image_dirs(&state),
+            state.settings.values.show_remote_images,
+            &state.collapsed_details,
+            state.details_revision,
+        );
+        let heading_block = &layout.blocks[0];
+        let heading_span = layout
+            .spans
+            .iter()
+            .find(|span| {
+                !span.hidden
+                    && !span.text.is_empty()
+                    && span.source.start >= heading_block.source.start
+                    && span.source.start < heading_block.source.end
+            })
+            .unwrap();
+        let body_block = &layout.blocks[1];
+        let body_span = layout
+            .spans
+            .iter()
+            .find(|span| {
+                !span.hidden
+                    && !span.text.is_empty()
+                    && span.source.start >= body_block.source.start
+                    && span.source.start < body_block.source.end
+            })
+            .unwrap();
+        assert!(heading_span.font_size > body_span.font_size);
+
+        let mut frame = Frame::new();
+        draw_document(
+            &mut frame,
+            rect,
+            &state,
+            &cache,
+            &layout_cache,
+            false,
+            &mut measurer,
+        );
+        let heading_center = heading_span.baseline - (heading_span.font_size * 0.36).round() as i32;
+        let body_center = body_span.baseline - (body_span.font_size * 0.36).round() as i32;
+        let handle = frame
+            .hits
+            .regions()
+            .iter()
+            .find(|region| ids::block_handle_offset(region.id) == Some(0))
+            .expect("heading handle hit region");
+        assert_eq!(handle.rect.y + handle.rect.height / 2, heading_center);
+        assert!(heading_center != body_center);
     }
 }

@@ -164,7 +164,7 @@ pub struct DocLayout {
 /// Chat messages also reuse this cache; its capacity must hold several replies to avoid re-laying out every frame.
 const LAYOUT_CACHE_LIMIT: usize = 32;
 /// Padding between the body baseline and the bottom of a visual line, leaving room for descenders of enlarged glyphs.
-const TEXT_BASELINE_INSET: i32 = 6;
+pub(crate) const TEXT_BASELINE_INSET: i32 = 6;
 /// Indentation between a list bullet and the body text.
 const LIST_INDENT: i32 = 24;
 /// Indentation of a `<details>` region relative to the body text, leaving room on the left for the expand triangle.
