@@ -1816,6 +1816,13 @@ fn highlight_ranges(
         .chain(layout.blocks.iter().map(|block| block.source.end))
         .max()
         .unwrap_or(0);
+    let hl_ranges: Vec<HighlightRange> = ranges
+        .iter()
+        .map(|&(start, end)| HighlightRange { start, end, color })
+        .collect();
+    // Collect spans sharing the same vertical band so contiguous text across styled runs is
+    // painted as one unbroken highlight instead of leaving seams at rounded span boundaries.
+    let mut bands: Vec<((i32, i32), Vec<HighlightSpan>)> = Vec::new();
     for span in &layout.spans {
         if span.hidden {
             continue;
@@ -1856,10 +1863,6 @@ fn highlight_ranges(
         if span.text.is_empty() {
             continue;
         }
-        let hl_ranges: Vec<HighlightRange> = ranges
-            .iter()
-            .map(|&(start, end)| HighlightRange { start, end, color })
-            .collect();
         let hl_spans: Vec<HighlightSpan> = span
             .chars
             .iter()
@@ -1873,14 +1876,21 @@ fn highlight_ranges(
                 end: character.source.end,
             })
             .collect();
-        paint_highlight_spans(
-            frame,
-            &hl_spans,
-            &hl_ranges,
+        let band = (
             baseline + bounds.top - pl_theme::SELECTION_PADDING_Y,
             bounds.height() + pl_theme::SELECTION_PADDING_Y * 2,
-            0.0,
         );
+        if let Some((_, group)) = bands
+            .iter_mut()
+            .find(|((y, height), _)| (*y, *height) == band)
+        {
+            group.extend(hl_spans);
+        } else {
+            bands.push((band, hl_spans));
+        }
+    }
+    for ((y, height), hl_spans) in bands {
+        paint_highlight_spans(frame, &hl_spans, &hl_ranges, y, height, 0.0);
     }
 }
 
@@ -2578,6 +2588,50 @@ mod tests {
                 && rect.width >= 4
                 && rect.y == anchor.baseline + bounds.top - pl_theme::SELECTION_PADDING_Y
         }));
+    }
+
+    #[test]
+    fn selection_highlight_is_unbroken_across_styled_spans() {
+        let source = "Plain **bold** and *italic* text\n";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let mut frame = Frame::new();
+        draw(
+            &mut frame,
+            &laid,
+            RectI::new(0, 0, 600, 400),
+            0,
+            None,
+            "",
+            Some((0, source.len() - 1)),
+            &[],
+        );
+        let first = laid
+            .spans
+            .iter()
+            .find(|span| !span.hidden && !span.text.is_empty())
+            .expect("text span");
+        let band_y =
+            first.baseline + CaretBounds::new(first.font_size).top - pl_theme::SELECTION_PADDING_Y;
+        let rects: Vec<_> = frame
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                DrawCommand::FillRect { rect, color }
+                    if *color == pl_theme::SELECTION_DIM && rect.y == band_y =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rects.len(),
+            1,
+            "adjacent styled spans must produce one unbroken selection rect"
+        );
+        assert!(rects[0].width > 100);
     }
 
     #[test]

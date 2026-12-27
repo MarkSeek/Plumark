@@ -239,7 +239,9 @@ pub struct HighlightRange {
 /// Paint one or more overlapping highlight ranges over measured spans of a visual line.
 ///
 /// `y` and `height` describe the vertical band of the line. Zero-width spans (empty lines or
-/// collapsed anchors) are painted with `empty_width` when a range covers them.
+/// collapsed anchors) are painted with `empty_width` when a range covers them. Adjacent covered
+/// spans are coalesced into one rectangle with shared rounded edges, so per-glyph rounding cannot
+/// leave hairline gaps inside a contiguous selection or search highlight.
 pub fn paint_highlight_spans(
     frame: &mut Frame,
     spans: &[HighlightSpan],
@@ -252,26 +254,50 @@ pub fn paint_highlight_spans(
         if range.end <= range.start {
             continue;
         }
+        let mut run: Option<(f32, f32)> = None;
         for span in spans {
             let from = span.start.max(range.start);
             let to = span.end.min(range.end);
             if to < from {
                 continue;
             }
-            let (left, width) = if span.end > span.start && span.width > 0.0 {
+            let (left, right) = if span.end > span.start && span.width > 0.0 {
                 let span_len = (span.end - span.start) as f32;
                 let x0 = span.x + span.width * ((from - span.start) as f32 / span_len);
                 let x1 = span.x + span.width * ((to - span.start) as f32 / span_len);
-                (x0, (x1 - x0).max(1.0))
+                (x0, x1.max(x0 + 1.0))
             } else {
-                (span.x, empty_width.max(1.0))
+                (span.x, span.x + empty_width.max(1.0))
             };
-            frame.rect(
-                RectI::new(left.round() as i32, y, width.round() as i32, height),
-                range.color,
-            );
+            match run {
+                Some((run_left, run_right)) if left <= run_right + 0.5 => {
+                    run = Some((run_left, run_right.max(right)));
+                }
+                Some((run_left, run_right)) => {
+                    paint_highlight_run(frame, run_left, run_right, y, height, range.color);
+                    run = Some((left, right));
+                }
+                None => run = Some((left, right)),
+            }
+        }
+        if let Some((run_left, run_right)) = run {
+            paint_highlight_run(frame, run_left, run_right, y, height, range.color);
         }
     }
+}
+
+/// Emit one integer-aligned rectangle for a coalesced highlight run.
+fn paint_highlight_run(
+    frame: &mut Frame,
+    left: f32,
+    right: f32,
+    y: i32,
+    height: i32,
+    color: Color,
+) {
+    let x = left.round() as i32;
+    let width = ((right.round() as i32) - x).max(1);
+    frame.rect(RectI::new(x, y, width, height), color);
 }
 
 /// Paint one coalesced highlight rectangle per range intersecting `[line_start, line_end)`.
@@ -429,6 +455,38 @@ mod tests {
             4.0,
         );
         assert_eq!(frame.commands.len(), 1);
+    }
+
+    #[test]
+    fn adjacent_glyph_spans_coalesce_without_hairline_gaps() {
+        let mut frame = Frame::new();
+        frame.begin();
+        let advance = 7.4f32;
+        let spans: Vec<HighlightSpan> = (0..5)
+            .map(|index| HighlightSpan {
+                x: 10.0 + index as f32 * advance,
+                width: advance,
+                start: index,
+                end: index + 1,
+            })
+            .collect();
+        paint_highlight_spans(
+            &mut frame,
+            &spans,
+            &[HighlightRange {
+                start: 0,
+                end: 5,
+                color: Color::rgba(0, 0, 255, 90),
+            }],
+            20,
+            10,
+            0.0,
+        );
+        assert_eq!(frame.commands.len(), 1);
+        let rr_frame::DrawCommand::FillRect { rect, .. } = frame.commands[0] else {
+            panic!("expected one coalesced highlight rect");
+        };
+        assert_eq!(rect, RectI::new(10, 20, 37, 10));
     }
 
     #[test]
