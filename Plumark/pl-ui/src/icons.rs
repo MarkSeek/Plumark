@@ -1,19 +1,16 @@
-//! Load SVG icons from assets/icons and rasterize them into RgbaImage.
+//! Embed SVG icons from assets/icons and rasterize them into RgbaImage.
 //!
 //! The SVGs use `currentColor`; at render time the color is replaced with the target color
 //! by injecting CSS. Results are cached by (icon, color, size) to avoid re-parsing during
-//! immediate-mode drawing.
+//! immediate-mode drawing. Embedding at compile time keeps the standalone exe self-contained.
 
 use resvg::{tiny_skia, usvg};
 use rr_core::{Color, RectI};
 use rr_frame::Frame;
 use rr_image::RgbaImage;
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
-
-const ICONS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/icons");
 const SVG_VIEWBOX: f32 = 24.0;
 /// Rasterize at 4x resolution and let the renderer resample to the target size, so small icons stay sharp.
 const ICON_SUPERSAMPLE: u32 = 4;
@@ -273,17 +270,70 @@ pub fn decode_svg(bytes: &[u8]) -> Result<Arc<RgbaImage>, String> {
     Ok(Arc::new(image))
 }
 
+/// Return the SVG bytes embedded at compile time for file-backed icons.
+fn embedded_svg(icon: Icon) -> Option<&'static [u8]> {
+    let bytes: &'static [u8] = match icon {
+        Icon::Search => include_bytes!("../../assets/icons/search.svg"),
+        Icon::File => include_bytes!("../../assets/icons/file.svg"),
+        Icon::Folder => include_bytes!("../../assets/icons/folder.svg"),
+        Icon::Agent => include_bytes!("../../assets/icons/agent.svg"),
+        Icon::Calendar => include_bytes!("../../assets/icons/calendar.svg"),
+        Icon::Journals => include_bytes!("../../assets/icons/journals.svg"),
+        Icon::Plus => include_bytes!("../../assets/icons/plus.svg"),
+        Icon::More => include_bytes!("../../assets/icons/more-vertical.svg"),
+        Icon::GripVertical => include_bytes!("../../assets/icons/grip-vertical.svg"),
+        Icon::TabClose => include_bytes!("../../assets/icons/tab_close.svg"),
+        Icon::ChatBubble => include_bytes!("../../assets/icons/chat_bubble.svg"),
+        Icon::Related => include_bytes!("../../assets/icons/chat_related.svg"),
+        Icon::WindowMinimize => include_bytes!("../../assets/icons/window_minimize.svg"),
+        Icon::WindowMaximize => include_bytes!("../../assets/icons/window_maximize.svg"),
+        Icon::WindowRestore => include_bytes!("../../assets/icons/window_restore.svg"),
+        Icon::WindowClose => include_bytes!("../../assets/icons/window_close.svg"),
+        Icon::Send => include_bytes!("../../assets/icons/chat_send.svg"),
+        Icon::CaretDown => include_bytes!("../../assets/icons/caret_down.svg"),
+        Icon::ChevronDown => include_bytes!("../../assets/icons/chevron_down.svg"),
+        Icon::ChevronRight => include_bytes!("../../assets/icons/chevron_right.svg"),
+        Icon::Spark => include_bytes!("../../assets/icons/chat_mode.svg"),
+        Icon::Source => include_bytes!("../../assets/icons/source.svg"),
+        Icon::Blocks => include_bytes!("../../assets/icons/blocks.svg"),
+        Icon::Split => include_bytes!("../../assets/icons/split.svg"),
+        Icon::Model => include_bytes!("../../assets/icons/chat_model.svg"),
+        Icon::NewChat => include_bytes!("../../assets/icons/chat_new.svg"),
+        Icon::Edit => include_bytes!("../../assets/icons/edit.svg"),
+        Icon::Link => include_bytes!("../../assets/icons/link-square.svg"),
+        Icon::Settings => include_bytes!("../../assets/icons/settings.svg"),
+        Icon::Copy => include_bytes!("../../assets/icons/copy.svg"),
+        Icon::SidebarCollapse => include_bytes!("../../assets/icons/sidebar_collapse.svg"),
+        Icon::SidebarExpand => include_bytes!("../../assets/icons/sidebar_expand.svg"),
+        Icon::RightSidebarCollapse => {
+            include_bytes!("../../assets/icons/right_sidebar_collapse.svg")
+        }
+        Icon::RightSidebarExpand => include_bytes!("../../assets/icons/right_sidebar_expand.svg"),
+        Icon::TaskChecked
+        | Icon::TaskUnchecked
+        | Icon::VaultNewFile
+        | Icon::VaultNewFolder
+        | Icon::VaultRefresh
+        | Icon::VaultCollapse
+        | Icon::VaultCloseFolder
+        | Icon::History => return None,
+    };
+    Some(bytes)
+}
+
 fn render(icon: Icon, size: u32, color: Color) -> Result<Arc<RgbaImage>, String> {
-    let path = Path::new(ICONS_DIR).join(icon.file_name());
-    let bytes = match icon {
-        Icon::TaskChecked | Icon::TaskUnchecked => task_svg(icon, color),
+    let bytes: Cow<'static, [u8]> = match icon {
+        Icon::TaskChecked | Icon::TaskUnchecked => Cow::Owned(task_svg(icon, color)),
         Icon::VaultNewFile
         | Icon::VaultNewFolder
         | Icon::VaultRefresh
         | Icon::VaultCollapse
-        | Icon::VaultCloseFolder => vault_action_svg(icon, color),
-        Icon::History => history_svg(icon, color),
-        _ => fs::read(&path).map_err(|error| error.to_string())?,
+        | Icon::VaultCloseFolder => Cow::Owned(vault_action_svg(icon, color)),
+        Icon::History => Cow::Owned(history_svg(icon, color)),
+        _ => Cow::Borrowed(
+            embedded_svg(icon)
+                .ok_or_else(|| format!("No embedded SVG for icon {}", icon.file_name()))?,
+        ),
     };
     let mut options = usvg::Options::default();
     options.style_sheet = Some(format!(
@@ -469,5 +519,54 @@ mod tests {
             max - min <= 0.25,
             "Vault icon ink centers are not on the same horizontal line: {centers:?}"
         );
+    }
+
+    #[test]
+    fn renders_all_embedded_icons() {
+        let icons = [
+            Icon::Search,
+            Icon::File,
+            Icon::Folder,
+            Icon::Agent,
+            Icon::Calendar,
+            Icon::Journals,
+            Icon::Plus,
+            Icon::More,
+            Icon::GripVertical,
+            Icon::TabClose,
+            Icon::ChatBubble,
+            Icon::Related,
+            Icon::WindowMinimize,
+            Icon::WindowMaximize,
+            Icon::WindowRestore,
+            Icon::WindowClose,
+            Icon::Send,
+            Icon::CaretDown,
+            Icon::ChevronDown,
+            Icon::ChevronRight,
+            Icon::Spark,
+            Icon::Source,
+            Icon::Blocks,
+            Icon::Split,
+            Icon::Model,
+            Icon::NewChat,
+            Icon::Edit,
+            Icon::Link,
+            Icon::Settings,
+            Icon::Copy,
+            Icon::SidebarCollapse,
+            Icon::SidebarExpand,
+            Icon::RightSidebarCollapse,
+            Icon::RightSidebarExpand,
+        ];
+        for icon in icons {
+            let image = render(icon, 24, pl_theme::ICON)
+                .unwrap_or_else(|error| panic!("{} should render: {error}", icon.file_name()));
+            assert!(
+                image.pixels.iter().any(|pixel| *pixel != 0),
+                "{} rendered an empty bitmap",
+                icon.file_name()
+            );
+        }
     }
 }
