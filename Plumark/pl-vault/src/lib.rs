@@ -27,6 +27,17 @@ pub fn scan_tree(root: &Path) -> Vec<FileNode> {
     scan_dir(root, Path::new(""), 0)
 }
 
+/// Collect all file paths from a scanned tree in deterministic order.
+pub fn collect_file_paths(nodes: &[FileNode], output: &mut Vec<PathBuf>) {
+    for node in nodes {
+        if node.is_dir {
+            collect_file_paths(&node.children, output);
+        } else {
+            output.push(node.path.clone());
+        }
+    }
+}
+
 fn scan_dir(base: &Path, relative: &Path, depth: usize) -> Vec<FileNode> {
     if depth >= 16 {
         return Vec::new();

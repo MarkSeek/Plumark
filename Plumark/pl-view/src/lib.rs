@@ -71,7 +71,8 @@ where
     }
 }
 
-fn request_redraw() {
+/// Wake the event loop to request a repaint when a background task completes.
+pub fn request_redraw() {
     let callback = REDRAW_CALLBACK
         .get()
         .and_then(|slot| slot.lock().ok())

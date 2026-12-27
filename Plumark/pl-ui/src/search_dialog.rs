@@ -3,7 +3,7 @@
 //! Like the context menu, it is drawn in logical pixel coordinates, with hit regions registered last to keep it above all panels.
 
 use crate::primitives::{approx_text_width, file_icon, hline, rich_text, search_icon, text};
-use pl_core::{ids, scrollbar_geometry, AppState, SearchHit, SearchHitKind};
+use pl_core::{ids, scrollbar_geometry, AppState, SearchHitKind, SearchResult, SearchSnippet};
 use rr_core::{Color, RectI};
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
@@ -140,17 +140,17 @@ fn highlight_range(value: &str, start: usize, end: usize, base: Color) -> Vec<(S
 }
 
 /// First line of a result: the filename; highlight the matched fragment for filename hits.
-fn title_segments(state: &AppState, hit: &SearchHit) -> Vec<(String, Color)> {
-    let title = state
-        .docs
-        .get(hit.doc_index)
-        .map(|doc| doc.title.as_str())
-        .unwrap_or("Untitled");
-    if hit.kind == SearchHitKind::Filename {
+fn title_segments(result: &SearchResult) -> Vec<(String, Color)> {
+    let title = if result.title.is_empty() {
+        "Untitled"
+    } else {
+        result.title.as_str()
+    };
+    if result.hit.kind == SearchHitKind::Filename {
         highlight_range(
             title,
-            hit.byte_start,
-            hit.byte_end,
+            result.hit.byte_start,
+            result.hit.byte_end,
             pl_theme::TEXT_SECONDARY,
         )
     } else {
@@ -158,51 +158,30 @@ fn title_segments(state: &AppState, hit: &SearchHit) -> Vec<(String, Color)> {
     }
 }
 
-/// Second line of a result: show the relative path for filename hits, or a context snippet for content hits.
-fn detail_segments(state: &AppState, hit: &SearchHit) -> Vec<(String, Color)> {
-    if hit.kind == SearchHitKind::Filename {
-        let path = state
-            .docs
-            .get(hit.doc_index)
-            .and_then(|doc| doc.path.as_ref())
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| pl_i18n::tr("Filename Match"));
+/// Second line of a result: show the relative path for filename hits, or the captured
+/// context snippet for content hits.
+fn detail_segments(result: &SearchResult) -> Vec<(String, Color)> {
+    if result.hit.kind == SearchHitKind::Filename {
+        let path = if result.path.as_os_str().is_empty() {
+            pl_i18n::tr("Filename Match")
+        } else {
+            result.path.to_string_lossy().into_owned()
+        };
         return vec![(path, pl_theme::TEXT_FAINT)];
     }
-    content_segments(state, hit)
+    snippet_segments(&result.snippet)
 }
 
-/// Extract the line containing a content hit and split it into three segments — "prefix / match / suffix" — for segment coloring.
-fn content_segments(state: &AppState, hit: &SearchHit) -> Vec<(String, Color)> {
-    let source = if Some(hit.doc_index) == state.searchable_active_doc() {
-        state.source_text()
-    } else {
-        state
-            .docs
-            .get(hit.doc_index)
-            .map(|doc| doc.content.clone())
-            .unwrap_or_default()
-    };
-    let Some(line) = source.lines().nth(hit.line) else {
-        return vec![(String::new(), pl_theme::TEXT_MUTED)];
-    };
-    let characters: Vec<char> = line.chars().collect();
-    let col = hit.col.min(characters.len());
-    let match_len = state.search.query().chars().count().max(1);
-    let matched_end = (col + match_len).min(characters.len());
-    let from = col.saturating_sub(12);
-    let to = (matched_end + 28).min(characters.len());
-    let prefix: String = characters[from..col].iter().collect();
-    let matched: String = characters[col..matched_end].iter().collect();
-    let suffix: String = characters[matched_end..to].iter().collect();
+/// Color the captured "prefix / match / suffix" snippet without touching any document text.
+fn snippet_segments(snippet: &SearchSnippet) -> Vec<(String, Color)> {
     let mut segments: Vec<(String, Color)> = Vec::new();
-    if from > 0 {
+    if snippet.ellipsis_before {
         segments.push(("…".to_owned(), pl_theme::TEXT_FAINT));
     }
-    segments.push((prefix, pl_theme::TEXT_MUTED));
-    segments.push((matched, pl_theme::ACCENT));
-    segments.push((suffix, pl_theme::TEXT_MUTED));
-    if to < characters.len() {
+    segments.push((snippet.prefix.clone(), pl_theme::TEXT_MUTED));
+    segments.push((snippet.matched.clone(), pl_theme::ACCENT));
+    segments.push((snippet.suffix.clone(), pl_theme::TEXT_MUTED));
+    if snippet.ellipsis_after {
         segments.push(("…".to_owned(), pl_theme::TEXT_FAINT));
     }
     segments
@@ -429,8 +408,9 @@ pub fn draw_search_dialog(
             } else if state.is_hovered(id) {
                 frame.round_rect(row, 4, pl_theme::HOVER);
             }
-            let hit = state.search.hits[index];
-            let owned_title = title_segments(state, &hit);
+            let result = &state.search.hits[index];
+            let hit = &result.hit;
+            let owned_title = title_segments(result);
             let title_parts: Vec<(&str, Color)> = owned_title
                 .iter()
                 .map(|(value, color)| (value.as_str(), *color))
@@ -456,7 +436,7 @@ pub fn draw_search_dialog(
                 pl_theme::FONT_META,
                 pl_theme::TEXT_FAINT,
             );
-            let owned_segments = detail_segments(state, &hit);
+            let owned_segments = detail_segments(result);
             let segments: Vec<(&str, Color)> = owned_segments
                 .iter()
                 .map(|(value, color)| (value.as_str(), *color))
@@ -557,13 +537,18 @@ mod tests {
         assert_eq!(ids::search_result_index(ids::search_result(0)), Some(0));
 
         state.search.set_query("note");
-        state.search.hits.push(SearchHit {
-            doc_index: 0,
-            kind: SearchHitKind::Content,
-            byte_start: 2,
-            byte_end: 6,
-            line: 0,
-            col: 2,
+        state.search.hits.push(SearchResult {
+            hit: pl_core::SearchHit {
+                doc_index: 0,
+                kind: SearchHitKind::Content,
+                byte_start: 2,
+                byte_end: 6,
+                line: 0,
+                col: 2,
+            },
+            title: "recent-note.md".to_owned(),
+            path: PathBuf::from("recent-note.md"),
+            snippet: SearchSnippet::default(),
         });
         assert!(!state.search.showing_recent());
         assert_eq!(visible_row_count(&state), 1);

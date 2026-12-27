@@ -6,6 +6,9 @@
 
 use pl_core::{mock::Doc, SearchHit, SearchHitKind};
 
+pub mod stream;
+pub use stream::{search_stream, ActiveSearchDoc, InMemoryDoc, SearchCancel, SearchRequest};
+
 /// Folds the original text to lowercase while recording, for each folded byte, the
 /// corresponding character range in the original.
 ///
@@ -32,7 +35,7 @@ fn fold_with_map(source: &str) -> (String, Vec<usize>, Vec<usize>) {
 }
 
 /// Finds all matches in a piece of text, returning byte ranges in the original text.
-fn find_matches(source: &str, query: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
+pub(crate) fn find_matches(source: &str, query: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
     if query.is_empty() {
         return Vec::new();
     }

@@ -246,7 +246,7 @@ pub use calendar::{CalendarDate, CalendarState};
 pub use chat_history::{chat_unix_seconds, ChatHistoryEntry, ChatHistoryState, MAX_CHAT_HISTORY};
 pub use emoji::{EmojiPickerState, EmojiTarget};
 pub use link::{LinkEditField, LinkEditState, LinkInfo, LinkTextField, LinkToolbarState};
-pub use search::{SearchHit, SearchHitKind, SearchState};
+pub use search::{SearchHit, SearchHitKind, SearchResult, SearchSnippet, SearchState};
 pub use settings::{SettingId, SettingValue, SettingsCategory, SettingsState, SettingsValues};
 pub use slash_menu::{
     block_marker_len, filter_slash_items, is_slash_trigger_prefix, slash_badge, slash_insert,
@@ -2198,8 +2198,10 @@ impl AppState {
         self.search
             .hits
             .iter()
-            .filter(|hit| Some(hit.doc_index) == active && hit.kind == SearchHitKind::Content)
-            .map(|hit| (hit.byte_start, hit.byte_end))
+            .filter(|result| {
+                Some(result.hit.doc_index) == active && result.hit.kind == SearchHitKind::Content
+            })
+            .map(|result| (result.hit.byte_start, result.hit.byte_end))
             .collect()
     }
 

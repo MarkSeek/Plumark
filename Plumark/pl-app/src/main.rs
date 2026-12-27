@@ -38,6 +38,45 @@ type AgentOutcome = AgentEvent;
 /// Polling interval when background tasks are running.
 const AGENT_POLL_INTERVAL: Duration = Duration::from_millis(120);
 
+/// Delay after the last search query change before dispatching a background search pass.
+const SEARCH_DEBOUNCE_DELAY: Duration = Duration::from_millis(90);
+/// Maximum number of results returned by one search pass (matches the fixed WidgetId range).
+const SEARCH_RESULT_LIMIT: usize = 200;
+
+/// Result of one background search pass; applied on the main thread only when its generation is current.
+struct SearchOutcome {
+    generation: u64,
+    results: Vec<pl_core::SearchResult>,
+    file_tree: Option<Vec<pl_core::vault::FileNode>>,
+}
+
+/// Run one search pass in a background thread: refresh the file tree on disk, then stream
+/// files one by one so the UI thread never waits for vault I/O or full-text matching.
+fn spawn_search_worker(
+    mut request: pl_search::SearchRequest,
+    cancel: pl_search::SearchCancel,
+    tx: Sender<SearchOutcome>,
+) {
+    std::thread::spawn(move || {
+        let file_tree = if request.vault_root.as_os_str().is_empty() {
+            None
+        } else {
+            let tree = pl_vault::scan_tree(&request.vault_root);
+            let mut files = Vec::new();
+            pl_vault::collect_file_paths(&tree, &mut files);
+            request.files = files;
+            Some(tree)
+        };
+        let results = pl_search::search_stream(&request, &cancel);
+        let _ = tx.send(SearchOutcome {
+            generation: request.generation,
+            results,
+            file_tree,
+        });
+        pl_view::request_redraw();
+    });
+}
+
 /// How long to wait after editing stops before writing to disk; each content change resets the timer.
 const AUTO_SAVE_DELAY: Duration = Duration::from_millis(1000);
 
@@ -111,6 +150,19 @@ struct PlumarkApp {
     agent_poll_deadline: Option<Instant>,
     /// Window geometry synced by the shell, written to disk on exit and restored at next startup.
     window_geometry: pl_config::WindowGeometryState,
+    /// Channel for background search results; worker threads never mutate application state directly.
+    search_tx: Sender<SearchOutcome>,
+    search_rx: Receiver<SearchOutcome>,
+    /// Generation of the newest scheduled search; older outcomes are discarded.
+    search_generation: u64,
+    /// Shared cancellation signal checked by background passes.
+    search_cancel: pl_search::SearchCancel,
+    /// Debounce deadline before dispatching the scheduled search.
+    search_deadline: Option<Instant>,
+    /// Whether a background search worker is currently running.
+    search_worker_running: bool,
+    /// Request waiting for the current worker to finish; only the newest one is kept.
+    search_pending: Option<pl_search::SearchRequest>,
 }
 
 /// List-conversion target in the context menu.
@@ -635,7 +687,8 @@ impl App for PlumarkApp {
             self.persist_deadline = None;
         }
         self.track_auto_save();
-        !pointer_move || dragging || self.state.hovered() != hovered
+        let search_changed = self.drain_search_results();
+        !pointer_move || dragging || self.state.hovered() != hovered || search_changed
     }
 
     fn take_window_action(&mut self) -> Option<WindowAction> {
@@ -664,11 +717,18 @@ impl App for PlumarkApp {
         if let Some(poll) = self.agent_poll_deadline {
             deadline = Some(deadline.map_or(poll, |value| value.min(poll)));
         }
+        if let Some(search) = self.search_deadline {
+            deadline = Some(deadline.map_or(search, |value| value.min(search)));
+        }
         deadline
     }
 
     fn tick(&mut self, now: Instant) -> bool {
-        let changed = self.drain_agent_results();
+        let mut changed = self.drain_agent_results();
+        changed |= self.drain_search_results();
+        if self.search_deadline.is_some_and(|deadline| now >= deadline) {
+            self.dispatch_search();
+        }
         if changed {
             self.persist_chat_history();
         }
@@ -3950,52 +4010,131 @@ impl PlumarkApp {
         self.state.close_tree_edit();
         self.state.close_selection_toolbar();
         self.state.close_slash_menu();
-        // Rescan the disk so files added to the vault while the app is running can also be searched.
-        if !self.state.vault_root.as_os_str().is_empty() {
-            let root = self.state.vault_root.clone();
-            self.state.refresh_file_tree(pl_vault::scan_tree(&root));
-        }
         self.state.open_search();
         focus.focus(ids::SEARCH_INPUT);
+        if !self.state.search.query().is_empty() {
+            self.schedule_search();
+        }
+    }
+
+    /// Schedule a debounced background search pass when the query or case option changes.
+    fn schedule_search(&mut self) {
+        self.search_generation += 1;
+        self.search_cancel.set(self.search_generation);
+        self.search_deadline = Some(Instant::now() + SEARCH_DEBOUNCE_DELAY);
+    }
+
+    /// Collect a lightweight snapshot for the worker: paths plus live text of the active document only.
+    fn build_search_request(&self, generation: u64) -> pl_search::SearchRequest {
+        let mut files = Vec::new();
+        if !self.state.vault_root.as_os_str().is_empty() {
+            pl_vault::collect_file_paths(&self.state.file_tree, &mut files);
+        }
+        let source = self.state.source_text();
+        let active_doc = match self.state.searchable_active_doc() {
+            Some(doc_index) => match self.state.active_doc_path() {
+                Some(absolute) => match absolute.strip_prefix(&self.state.vault_root) {
+                    Ok(relative) => pl_search::ActiveSearchDoc::Disk {
+                        relative: relative.to_path_buf(),
+                        doc_index,
+                        content: source,
+                    },
+                    Err(_) => pl_search::ActiveSearchDoc::Memory {
+                        doc_index,
+                        content: source,
+                    },
+                },
+                None => pl_search::ActiveSearchDoc::Memory {
+                    doc_index,
+                    content: source,
+                },
+            },
+            None => pl_search::ActiveSearchDoc::None,
+        };
+        let in_memory_docs = self
+            .state
+            .docs
+            .iter()
+            .enumerate()
+            .filter(|(_, doc)| doc.path.is_none())
+            .map(|(doc_index, doc)| pl_search::InMemoryDoc {
+                doc_index,
+                title: doc.title.clone(),
+                content: doc.content.clone(),
+            })
+            .collect();
+        pl_search::SearchRequest {
+            generation,
+            query: self.state.search.query().to_owned(),
+            case_sensitive: self.state.search.case_sensitive,
+            limit: SEARCH_RESULT_LIMIT,
+            vault_root: self.state.vault_root.clone(),
+            files,
+            active_doc,
+            in_memory_docs,
+        }
+    }
+
+    /// Dispatch the due debounced search; keep at most one worker alive, replacing its pending request.
+    fn dispatch_search(&mut self) {
+        self.search_deadline = None;
+        let request = self.build_search_request(self.search_generation);
+        if self.search_worker_running {
+            self.search_pending = Some(request);
+            return;
+        }
+        self.search_worker_running = true;
+        spawn_search_worker(request, self.search_cancel.handle(), self.search_tx.clone());
+    }
+
+    /// Collect completed background search passes and apply only the newest generation.
+    fn drain_search_results(&mut self) -> bool {
+        let mut changed = false;
+        loop {
+            match self.search_rx.try_recv() {
+                Ok(outcome) => {
+                    self.search_worker_running = false;
+                    if outcome.generation == self.search_generation {
+                        self.state.search.hits = outcome.results;
+                        self.state.search.select_hit(0);
+                        self.state.search.scroll_y = 0;
+                        if let Some(tree) = outcome.file_tree {
+                            self.state.refresh_file_tree(tree);
+                        }
+                        changed = true;
+                    }
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        if let Some(pending) = self.search_pending.take() {
+            if pending.generation == self.search_generation {
+                self.search_worker_running = true;
+                spawn_search_worker(pending, self.search_cancel.handle(), self.search_tx.clone());
+            }
+        }
+        changed
     }
 
     /// Recompute results when the query or case option changes; `pl-core` cannot depend on `pl-search`, so this is driven here.
     fn refresh_search(&mut self) {
-        // A prerequisite for full-vault search: also add files never opened in the vault to the document set.
-        self.state.ensure_vault_search_docs();
-        let source = self.state.source_text();
-        let query = self.state.search.query();
-        let case_sensitive = self.state.search.case_sensitive;
-        // When no document is open `active_doc_index` is 0; the first vault file must not be mistaken for the active document.
-        let active = self.state.searchable_active_doc().unwrap_or(usize::MAX);
-        let hits = pl_search::search_docs(
-            &self.state.docs,
-            active,
-            &source,
-            query,
-            case_sensitive,
-            200,
-        );
-        self.state.search.hits = hits;
-        self.state.search.select_hit(0);
-        self.state.search.scroll_y = 0;
+        self.schedule_search();
     }
 
     /// Jump to the given hit: open the document, select the hit range, scroll to its line, and return focus to the editor.
     fn jump_to_search_hit(&mut self, index: usize, focus: &mut FocusState) {
-        let Some(hit) = self.state.search.hits.get(index).copied() else {
+        let Some(result) = self.state.search.hits.get(index).cloned() else {
             return;
         };
-        let relative = self
-            .state
-            .docs
-            .get(hit.doc_index)
-            .and_then(|doc| doc.path.as_deref())
-            .and_then(|path| path.strip_prefix(&self.state.vault_root).ok())
-            .map(Path::to_path_buf);
-        if let Some(relative) = relative {
-            // Disk files are re-read via open_path so hit positions do not refer to a stale in-memory copy.
-            self.state.open_path(&relative);
+        let hit = result.hit;
+        if !result.path.as_os_str().is_empty() {
+            // Preserve unsaved edits when the hit is in the active document; otherwise re-read from disk.
+            let active_is_same = self.state.active_doc_path().is_some_and(|path| {
+                path.strip_prefix(&self.state.vault_root).ok() == Some(result.path.as_path())
+            });
+            if !active_is_same {
+                self.state.open_path(&result.path);
+            }
         } else {
             self.state.open_doc(hit.doc_index);
         }
@@ -4161,8 +4300,14 @@ impl PlumarkApp {
             "Tab" => return,
             _ => {}
         }
+        let before_query = self.state.search.query().to_owned();
+        let before_case_sensitive = self.state.search.case_sensitive;
         self.handle_shared_input_key(ids::SEARCH_INPUT, key, text);
-        self.refresh_search();
+        if self.state.search.query() != before_query
+            || self.state.search.case_sensitive != before_case_sensitive
+        {
+            self.refresh_search();
+        }
     }
 
     fn handle_key(&mut self, key: &str, text: Option<&str>, focus: &mut FocusState) {
@@ -4603,6 +4748,7 @@ fn main() -> Result<()> {
     let saved_chat_history_revision = chat_history_revision(&state.chat_history);
 
     let (agent_tx, agent_rx) = mpsc::channel();
+    let (search_tx, search_rx) = mpsc::channel();
     let mut app = PlumarkApp {
         state,
         cache: MarkdownCache::new(),
@@ -4622,6 +4768,13 @@ fn main() -> Result<()> {
         agent_pending: 0,
         agent_poll_deadline: None,
         window_geometry: saved_config.window,
+        search_tx,
+        search_rx,
+        search_generation: 0,
+        search_cancel: pl_search::SearchCancel::new(),
+        search_deadline: None,
+        search_worker_running: false,
+        search_pending: None,
     };
     app.saved_config_revision = app.config_revision();
     app.prepare_journal_editing();
@@ -4691,6 +4844,7 @@ mod tests {
     #[test]
     fn editor_mode_buttons_map_to_three_modes() {
         let (agent_tx, agent_rx) = mpsc::channel();
+        let (search_tx, search_rx) = mpsc::channel();
         let mut app = PlumarkApp {
             state: AppState::default(),
             cache: MarkdownCache::new(),
@@ -4710,6 +4864,13 @@ mod tests {
             agent_pending: 0,
             agent_poll_deadline: None,
             window_geometry: pl_config::WindowGeometryState::default(),
+            search_tx,
+            search_rx,
+            search_generation: 0,
+            search_cancel: pl_search::SearchCancel::new(),
+            search_deadline: None,
+            search_worker_running: false,
+            search_pending: None,
         };
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
@@ -4850,6 +5011,7 @@ mod tests {
 
     fn test_app() -> PlumarkApp {
         let (agent_tx, agent_rx) = mpsc::channel();
+        let (search_tx, search_rx) = mpsc::channel();
         let mut app = PlumarkApp {
             state: AppState::default(),
             cache: MarkdownCache::new(),
@@ -4869,6 +5031,13 @@ mod tests {
             agent_pending: 0,
             agent_poll_deadline: None,
             window_geometry: pl_config::WindowGeometryState::default(),
+            search_tx,
+            search_rx,
+            search_generation: 0,
+            search_cancel: pl_search::SearchCancel::new(),
+            search_deadline: None,
+            search_worker_running: false,
+            search_pending: None,
         };
         app.state.docs = pl_core::mock::docs();
         app.state.tabs = pl_core::mock::initial_tabs();
@@ -5856,11 +6025,28 @@ mod tests {
         app.state.modifiers.control = false;
     }
 
+    /// Dispatch the due debounced search and wait for its result deterministically in tests.
+    fn pump_search(app: &mut PlumarkApp) {
+        if app.search_deadline.is_some() {
+            app.dispatch_search();
+        }
+        let timeout = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.drain_search_results();
+            if !app.search_worker_running && app.search_pending.is_none() {
+                break;
+            }
+            assert!(Instant::now() < timeout, "background search timed out");
+            std::thread::yield_now();
+        }
+    }
+
     fn type_search(app: &mut PlumarkApp, value: &str, focus: &mut FocusState) {
         for character in value.chars() {
             let key = character.to_string();
             app.handle_key(&key, Some(&key), focus);
         }
+        pump_search(app);
     }
 
     #[test]
@@ -5881,7 +6067,109 @@ mod tests {
             .search
             .hits
             .iter()
-            .any(|hit| hit.doc_index != app.state.active_doc_index));
+            .any(|result| result.hit.doc_index != app.state.active_doc_index));
+    }
+
+    #[test]
+    fn rapid_search_typing_debounces_and_discards_stale_results() {
+        let (mut app, root) = temp_vault_app();
+        std::fs::write(root.join("alpha.md"), "alpha needle").unwrap();
+        let mut focus = FocusState::default();
+        press_ctrl(&mut app, "p", &mut focus);
+
+        for character in "needle".chars() {
+            let key = character.to_string();
+            app.handle_key(&key, Some(&key), &mut focus);
+        }
+        assert!(
+            !app.search_worker_running,
+            "typing must not start a worker before debounce"
+        );
+        assert!(app.search_deadline.is_some());
+        assert_eq!(app.search_generation, 6);
+
+        pump_search(&mut app);
+        assert!(app
+            .state
+            .search
+            .hits
+            .iter()
+            .any(|result| result.path == PathBuf::from("alpha.md")));
+
+        let previous = app.state.search.hits.clone();
+        app.search_generation += 1;
+        app.search_cancel.set(app.search_generation);
+        app.search_tx
+            .send(SearchOutcome {
+                generation: 6,
+                results: Vec::new(),
+                file_tree: None,
+            })
+            .unwrap();
+        assert!(!app.drain_search_results());
+        assert_eq!(app.state.search.hits, previous);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_search_discovers_new_files_without_loading_vault() {
+        let (mut app, root) = temp_vault_app();
+        let docs_before = app.state.docs.len();
+        let mut focus = FocusState::default();
+        press_ctrl(&mut app, "p", &mut focus);
+        std::fs::write(root.join("external.md"), "unique_needle_here").unwrap();
+
+        type_search(&mut app, "unique_needle_here", &mut focus);
+        assert!(app
+            .state
+            .search
+            .hits
+            .iter()
+            .any(|result| result.path == PathBuf::from("external.md")));
+        assert_eq!(app.state.docs.len(), docs_before);
+        assert!(app
+            .state
+            .file_tree
+            .iter()
+            .any(|node| node.name == "external.md"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_vault_search_dispatch_stays_constant_time_on_ui_thread() {
+        let (mut app, root) = temp_vault_app();
+        let docs_before = app.state.docs.len();
+        let body = "Some note content without the keyword.\n".repeat(50);
+        for index in 0..300 {
+            let mut content = body.clone();
+            if index == 299 {
+                content.push_str("rare_needle_at_end\n");
+            }
+            std::fs::write(root.join(format!("note-{index:03}.md")), content).unwrap();
+        }
+        let mut focus = FocusState::default();
+        press_ctrl(&mut app, "p", &mut focus);
+        app.state.search.set_query("rare_needle_at_end");
+        app.refresh_search();
+
+        let started = Instant::now();
+        app.dispatch_search();
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "UI thread dispatch should not scale with vault size"
+        );
+        pump_search(&mut app);
+        assert!(app
+            .state
+            .search
+            .hits
+            .iter()
+            .any(|result| result.path == PathBuf::from("note-299.md")));
+        assert_eq!(app.state.docs.len(), docs_before);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -6067,7 +6355,7 @@ mod tests {
         focus.focus(ids::EDITOR);
         press_ctrl(&mut app, "p", &mut focus);
         type_search(&mut app, "review", &mut focus);
-        let hit = app.state.search.hits[0];
+        let hit = app.state.search.hits[0].hit;
 
         app.handle_key("Enter", None, &mut focus);
         assert!(!app.state.search.open);
@@ -6277,19 +6565,20 @@ mod tests {
             .search
             .hits
             .iter()
-            .filter(|hit| hit.doc_index == app.state.active_doc_index)
+            .filter(|result| result.hit.doc_index == app.state.active_doc_index)
             .collect();
         assert_eq!(active_hits.len(), 2);
 
         app.state.search.case_sensitive = true;
         app.refresh_search();
+        pump_search(&mut app);
         let active_hits: Vec<_> = app
             .state
             .search
             .hits
             .iter()
-            .filter(|hit| hit.doc_index == app.state.active_doc_index)
-            .cloned()
+            .filter(|result| result.hit.doc_index == app.state.active_doc_index)
+            .map(|result| result.hit)
             .collect();
         assert_eq!(active_hits.len(), 1);
         assert_eq!(active_hits[0].byte_start, 7);
@@ -6314,6 +6603,7 @@ mod tests {
             app.state.search.backspace();
             app.refresh_search();
         }
+        pump_search(&mut app);
         assert!(app.state.search.showing_recent());
         assert_eq!(pl_ui::visible_row_count(&app.state), 1);
 
@@ -6369,7 +6659,9 @@ mod tests {
             .search
             .hits
             .iter()
-            .position(|hit| hit.doc_index == index && hit.kind == pl_core::SearchHitKind::Filename)
+            .position(|result| {
+                result.hit.doc_index == index && result.hit.kind == pl_core::SearchHitKind::Filename
+            })
             .expect("filename should match");
         app.state.search.selected = filename_index;
         app.handle_key("Enter", None, &mut focus);
@@ -6396,25 +6688,27 @@ mod tests {
             .set_file_tree(root.clone(), pl_vault::scan_tree(&root));
         app.state.open_path(Path::new("notes/opened.md"));
         assert_eq!(app.state.docs.len(), 1);
-        let unopened_index = 1;
+        let unopened_path = PathBuf::from("notes/Unopened Treasure.md");
         let mut focus = FocusState::default();
 
         press_ctrl(&mut app, "p", &mut focus);
         type_search(&mut app, "alpha", &mut focus);
-        assert_eq!(app.state.docs.len(), 2);
-        assert!(app.state.search.hits.iter().any(|hit| {
-            hit.doc_index == unopened_index && hit.kind == pl_core::SearchHitKind::Content
+        // Searching streams from disk; it must not load unopened files into AppState::docs.
+        assert_eq!(app.state.docs.len(), 1);
+        assert!(app.state.search.hits.iter().any(|result| {
+            result.path == unopened_path && result.hit.kind == pl_core::SearchHitKind::Content
         }));
 
         app.state.search.set_query("Treasure");
         app.refresh_search();
+        pump_search(&mut app);
         let filename_index = app
             .state
             .search
             .hits
             .iter()
-            .position(|hit| {
-                hit.doc_index == unopened_index && hit.kind == pl_core::SearchHitKind::Filename
+            .position(|result| {
+                result.path == unopened_path && result.hit.kind == pl_core::SearchHitKind::Filename
             })
             .expect("unopened file name should match");
         app.state.search.selected = filename_index;
@@ -6450,16 +6744,17 @@ mod tests {
         press_ctrl(&mut app, "p", &mut focus);
         type_search(&mut app, "needle", &mut focus);
 
-        let matching_docs: Vec<usize> = app
+        let matching_paths: Vec<PathBuf> = app
             .state
             .search
             .hits
             .iter()
-            .filter(|hit| hit.kind == pl_core::SearchHitKind::Content)
-            .map(|hit| hit.doc_index)
+            .filter(|result| result.hit.kind == pl_core::SearchHitKind::Content)
+            .map(|result| result.path.clone())
             .collect();
-        assert!(matching_docs.contains(&0));
-        assert!(matching_docs.contains(&1));
+        assert!(matching_paths.contains(&PathBuf::from("first.md")));
+        assert!(matching_paths.contains(&PathBuf::from("second.md")));
+        assert!(app.state.docs.is_empty());
         assert!(app.state.search_matches_in_active_doc().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }

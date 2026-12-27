@@ -3,6 +3,8 @@
 //! These types live in `pl-core` so `pl-search` (which depends on `pl-core`) and
 //! `pl-view` (which only reads `AppState`) can share one set of data without creating a dependency cycle.
 
+use std::path::PathBuf;
+
 use super::AppState;
 use rr_core::text::TextInput;
 
@@ -33,6 +35,31 @@ pub struct SearchHit {
     pub col: usize,
 }
 
+/// A context snippet around a content hit, captured together with the match so that
+/// drawing results never needs to load the source document again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchSnippet {
+    pub prefix: String,
+    pub matched: String,
+    pub suffix: String,
+    pub ellipsis_before: bool,
+    pub ellipsis_after: bool,
+}
+
+/// A search hit enriched with the information needed to render and open it without
+/// keeping the whole vault in memory.
+///
+/// `path` is relative to the vault root (empty for in-memory demo documents), and
+/// `title` is the file name. `hit.doc_index` is only meaningful when it refers to a
+/// document already present in `AppState::docs`; unopened disk files use `usize::MAX`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchResult {
+    pub hit: SearchHit,
+    pub title: String,
+    pub path: PathBuf,
+    pub snippet: SearchSnippet,
+}
+
 /// Interaction state of the Ctrl+P search dialog.
 ///
 /// `open` only controls whether the overlay is shown; the query, results, and selection are kept after closing,
@@ -43,7 +70,7 @@ pub struct SearchState {
     /// Query text box, including caret, selection, and IME pre-edit.
     pub input: TextInput,
     pub case_sensitive: bool,
-    pub hits: Vec<SearchHit>,
+    pub hits: Vec<SearchResult>,
     /// Index of the currently selected result.
     pub selected: usize,
     /// Scroll offset of the results list, in logical pixels.
