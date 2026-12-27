@@ -316,6 +316,15 @@ pub enum SessionTab {
     Calendar,
 }
 
+/// Cursor and scroll state of one tab's independent editor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TabEditorState {
+    pub source_cursor: usize,
+    pub wysiwyg_cursor: usize,
+    pub doc_scroll_y: i32,
+    pub wysiwyg_scroll_y: i32,
+}
+
 /// Dynamic state for a single vault: tabs, panels, expanded directories, cursor/scroll
 /// position, and recent files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,6 +343,8 @@ pub struct SessionState {
     pub wysiwyg_cursor: usize,
     pub doc_scroll_y: i32,
     pub wysiwyg_scroll_y: i32,
+    /// Per-tab cursor/scroll state, aligned with `tabs`; empty for legacy sessions.
+    pub tab_editors: Vec<TabEditorState>,
     /// Whether the MEMORY group expands its entire tree.
     pub tree_root_expanded: bool,
     /// Expanded folder paths, relative to the vault root.
@@ -357,6 +368,7 @@ impl Default for SessionState {
             wysiwyg_cursor: 0,
             doc_scroll_y: 0,
             wysiwyg_scroll_y: 0,
+            tab_editors: Vec::new(),
             tree_root_expanded: true,
             expanded_dirs: Vec::new(),
             recent: Vec::new(),
@@ -624,6 +636,18 @@ pub fn render_session(session: &SessionState) -> String {
             })
         })
         .collect();
+    let tab_editors: Vec<Value> = session
+        .tab_editors
+        .iter()
+        .map(|editor| {
+            json!({
+                "source_cursor": editor.source_cursor,
+                "wysiwyg_cursor": editor.wysiwyg_cursor,
+                "doc_scroll_y": editor.doc_scroll_y,
+                "wysiwyg_scroll_y": editor.wysiwyg_scroll_y,
+            })
+        })
+        .collect();
     let value = json!({
         "active_tab": session.active_tab,
         "sidebar_collapsed": session.sidebar_collapsed,
@@ -643,6 +667,7 @@ pub fn render_session(session: &SessionState) -> String {
         "wysiwyg_cursor": session.wysiwyg_cursor,
         "doc_scroll_y": session.doc_scroll_y,
         "wysiwyg_scroll_y": session.wysiwyg_scroll_y,
+        "tab_editors": tab_editors,
         "tree_root_expanded": session.tree_root_expanded,
         "expanded_dirs": dirs,
         "tabs": tabs,
@@ -710,6 +735,29 @@ pub fn parse_session(text: &str) -> Option<SessionState> {
     }
     if let Some(value) = value.get("wysiwyg_scroll_y").and_then(Value::as_i64) {
         session.wysiwyg_scroll_y = value as i32;
+    }
+    if let Some(entries) = value.get("tab_editors").and_then(Value::as_array) {
+        session.tab_editors = entries
+            .iter()
+            .map(|entry| TabEditorState {
+                source_cursor: entry
+                    .get("source_cursor")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                wysiwyg_cursor: entry
+                    .get("wysiwyg_cursor")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize,
+                doc_scroll_y: entry
+                    .get("doc_scroll_y")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0) as i32,
+                wysiwyg_scroll_y: entry
+                    .get("wysiwyg_scroll_y")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0) as i32,
+            })
+            .collect();
     }
     if let Some(value) = value.get("tree_root_expanded").and_then(Value::as_bool) {
         session.tree_root_expanded = value;

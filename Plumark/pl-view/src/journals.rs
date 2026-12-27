@@ -224,7 +224,7 @@ pub fn draw(
         );
         frame.push_clip(body_rect);
         let active = section.day_index == journals.active && focused;
-        let cursor = active.then_some(state.wysiwyg_cursor);
+        let cursor = active.then_some(state.active_editor.wysiwyg_cursor);
         if let Some(point) = cursor
             .filter(|_| day.body.text.is_empty())
             .and_then(|offset| wysiwyg::offset_to_point(&section.doc_layout, offset))
@@ -244,7 +244,11 @@ pub fn draw(
             body_rect,
             -scroll_y,
             cursor,
-            if active { &state.wysiwyg_preedit } else { "" },
+            if active {
+                &state.active_editor.wysiwyg_preedit
+            } else {
+                ""
+            },
             if active {
                 state.selection_range()
             } else {
@@ -414,7 +418,7 @@ mod tests {
     fn empty_journal_placeholder_shares_caret_position() {
         let (mut state, layout, rect) = layout_with_body("");
         state.journals.as_mut().unwrap().active = 0;
-        state.wysiwyg_cursor = 0;
+        state.active_editor.wysiwyg_cursor = 0;
         let caret = wysiwyg::offset_to_point(&layout.sections[0].doc_layout, 0)
             .expect("empty journal caret anchor");
         let mut frame = Frame::new();

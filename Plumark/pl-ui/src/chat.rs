@@ -1677,7 +1677,7 @@ mod tests {
     fn related_cards_register_section_toggle_hits() {
         let rect = RectI::new(0, 0, 270, 600);
         let mut state = AppState::default();
-        state.lines = vec![
+        state.active_editor.lines = vec![
             "# Recent".to_owned(),
             "## headline2".to_owned(),
             "- [x] done".to_owned(),
@@ -1817,7 +1817,7 @@ mod tests {
     fn tasks_card_registers_hits_for_every_task() {
         let rect = RectI::new(0, 0, 270, 600);
         let mut state = AppState::default();
-        state.lines = vec![
+        state.active_editor.lines = vec![
             "# Recent".to_owned(),
             "## headline2".to_owned(),
             "- [ ] task 1".to_owned(),

@@ -362,22 +362,37 @@ fn resize_cursor(hit: Option<WidgetId>) -> Option<CursorKind> {
 
 /// Extract session information from app state that must persist across launches; documents are represented by paths relative to the vault.
 fn session_state(state: &AppState) -> pl_config::SessionState {
-    let tabs = state
-        .tabs
-        .iter()
-        .filter_map(|target| match target {
-            TabTarget::Journals => Some(pl_config::SessionTab::Journals),
-            TabTarget::Calendar => Some(pl_config::SessionTab::Calendar),
-            TabTarget::Doc(index) => state
-                .docs
-                .get(*index)
-                .and_then(|doc| doc.path.as_deref())
-                .and_then(|path| path.strip_prefix(&state.vault_root).ok())
-                .map(|path| pl_config::SessionTab::Doc(path.to_path_buf())),
-        })
-        .collect();
+    let mut tabs = Vec::new();
+    let mut tab_editors = Vec::new();
+    for target in &state.tabs {
+        let session_tab = match target {
+            TabTarget::Journals => pl_config::SessionTab::Journals,
+            TabTarget::Calendar => pl_config::SessionTab::Calendar,
+            TabTarget::Doc(index) => {
+                let Some(path) = state
+                    .docs
+                    .get(*index)
+                    .and_then(|doc| doc.path.as_deref())
+                    .and_then(|path| path.strip_prefix(&state.vault_root).ok())
+                else {
+                    continue;
+                };
+                pl_config::SessionTab::Doc(path.to_path_buf())
+            }
+        };
+        tabs.push(session_tab);
+        if let Some(editor) = state.editor_for_tab(*target) {
+            tab_editors.push(pl_config::TabEditorState {
+                source_cursor: editor.document_offset(),
+                wysiwyg_cursor: editor.wysiwyg_cursor,
+                doc_scroll_y: editor.doc_scroll_y,
+                wysiwyg_scroll_y: editor.wysiwyg_scroll_y,
+            });
+        }
+    }
     pl_config::SessionState {
         tabs,
+        tab_editors,
         active_tab: state.active_tab,
         sidebar_collapsed: state.sidebar_collapsed,
         chat_collapsed: state.chat_collapsed,
@@ -386,9 +401,9 @@ fn session_state(state: &AppState) -> pl_config::SessionState {
         side_panel_page: state.side_panel_page,
         view_mode: state.mode,
         source_cursor: state.document_offset(),
-        wysiwyg_cursor: state.wysiwyg_cursor,
-        doc_scroll_y: state.doc_scroll_y,
-        wysiwyg_scroll_y: state.wysiwyg_scroll_y,
+        wysiwyg_cursor: state.active_editor.wysiwyg_cursor,
+        doc_scroll_y: state.active_editor.doc_scroll_y,
+        wysiwyg_scroll_y: state.active_editor.wysiwyg_scroll_y,
         tree_root_expanded: state.is_tree_root_expanded(),
         expanded_dirs: state.expanded_tree_dirs(),
         recent: state.recent_entries().to_vec(),
@@ -466,15 +481,35 @@ fn restore_session(state: &mut AppState, session: pl_config::SessionState) {
     }
     state.activate_tab(session.active_tab.min(state.tabs.len() - 1));
     state.set_mode(session.view_mode);
+    if !session.tab_editors.is_empty() {
+        for (index, target) in state.tabs.clone().into_iter().enumerate() {
+            let Some(saved) = session.tab_editors.get(index) else {
+                continue;
+            };
+            let Some(editor) = state.editor_for_tab_mut(target) else {
+                continue;
+            };
+            let source_len = editor.source_text().len();
+            let cursor = if editor.active_pane == EditorPane::Wysiwyg {
+                saved.wysiwyg_cursor
+            } else {
+                saved.source_cursor
+            };
+            editor.set_document_cursor(cursor.min(source_len), false);
+            editor.doc_scroll_y = saved.doc_scroll_y.max(0);
+            editor.wysiwyg_scroll_y = saved.wysiwyg_scroll_y.max(0);
+        }
+        return;
+    }
     let source_len = state.source_text().len();
-    let cursor = if state.active_pane == EditorPane::Wysiwyg {
+    let cursor = if state.active_editor.active_pane == EditorPane::Wysiwyg {
         session.wysiwyg_cursor
     } else {
         session.source_cursor
     };
     state.set_document_cursor(cursor.min(source_len), false);
-    state.doc_scroll_y = session.doc_scroll_y.max(0);
-    state.wysiwyg_scroll_y = session.wysiwyg_scroll_y.max(0);
+    state.active_editor.doc_scroll_y = session.doc_scroll_y.max(0);
+    state.active_editor.wysiwyg_scroll_y = session.wysiwyg_scroll_y.max(0);
 }
 
 fn pane_id(pane: EditorPane) -> WidgetId {
@@ -560,11 +595,11 @@ fn launch_external_link(url: &str) -> bool {
 /// Byte offset where a `/` would be inserted at the start of the current line's content
 /// (only indentation or a block marker before it), or `None` if no selection or IME preedit is active.
 fn slash_line_start(state: &AppState) -> Option<usize> {
-    if state.selection.is_some() || !state.wysiwyg_preedit.is_empty() {
+    if state.active_editor.selection.is_some() || !state.active_editor.wysiwyg_preedit.is_empty() {
         return None;
     }
     let source = state.source_text();
-    let offset = state.wysiwyg_cursor;
+    let offset = state.active_editor.wysiwyg_cursor;
     if offset > source.len() || !source.is_char_boundary(offset) {
         return None;
     }
@@ -669,32 +704,40 @@ impl App for PlumarkApp {
         let is_wheel = matches!(event, Event::Wheel { .. });
         let hovered = self.state.hovered();
         let editor_cursor_before = (
-            self.state.active_pane,
-            self.state.cursor_line,
-            self.state.cursor_col,
-            self.state.wysiwyg_cursor,
-            self.state.doc_revision,
+            self.state.active_editor.active_pane,
+            self.state.active_editor.cursor_line,
+            self.state.active_editor.cursor_col,
+            self.state.active_editor.wysiwyg_cursor,
+            self.state.active_editor.doc_revision,
             self.state.active_doc_index,
         );
+        let editor_target_before = self.state.active_editor_target;
         // Pure hovering does not change the journal body; skipping the projection avoids copying the whole source on every move.
         if !pointer_move || dragging {
             self.sync_journal_day();
         }
         self.dispatch_event(event, focus, hit, measurer);
+        self.state.enforce_undo_budget();
         let editor_cursor_after = (
-            self.state.active_pane,
-            self.state.cursor_line,
-            self.state.cursor_col,
-            self.state.wysiwyg_cursor,
-            self.state.doc_revision,
+            self.state.active_editor.active_pane,
+            self.state.active_editor.cursor_line,
+            self.state.active_editor.cursor_col,
+            self.state.active_editor.wysiwyg_cursor,
+            self.state.active_editor.doc_revision,
             self.state.active_doc_index,
         );
+        // A tab switch installs a different Editor with its own scroll position; do not
+        // override it with a scroll-to-caret pass triggered by the changed cursor fields.
         if editor_cursor_before != editor_cursor_after
             && !is_wheel
+            && self.state.active_editor_target == editor_target_before
             && self.state.dragging_text().is_none()
             && self.state.dragging_scroll().is_none()
         {
-            let scroll_before = (self.state.doc_scroll_y, self.state.wysiwyg_scroll_y);
+            let scroll_before = (
+                self.state.active_editor.doc_scroll_y,
+                self.state.active_editor.wysiwyg_scroll_y,
+            );
             if pl_view::ensure_editor_cursor_visible(
                 &mut self.state,
                 &self.cache,
@@ -703,7 +746,7 @@ impl App for PlumarkApp {
                 measurer,
             ) && self.state.mode == ViewMode::Split
             {
-                let changed = if self.state.doc_scroll_y != scroll_before.0 {
+                let changed = if self.state.active_editor.doc_scroll_y != scroll_before.0 {
                     ScrollTarget::Doc
                 } else {
                     ScrollTarget::Wysiwyg
@@ -969,15 +1012,14 @@ impl PlumarkApp {
         let cursor = day.body.cursor;
         let selection = day.body.selection;
         let preedit = day.body.preedit.clone();
-        let revision = journals.revision;
 
         let mut lines: Vec<String> = body.split('\n').map(str::to_owned).collect();
         if lines.is_empty() {
             lines.push(String::new());
         }
         let virtual_index = pl_view::journals::doc_index(&self.state, day_index);
-        self.state.lines = lines;
-        self.state.doc_revision = revision;
+        self.state.active_editor.lines = lines;
+        self.state.bump_doc_revision();
         self.state.active_doc_index = virtual_index;
         self.state.clear_edit_history();
         self.state.set_document_cursor(cursor, false);
@@ -985,8 +1027,8 @@ impl PlumarkApp {
             self.state
                 .select_document_range(selection.start(), selection.end());
         }
-        self.state.wysiwyg_preedit = preedit;
-        self.state.editor_preedit.clear();
+        self.state.active_editor.wysiwyg_preedit = preedit;
+        self.state.active_editor.editor_preedit.clear();
         self.journal_day = Some(day_index);
     }
 
@@ -1004,7 +1046,7 @@ impl PlumarkApp {
             self.auto_save_deadline = None;
             return;
         }
-        let revision = self.state.content_revision;
+        let revision = self.state.active_editor.content_revision;
         if revision != self.auto_save_revision {
             self.auto_save_revision = revision;
             self.auto_save_deadline = Some(Instant::now() + AUTO_SAVE_DELAY);
@@ -1034,10 +1076,10 @@ impl PlumarkApp {
             return;
         }
         let source = self.state.source_text();
-        let cursor = self.state.wysiwyg_cursor;
+        let cursor = self.state.active_editor.wysiwyg_cursor;
         let selection = self.state.selection_range();
-        let preedit = self.state.wysiwyg_preedit.clone();
-        let revision = self.state.doc_revision;
+        let preedit = self.state.active_editor.wysiwyg_preedit.clone();
+        let revision = self.state.active_editor.doc_revision;
         if let Some(journals) = self.state.journals_mut() {
             if let Some(day) = journals.days.get_mut(day_index) {
                 if day.body.text != source {
@@ -1618,13 +1660,16 @@ impl PlumarkApp {
                 } else if key.starts_with("Meta") || key.starts_with("Super") {
                     self.state.modifiers.meta = true;
                 }
-                let scroll_before = (self.state.doc_scroll_y, self.state.wysiwyg_scroll_y);
+                let scroll_before = (
+                    self.state.active_editor.doc_scroll_y,
+                    self.state.active_editor.wysiwyg_scroll_y,
+                );
                 self.handle_key(&key, text.as_deref(), focus);
                 self.state.refresh_slash_menu();
                 if self.state.mode == ViewMode::Split {
-                    if self.state.doc_scroll_y != scroll_before.0 {
+                    if self.state.active_editor.doc_scroll_y != scroll_before.0 {
                         self.sync_split_scroll(ScrollTarget::Doc, measurer);
-                    } else if self.state.wysiwyg_scroll_y != scroll_before.1 {
+                    } else if self.state.active_editor.wysiwyg_scroll_y != scroll_before.1 {
                         self.sync_split_scroll(ScrollTarget::Wysiwyg, measurer);
                     }
                 }
@@ -1644,8 +1689,8 @@ impl PlumarkApp {
             }
             Event::ImeEnabled => {}
             Event::ImeDisabled => {
-                self.state.editor_preedit.clear();
-                self.state.wysiwyg_preedit.clear();
+                self.state.active_editor.editor_preedit.clear();
+                self.state.active_editor.wysiwyg_preedit.clear();
                 self.state.chat_input.clear_preedit();
                 self.state.chat_history.input.clear_preedit();
                 self.state.search.input.clear_preedit();
@@ -1832,7 +1877,7 @@ impl PlumarkApp {
                 focus.focus(ids::EDITOR);
             }
             EmojiTarget::Wysiwyg => {
-                pl_edit::insert_at_cursor(&mut self.state, &code);
+                pl_edit::insert_at_cursor(self.state.editor_mut(), &code);
                 focus.focus(ids::WYSIWYG_PANE);
             }
             EmojiTarget::Chat => {
@@ -2110,7 +2155,7 @@ impl PlumarkApp {
 
     /// Invalidate layout caches when font, wrapping, or image settings change.
     fn invalidate_layouts(&mut self) {
-        self.state.doc_revision = self.state.doc_revision.wrapping_add(1);
+        self.state.invalidate_all_editor_revisions();
         if let Some(journals) = self.state.journals_mut() {
             journals.revision = journals.revision.wrapping_add(1);
         }
@@ -2666,7 +2711,7 @@ impl PlumarkApp {
         } else {
             return false;
         }
-        focus.focus(pane_id(self.state.active_pane));
+        focus.focus(pane_id(self.state.active_editor.active_pane));
         true
     }
 
@@ -2702,9 +2747,9 @@ impl PlumarkApp {
                     pane.y,
                     pane.height,
                     pane.height + max_scroll,
-                    self.state.doc_scroll_y,
+                    self.state.active_editor.doc_scroll_y,
                 );
-                (geometry, self.state.doc_scroll_y)
+                (geometry, self.state.active_editor.doc_scroll_y)
             }
             ScrollTarget::Wysiwyg => {
                 let (_, pane) = pl_view::panes(&self.state);
@@ -2718,9 +2763,9 @@ impl PlumarkApp {
                     pane.y,
                     pane.height,
                     pane.height + max_scroll,
-                    self.state.wysiwyg_scroll_y,
+                    self.state.active_editor.wysiwyg_scroll_y,
                 );
-                (geometry, self.state.wysiwyg_scroll_y)
+                (geometry, self.state.active_editor.wysiwyg_scroll_y)
             }
             ScrollTarget::Tree => {
                 let viewport = pl_view::sidebar_tree_rect(&self.state);
@@ -2827,7 +2872,7 @@ impl PlumarkApp {
         let offset = offset.min(self.state.source_text().len());
         self.state.set_active_pane(EditorPane::Wysiwyg);
         self.state.set_wysiwyg_cursor(offset);
-        pl_edit::toggle_task_at_cursor(&mut self.state);
+        pl_edit::toggle_task_at_cursor(self.state.editor_mut());
         self.state.set_wysiwyg_cursor(offset);
         focus.focus(ids::WYSIWYG_PANE);
         self.sync_journal_day();
@@ -3335,7 +3380,15 @@ impl PlumarkApp {
             self.state.refresh_file_tree(pl_vault::scan_tree(&root));
         }
         if self.state.is_journals_active() {
-            self.project_journal_day();
+            // The Journals tab owns its own Editor; only project when the date's body changed.
+            let body_changed = self
+                .state
+                .journals()
+                .and_then(|journals| journals.active_day())
+                .is_some_and(|day| day.body.text != self.state.active_editor.source_text());
+            if body_changed {
+                self.project_journal_day();
+            }
             focus.focus(ids::WYSIWYG_PANE);
         }
         if self.state.is_calendar_active() {
@@ -3415,7 +3468,7 @@ impl PlumarkApp {
             let offset = offset.min(self.state.source_text().len());
             self.state.set_active_pane(EditorPane::Wysiwyg);
             self.state.set_wysiwyg_cursor(offset);
-            pl_edit::toggle_task_at_cursor(&mut self.state);
+            pl_edit::toggle_task_at_cursor(self.state.editor_mut());
             self.state.set_wysiwyg_cursor(offset);
             focus.focus(ids::WYSIWYG_PANE);
             return;
@@ -3442,7 +3495,7 @@ impl PlumarkApp {
                 return;
             };
             self.state.open_doc(doc_index);
-            focus.focus(pane_id(self.state.active_pane));
+            focus.focus(pane_id(self.state.active_editor.active_pane));
             return;
         }
         if id == ids::SEARCH_CASE_TOGGLE {
@@ -3619,7 +3672,7 @@ impl PlumarkApp {
             id,
             ids::MODE_TOGGLE | ids::SOURCE_TOOL | ids::BLOCKS_TOOL | ids::SPLIT_TOOL
         ) {
-            focus.focus(pane_id(self.state.active_pane));
+            focus.focus(pane_id(self.state.active_editor.active_pane));
         }
     }
 
@@ -3731,7 +3784,7 @@ impl PlumarkApp {
         } else if focus.is_focused(ids::EDITOR) {
             self.state.insert_text(&text);
         } else if focus.is_focused(ids::WYSIWYG_PANE) {
-            pl_edit::insert_at_cursor(&mut self.state, &text);
+            pl_edit::insert_at_cursor(self.state.editor_mut(), &text);
         } else if focus.is_focused(ids::JOURNALS_PANE) {
             if let Some(journals) = self.state.journals_mut() {
                 journals.insert_text(&text);
@@ -3756,7 +3809,7 @@ impl PlumarkApp {
         } else if focus.is_focused(ids::EDITOR) {
             self.state.insert_text(&markdown);
         } else if focus.is_focused(ids::WYSIWYG_PANE) {
-            pl_edit::insert_at_cursor(&mut self.state, &markdown);
+            pl_edit::insert_at_cursor(self.state.editor_mut(), &markdown);
         } else if focus.is_focused(ids::JOURNALS_PANE) {
             if let Some(journals) = self.state.journals_mut() {
                 journals.insert_text(&markdown);
@@ -3781,10 +3834,10 @@ impl PlumarkApp {
             return;
         }
         let source = self.state.source_text();
-        let (start, end) = self
-            .state
-            .selection_range()
-            .unwrap_or((self.state.wysiwyg_cursor, self.state.wysiwyg_cursor));
+        let (start, end) = self.state.selection_range().unwrap_or((
+            self.state.active_editor.wysiwyg_cursor,
+            self.state.active_editor.wysiwyg_cursor,
+        ));
         let end = end.min(source.len());
         let start = start.min(end);
         let selected = &source[start..end];
@@ -3830,10 +3883,10 @@ impl PlumarkApp {
             return;
         }
         let source = self.state.source_text();
-        let (start, end) = self
-            .state
-            .selection_range()
-            .unwrap_or((self.state.wysiwyg_cursor, self.state.wysiwyg_cursor));
+        let (start, end) = self.state.selection_range().unwrap_or((
+            self.state.active_editor.wysiwyg_cursor,
+            self.state.active_editor.wysiwyg_cursor,
+        ));
         let start = start.min(source.len());
         let end = end.min(source.len()).max(start);
         let last = if end > start { end - 1 } else { start };
@@ -3923,7 +3976,7 @@ impl PlumarkApp {
         let Some((first, last)) = self.block_line_range(start, end) else {
             return;
         };
-        let mut lines = self.state.lines.clone();
+        let mut lines = self.state.active_editor.lines.clone();
         if first >= lines.len() {
             return;
         }
@@ -3941,7 +3994,7 @@ impl PlumarkApp {
         let Some((first, last)) = self.block_line_range(start, end) else {
             return;
         };
-        let mut lines = self.state.lines.clone();
+        let mut lines = self.state.active_editor.lines.clone();
         if first >= lines.len() {
             return;
         }
@@ -3957,7 +4010,7 @@ impl PlumarkApp {
         let Some((_, last)) = self.block_line_range(start, end) else {
             return;
         };
-        let mut lines = self.state.lines.clone();
+        let mut lines = self.state.active_editor.lines.clone();
         let at = (last.saturating_add(1)).min(lines.len());
         lines.insert(at, String::new());
         self.replace_lines(lines, at, 0);
@@ -3969,7 +4022,7 @@ impl PlumarkApp {
         let Some((first, last)) = self.block_line_range(start, end) else {
             return;
         };
-        let mut lines = self.state.lines.clone();
+        let mut lines = self.state.active_editor.lines.clone();
         if first >= lines.len() {
             return;
         }
@@ -4042,7 +4095,7 @@ impl PlumarkApp {
         let Some((first, last)) = self.block_line_range(menu.block_start, menu.block_end) else {
             return;
         };
-        let mut lines = self.state.lines.clone();
+        let mut lines = self.state.active_editor.lines.clone();
         if first >= lines.len() {
             return;
         }
@@ -4188,12 +4241,12 @@ impl PlumarkApp {
         if hit.kind == pl_core::SearchHitKind::Filename {
             self.state.search.selected = index;
             self.state.close_search();
-            focus.focus(pane_id(self.state.active_pane));
+            focus.focus(pane_id(self.state.active_editor.active_pane));
             return;
         }
         self.state
             .select_document_range(hit.byte_start, hit.byte_end);
-        let (target, line_height) = match self.state.active_pane {
+        let (target, line_height) = match self.state.active_editor.active_pane {
             EditorPane::Source => (ScrollTarget::Doc, pl_theme::SOURCE_LINE_HEIGHT),
             EditorPane::Wysiwyg => (ScrollTarget::Wysiwyg, pl_theme::WYSIWYG_LINE_HEIGHT),
         };
@@ -4205,14 +4258,14 @@ impl PlumarkApp {
         );
         self.state.search.selected = index;
         self.state.close_search();
-        focus.focus(pane_id(self.state.active_pane));
+        focus.focus(pane_id(self.state.active_editor.active_pane));
     }
 
     /// Open a recent-file row from the search dialog and close the overlay.
     fn open_search_recent(&mut self, index: usize, focus: &mut FocusState) {
         self.state.open_recent_file(index);
         self.state.close_search();
-        focus.focus(pane_id(self.state.active_pane));
+        focus.focus(pane_id(self.state.active_editor.active_pane));
     }
 
     /// Jump between a footnote reference and its definition (or back to the first reference).
@@ -4232,7 +4285,7 @@ impl PlumarkApp {
             target,
         );
         self.sync_split_scroll(ScrollTarget::Wysiwyg, measurer);
-        focus.focus(pane_id(self.state.active_pane));
+        focus.focus(pane_id(self.state.active_editor.active_pane));
     }
 
     /// Click an OUTLINE/TASKS entry: jump to the source line in ordinary notes, or to the corresponding date segment for a Journals task.
@@ -4251,7 +4304,7 @@ impl PlumarkApp {
         }
         self.state.set_document_cursor(offset, false);
         let line = self.state.line_col_from_byte(offset).0;
-        let (target, line_height) = match self.state.active_pane {
+        let (target, line_height) = match self.state.active_editor.active_pane {
             EditorPane::Source => (ScrollTarget::Doc, pl_theme::SOURCE_LINE_HEIGHT),
             EditorPane::Wysiwyg => (ScrollTarget::Wysiwyg, pl_theme::WYSIWYG_LINE_HEIGHT),
         };
@@ -4262,7 +4315,7 @@ impl PlumarkApp {
             self.state.viewport_height as i32 / 2,
         );
         self.sync_split_scroll(target, measurer);
-        focus.focus(pane_id(self.state.active_pane));
+        focus.focus(pane_id(self.state.active_editor.active_pane));
     }
 
     /// Switch to the corresponding date in Journals, scroll that date segment into view, and place the caret on the task line.
@@ -4604,7 +4657,7 @@ impl PlumarkApp {
                 "Home" => self.state.move_cursor_home(),
                 "End" => self.state.move_cursor_end(),
                 "Escape" => {
-                    self.state.selection = None;
+                    self.state.active_editor.selection = None;
                     focus.clear();
                 }
                 _ => {
@@ -4663,7 +4716,7 @@ impl PlumarkApp {
             } else {
                 (slash_offset, "")
             };
-        let end = self.state.wysiwyg_cursor;
+        let end = self.state.active_editor.wysiwyg_cursor;
         let replacement = format!("{indent}{prefix}");
         self.state
             .replace_document_bytes(replace_start, end, &replacement);
@@ -4718,16 +4771,16 @@ impl PlumarkApp {
             None
         };
         match key {
-            "Backspace" => pl_edit::backspace_at_cursor(&mut self.state),
-            "Delete" => pl_edit::delete_forward_at_cursor(&mut self.state),
+            "Backspace" => pl_edit::backspace_at_cursor(self.state.editor_mut()),
+            "Delete" => pl_edit::delete_forward_at_cursor(self.state.editor_mut()),
             "Enter" | "NumpadEnter" => {
                 // Enter on an empty list item ends the current block; even if IME left a stale Shift state,
                 // it must not be turned into a hard line break, otherwise the caret would stay after the previous list.
-                let empty_block = pl_edit::is_empty_block_at_cursor(&self.state);
+                let empty_block = pl_edit::is_empty_block_at_cursor(self.state.active_editor());
                 if self.state.modifiers.shift && !empty_block {
-                    pl_edit::hard_break_at_cursor(&mut self.state);
+                    pl_edit::hard_break_at_cursor(self.state.editor_mut());
                 } else {
-                    pl_edit::paragraph_break_at_cursor(&mut self.state);
+                    pl_edit::paragraph_break_at_cursor(self.state.editor_mut());
                 }
             }
             "ArrowLeft" => self.state.move_wysiwyg_cursor_chars(-1),
@@ -4735,25 +4788,31 @@ impl PlumarkApp {
             "ArrowUp" => self.move_wysiwyg_line(-1),
             "ArrowDown" => self.move_wysiwyg_line(1),
             "Home" => {
-                let line = self.state.line_col_from_byte(self.state.wysiwyg_cursor).0;
+                let line = self
+                    .state
+                    .line_col_from_byte(self.state.active_editor.wysiwyg_cursor)
+                    .0;
                 let offset = self.state.byte_from_line_col(line, 0);
                 self.state
                     .set_document_cursor(offset, self.state.modifiers.shift);
             }
             "End" => {
-                let line = self.state.line_col_from_byte(self.state.wysiwyg_cursor).0;
+                let line = self
+                    .state
+                    .line_col_from_byte(self.state.active_editor.wysiwyg_cursor)
+                    .0;
                 let offset = self.state.byte_from_line_col(line, usize::MAX);
                 self.state
                     .set_document_cursor(offset, self.state.modifiers.shift);
             }
             "Escape" => {
-                self.state.selection = None;
+                self.state.active_editor.selection = None;
                 focus.clear();
             }
-            "Tab" => pl_edit::insert_at_cursor(&mut self.state, "  "),
+            "Tab" => pl_edit::insert_at_cursor(self.state.editor_mut(), "  "),
             _ => {
                 if let Some(text) = text {
-                    pl_edit::insert_at_cursor(&mut self.state, text);
+                    pl_edit::insert_at_cursor(self.state.editor_mut(), text);
                 }
             }
         }
@@ -4764,8 +4823,10 @@ impl PlumarkApp {
     }
 
     fn move_wysiwyg_line(&mut self, delta: i32) {
-        let (line, col) = self.state.line_col_from_byte(self.state.wysiwyg_cursor);
-        let line_count = self.state.lines.len();
+        let (line, col) = self
+            .state
+            .line_col_from_byte(self.state.active_editor.wysiwyg_cursor);
+        let line_count = self.state.active_editor.lines.len();
         let target = (line as i32 + delta).clamp(0, line_count.saturating_sub(1) as i32) as usize;
         let offset = self.state.byte_from_line_col(target, col);
         self.state
@@ -5108,7 +5169,8 @@ mod tests {
         };
         app.state.docs = pl_core::mock::docs();
         app.state.tabs = pl_core::mock::initial_tabs();
-        app.state.lines = vec!["hello world".to_owned()];
+        app.state.active_editor.lines = vec!["hello world".to_owned()];
+        app.state.active_editor_target = Some(pl_core::TabTarget::Doc(0));
         app.state.chat_input.set_text("hello world");
         app
     }
@@ -5249,7 +5311,7 @@ mod tests {
         app.state.tabs.clear();
         app.state.active_doc_index = 0;
         app.state.active_tab = 0;
-        app.state.lines.clear();
+        app.state.active_editor.lines.clear();
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("first.md"), "# first").unwrap();
         std::fs::write(root.join("second.md"), "# second\n\nbody").unwrap();
@@ -5289,8 +5351,8 @@ mod tests {
         assert_eq!(app.state.side_panel_page, SidePanelPage::Related);
         assert_eq!(app.state.mode, ViewMode::Source);
         assert_eq!(app.state.document_offset(), 3);
-        assert_eq!(app.state.doc_scroll_y, 12);
-        assert_eq!(app.state.wysiwyg_scroll_y, 8);
+        assert_eq!(app.state.active_editor.doc_scroll_y, 12);
+        assert_eq!(app.state.active_editor.wysiwyg_scroll_y, 8);
         assert!(!app.state.is_tree_root_expanded());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -5370,6 +5432,103 @@ mod tests {
         assert!(!restored.state.is_tree_root_expanded());
         assert!(restored.state.is_dir_expanded(Path::new("daily")));
         assert!(!restored.state.is_dir_expanded(Path::new("Journals")));
+    }
+
+    #[test]
+    fn session_round_trip_preserves_each_tabs_editor_state() {
+        let (mut app, root) = temp_vault_app();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("first.md"), "# first\n\nbody").unwrap();
+        app.state.docs[0].path = Some(root.join("first.md"));
+        app.state.active_editor.wysiwyg_cursor = 4;
+        app.state.active_editor.doc_scroll_y = 18;
+        app.state.active_editor.wysiwyg_scroll_y = 24;
+        app.state.activate_tab(1);
+        app.state.active_editor.wysiwyg_cursor = 0;
+        app.state.active_editor.doc_scroll_y = 55;
+        app.state.activate_tab(2);
+        app.state.active_editor.doc_scroll_y = 9;
+
+        let session = session_state(&app.state);
+        assert_eq!(session.tab_editors.len(), session.tabs.len());
+        let text = pl_config::render_session(&session);
+        let parsed = pl_config::parse_session(&text).expect("session JSON parses");
+        assert_eq!(parsed.tab_editors, session.tab_editors);
+
+        let (mut restored, restored_root) = temp_vault_app();
+        std::fs::create_dir_all(&restored_root).unwrap();
+        std::fs::write(restored_root.join("first.md"), "# first\n\nbody").unwrap();
+        restored.state.docs = app.state.docs.clone();
+        restored.state.active_editor_target = None;
+        restored.state.editors.clear();
+        restore_session(&mut restored.state, parsed);
+        assert_eq!(restored.state.active_editor.doc_scroll_y, 9);
+        restored.state.activate_tab(0);
+        assert_eq!(restored.state.active_editor.doc_scroll_y, 18);
+        assert_eq!(restored.state.active_editor.wysiwyg_scroll_y, 24);
+        restored.state.activate_tab(1);
+        assert_eq!(restored.state.active_editor.doc_scroll_y, 55);
+    }
+
+    #[test]
+    fn tab_switch_event_preserves_scroll_instead_of_scrolling_to_caret() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+        app.state.tabs = vec![TabTarget::Doc(0), TabTarget::Doc(1)];
+        app.state.active_tab = 0;
+        app.state.active_editor_target = Some(TabTarget::Doc(0));
+        app.state.editors.clear();
+        app.state.active_editor.doc_scroll_y = 180;
+        app.state.active_editor.wysiwyg_scroll_y = 240;
+
+        app.event(
+            Event::PointerDown {
+                x: 200,
+                y: 40,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::tab(1)),
+            &mut measurer,
+        );
+        app.event(
+            Event::PointerUp {
+                x: 200,
+                y: 40,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::tab(1)),
+            &mut measurer,
+        );
+        assert_eq!(app.state.active_tab, 1);
+        assert_eq!(app.state.active_editor.doc_scroll_y, 0);
+        assert_eq!(app.state.active_editor.wysiwyg_scroll_y, 0);
+
+        app.event(
+            Event::PointerDown {
+                x: 100,
+                y: 40,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::tab(0)),
+            &mut measurer,
+        );
+        app.event(
+            Event::PointerUp {
+                x: 100,
+                y: 40,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::tab(0)),
+            &mut measurer,
+        );
+        assert_eq!(app.state.active_tab, 0);
+        assert_eq!(app.state.active_editor.doc_scroll_y, 180);
+        assert_eq!(app.state.active_editor.wysiwyg_scroll_y, 240);
     }
 
     #[test]
@@ -5519,7 +5678,7 @@ mod tests {
     #[test]
     fn side_panel_tabs_switch_and_related_item_opens_doc() {
         let mut app = test_app();
-        app.state.lines = app.state.docs[0]
+        app.state.active_editor.lines = app.state.docs[0]
             .content
             .split('\n')
             .map(str::to_owned)
@@ -5570,7 +5729,7 @@ mod tests {
     #[test]
     fn clicking_outline_row_moves_editor_cursor_to_that_heading() {
         let mut app = test_app();
-        app.state.lines = vec![
+        app.state.active_editor.lines = vec![
             "# Recent".to_owned(),
             "## headline2".to_owned(),
             "- [ ] todo".to_owned(),
@@ -5580,18 +5739,18 @@ mod tests {
         app.handle_click(Some(ids::related_detail_row(1)), &mut focus, &mut measurer);
         let source = app.state.source_text();
         assert_eq!(
-            app.state.wysiwyg_cursor,
+            app.state.active_editor.wysiwyg_cursor,
             source.find("## headline2").unwrap()
         );
-        assert_eq!(app.state.cursor_line, 1);
+        assert_eq!(app.state.active_editor.cursor_line, 1);
     }
 
     #[test]
     fn clicking_footnote_jump_moves_editor_cursor_to_target() {
         let mut app = test_app();
         let source = "A footnote[^1].\n\n[^1]: Footnote body.\n";
-        app.state.lines = source.lines().map(str::to_owned).collect();
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = source.lines().map(str::to_owned).collect();
+        app.state.active_editor.doc_revision += 1;
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
 
@@ -5602,8 +5761,8 @@ mod tests {
             &mut focus,
             &mut measurer,
         );
-        assert_eq!(app.state.wysiwyg_cursor, definition);
-        assert_eq!(app.state.cursor_line, 2);
+        assert_eq!(app.state.active_editor.wysiwyg_cursor, definition);
+        assert_eq!(app.state.active_editor.cursor_line, 2);
         assert!(focus.is_focused(ids::WYSIWYG_PANE));
 
         app.handle_click(
@@ -5611,8 +5770,8 @@ mod tests {
             &mut focus,
             &mut measurer,
         );
-        assert_eq!(app.state.wysiwyg_cursor, reference);
-        assert_eq!(app.state.cursor_line, 0);
+        assert_eq!(app.state.active_editor.wysiwyg_cursor, reference);
+        assert_eq!(app.state.active_editor.cursor_line, 0);
     }
 
     #[test]
@@ -5623,8 +5782,8 @@ mod tests {
             body.push_str(&format!("Line {i} with some text.\n\n"));
         }
         body.push_str("A footnote[^1].\n\n[^1]: Footnote body.\n");
-        app.state.lines = body.lines().map(str::to_owned).collect();
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = body.lines().map(str::to_owned).collect();
+        app.state.active_editor.doc_revision += 1;
         let source = app.state.source_text();
         let definition = source.find("[^1]:").unwrap();
         let reference = source.find("[^1]").unwrap();
@@ -5641,21 +5800,21 @@ mod tests {
         let max_scroll =
             pl_view::wysiwyg_max_scroll(&app.state, &app.cache, &app.layout_cache, &mut measurer);
         assert!(max_scroll > 0);
-        assert!(app.state.wysiwyg_scroll_y <= max_scroll);
+        assert!(app.state.active_editor.wysiwyg_scroll_y <= max_scroll);
         let layout = app.layout_cache.get_or_layout_with_images_and_details(
             app.state.active_doc_index,
-            app.state.doc_revision,
+            app.state.active_editor.doc_revision,
             &source,
             text_rect,
             &app.cache,
             &mut measurer,
             &[],
             app.state.settings.values.show_remote_images,
-            &app.state.collapsed_details,
-            app.state.details_revision,
+            &app.state.active_editor.collapsed_details,
+            app.state.active_editor.details_revision,
         );
         let caret = pl_view::wysiwyg::offset_to_point(&layout, definition).expect("caret");
-        let y = caret.baseline - app.state.wysiwyg_scroll_y;
+        let y = caret.baseline - app.state.active_editor.wysiwyg_scroll_y;
         assert!(
             y >= pane.y && y <= pane.bottom(),
             "definition caret {y} outside pane {}..{}",
@@ -5668,9 +5827,9 @@ mod tests {
             &mut focus,
             &mut measurer,
         );
-        assert!(app.state.wysiwyg_scroll_y <= max_scroll);
+        assert!(app.state.active_editor.wysiwyg_scroll_y <= max_scroll);
         let caret = pl_view::wysiwyg::offset_to_point(&layout, reference).expect("caret");
-        let y = caret.baseline - app.state.wysiwyg_scroll_y;
+        let y = caret.baseline - app.state.active_editor.wysiwyg_scroll_y;
         assert!(
             y >= pane.y && y <= pane.bottom(),
             "reference caret {y} outside pane {}..{}",
@@ -5682,7 +5841,7 @@ mod tests {
     #[test]
     fn clicking_task_row_moves_editor_cursor_to_that_task() {
         let mut app = test_app();
-        app.state.lines = vec![
+        app.state.active_editor.lines = vec![
             "# Recent".to_owned(),
             "## headline2".to_owned(),
             "- [ ] todo".to_owned(),
@@ -5691,14 +5850,17 @@ mod tests {
         let mut measurer = rr_shell::ApproxMeasurer;
         app.handle_click(Some(ids::related_detail_row(2)), &mut focus, &mut measurer);
         let source = app.state.source_text();
-        assert_eq!(app.state.wysiwyg_cursor, source.find("- [ ] todo").unwrap());
-        assert_eq!(app.state.cursor_line, 2);
+        assert_eq!(
+            app.state.active_editor.wysiwyg_cursor,
+            source.find("- [ ] todo").unwrap()
+        );
+        assert_eq!(app.state.active_editor.cursor_line, 2);
     }
 
     #[test]
     fn clicking_sixth_task_row_still_moves_editor_cursor() {
         let mut app = test_app();
-        app.state.lines = vec![
+        app.state.active_editor.lines = vec![
             "# Recent".to_owned(),
             "## headline2".to_owned(),
             "- [ ] task 1".to_owned(),
@@ -5713,10 +5875,10 @@ mod tests {
         app.handle_click(Some(ids::related_detail_row(7)), &mut focus, &mut measurer);
         let source = app.state.source_text();
         assert_eq!(
-            app.state.wysiwyg_cursor,
+            app.state.active_editor.wysiwyg_cursor,
             source.find("- [ ] task 6").unwrap()
         );
-        assert_eq!(app.state.cursor_line, 7);
+        assert_eq!(app.state.active_editor.cursor_line, 7);
     }
 
     #[test]
@@ -5734,6 +5896,8 @@ mod tests {
         assert_eq!(app.state.active_tab_target(), Some(TabTarget::Calendar));
         assert!(app.state.is_calendar_active());
         assert!(focus.is_focused(ids::CALENDAR_PANE));
+        assert_eq!(app.state.source_text(), "");
+        app.state.activate_tab(0);
         assert_eq!(app.state.source_text(), source);
     }
 
@@ -5932,9 +6096,9 @@ mod tests {
     fn wheel_delta_is_inverted_before_scrolling() {
         let mut app = test_app();
         app.state.resize(1112, 647);
-        app.state.lines = (0..200).map(|index| format!("line {index}")).collect();
+        app.state.active_editor.lines = (0..200).map(|index| format!("line {index}")).collect();
         app.state.set_mode(ViewMode::Source);
-        app.state.doc_scroll_y = 100;
+        app.state.active_editor.doc_scroll_y = 100;
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
 
@@ -5948,7 +6112,7 @@ mod tests {
             None,
             &mut measurer,
         );
-        assert_eq!(app.state.doc_scroll_y, 79);
+        assert_eq!(app.state.active_editor.doc_scroll_y, 79);
 
         app.state.chat_messages = (0..40)
             .map(|index| mock::ChatMessage {
@@ -5977,11 +6141,11 @@ mod tests {
     fn repeated_enter_keeps_source_caret_visible() {
         let mut app = test_app();
         app.state.resize(1112, 647);
-        app.state.lines = vec!["start".to_owned()];
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = vec!["start".to_owned()];
+        app.state.active_editor.doc_revision += 1;
         app.state.set_mode(ViewMode::Source);
-        app.state.cursor_line = 0;
-        app.state.cursor_col = 5;
+        app.state.active_editor.cursor_line = 0;
+        app.state.active_editor.cursor_col = 5;
         let mut focus = FocusState::default();
         focus.focus(ids::EDITOR);
         let mut measurer = rr_shell::ApproxMeasurer;
@@ -5999,40 +6163,42 @@ mod tests {
             );
             let layout = app.source_cache.get_or_layout(
                 app.state.active_doc_index,
-                app.state.doc_revision,
-                &app.state.lines,
+                app.state.active_editor.doc_revision,
+                &app.state.active_editor.lines,
                 pl_view::editor_text_rect(source),
                 app.state.settings.values.word_wrap,
                 &mut measurer,
             );
-            let byte = app
+            let byte = app.state.byte_from_line_col(
+                app.state.active_editor.cursor_line,
+                app.state.active_editor.cursor_col,
+            ) - app
                 .state
-                .byte_from_line_col(app.state.cursor_line, app.state.cursor_col)
-                - app.state.byte_from_line_col(app.state.cursor_line, 0);
+                .byte_from_line_col(app.state.active_editor.cursor_line, 0);
             let visual = pl_view::source_editor::cursor_visual_index(
                 &layout.visuals,
-                app.state.cursor_line,
+                app.state.active_editor.cursor_line,
                 byte,
             );
             let y = source.y
                 + pl_theme::SOURCE_TOP_PADDING
                 + visual as i32 * pl_theme::SOURCE_LINE_HEIGHT
-                - app.state.doc_scroll_y;
+                - app.state.active_editor.doc_scroll_y;
             assert!(
                 (source.y..source.bottom()).contains(&y),
                 "source caret left the pane at y={y}, scroll={}",
-                app.state.doc_scroll_y
+                app.state.active_editor.doc_scroll_y
             );
         }
-        assert!(app.state.doc_scroll_y > 0);
+        assert!(app.state.active_editor.doc_scroll_y > 0);
     }
 
     #[test]
     fn repeated_enter_keeps_wysiwyg_caret_visible() {
         let mut app = test_app();
         app.state.resize(1112, 647);
-        app.state.lines = vec!["start".to_owned()];
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = vec!["start".to_owned()];
+        app.state.active_editor.doc_revision += 1;
         app.state.set_mode(ViewMode::Wysiwyg);
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
@@ -6052,36 +6218,37 @@ mod tests {
             let source = app.state.source_text();
             let layout = app.layout_cache.get_or_layout_with_images_and_details(
                 app.state.active_doc_index,
-                app.state.doc_revision,
+                app.state.active_editor.doc_revision,
                 &source,
                 pl_view::editor_text_rect(pane),
                 &app.cache,
                 &mut measurer,
                 &[],
                 app.state.settings.values.show_remote_images,
-                &app.state.collapsed_details,
-                app.state.details_revision,
+                &app.state.active_editor.collapsed_details,
+                app.state.active_editor.details_revision,
             );
-            let point = pl_view::wysiwyg::offset_to_point(&layout, app.state.wysiwyg_cursor)
-                .expect("caret point");
-            let y = point.baseline - app.state.wysiwyg_scroll_y;
+            let point =
+                pl_view::wysiwyg::offset_to_point(&layout, app.state.active_editor.wysiwyg_cursor)
+                    .expect("caret point");
+            let y = point.baseline - app.state.active_editor.wysiwyg_scroll_y;
             assert!(
                 (pane.y..pane.bottom()).contains(&y),
                 "wysiwyg caret left the pane at y={y}, scroll={}",
-                app.state.wysiwyg_scroll_y
+                app.state.active_editor.wysiwyg_scroll_y
             );
         }
-        assert!(app.state.wysiwyg_scroll_y > 0);
+        assert!(app.state.active_editor.wysiwyg_scroll_y > 0);
     }
 
     #[test]
     fn split_wheel_scrolls_both_panes() {
         let mut app = test_app();
         app.state.resize(1112, 647);
-        app.state.lines = (0..200)
+        app.state.active_editor.lines = (0..200)
             .map(|index| format!("## Heading {index}"))
             .collect();
-        app.state.doc_revision += 1;
+        app.state.active_editor.doc_revision += 1;
         app.state.set_mode(ViewMode::Split);
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
@@ -6098,10 +6265,10 @@ mod tests {
             None,
             &mut measurer,
         );
-        assert!(app.state.doc_scroll_y > 0);
-        assert!(app.state.wysiwyg_scroll_y > 0);
+        assert!(app.state.active_editor.doc_scroll_y > 0);
+        assert!(app.state.active_editor.wysiwyg_scroll_y > 0);
 
-        let previous_doc = app.state.doc_scroll_y;
+        let previous_doc = app.state.active_editor.doc_scroll_y;
         let (_, preview) = pl_view::panes(&app.state);
         app.state.pointer = (preview.x + 20, preview.y + 100);
         app.event(
@@ -6114,7 +6281,7 @@ mod tests {
             None,
             &mut measurer,
         );
-        assert!(app.state.doc_scroll_y < previous_doc);
+        assert!(app.state.active_editor.doc_scroll_y < previous_doc);
     }
 
     #[test]
@@ -6626,7 +6793,7 @@ mod tests {
             Some((hit.byte_start, hit.byte_end))
         );
         assert!(!app.state.search_matches_in_active_doc().is_empty());
-        assert!(focus.is_focused(pane_id(app.state.active_pane)));
+        assert!(focus.is_focused(pane_id(app.state.active_editor.active_pane)));
     }
 
     #[test]
@@ -6817,7 +6984,7 @@ mod tests {
     #[test]
     fn case_toggle_changes_hit_count() {
         let mut app = test_app();
-        app.state.lines = vec!["Review review".to_owned()];
+        app.state.active_editor.lines = vec!["Review review".to_owned()];
         let mut focus = FocusState::default();
         press_ctrl(&mut app, "p", &mut focus);
         type_search(&mut app, "review", &mut focus);
@@ -6997,7 +7164,7 @@ mod tests {
         app.state.tabs.clear();
         app.state.active_tab = 0;
         app.state.active_doc_index = 0;
-        app.state.lines.clear();
+        app.state.active_editor.lines.clear();
         app.state
             .set_file_tree(root.clone(), pl_vault::scan_tree(&root));
         let mut focus = FocusState::default();
@@ -7074,50 +7241,50 @@ mod tests {
 
         app.handle_key("!", Some("!"), &mut focus);
         app.handle_key("!", Some("!"), &mut focus);
-        assert_eq!(app.state.lines[0], "hello world!!");
+        assert_eq!(app.state.active_editor.lines[0], "hello world!!");
 
         press_ctrl(&mut app, "z", &mut focus);
-        assert_eq!(app.state.lines[0], "hello world");
+        assert_eq!(app.state.active_editor.lines[0], "hello world");
         press_ctrl(&mut app, "y", &mut focus);
-        assert_eq!(app.state.lines[0], "hello world!!");
+        assert_eq!(app.state.active_editor.lines[0], "hello world!!");
     }
 
     #[test]
     fn ctrl_b_wraps_and_unwraps_markdown_selection() {
         let mut app = test_app();
-        app.state.lines = vec!["hello".to_owned()];
+        app.state.active_editor.lines = vec!["hello".to_owned()];
         app.state.select_document_range(0, 5);
         let mut focus = FocusState::default();
         focus.focus(ids::EDITOR);
 
         press_ctrl(&mut app, "b", &mut focus);
-        assert_eq!(app.state.lines[0], "**hello**");
+        assert_eq!(app.state.active_editor.lines[0], "**hello**");
         press_ctrl(&mut app, "b", &mut focus);
-        assert_eq!(app.state.lines[0], "hello");
+        assert_eq!(app.state.active_editor.lines[0], "hello");
         press_ctrl(&mut app, "z", &mut focus);
-        assert_eq!(app.state.lines[0], "**hello**");
+        assert_eq!(app.state.active_editor.lines[0], "**hello**");
     }
 
     #[test]
     fn ctrl_b_near_multibyte_character_does_not_panic() {
         let mut app = test_app();
-        app.state.lines = vec!["€€€€".to_owned()];
+        app.state.active_editor.lines = vec!["€€€€".to_owned()];
         app.state.set_document_cursor(3, false);
         let mut focus = FocusState::default();
         focus.focus(ids::EDITOR);
 
         press_ctrl(&mut app, "b", &mut focus);
-        assert_eq!(app.state.lines[0], "€****€€€");
+        assert_eq!(app.state.active_editor.lines[0], "€****€€€");
         assert_eq!(app.state.selection_range(), Some((5, 5)));
 
         let mut app = test_app();
-        app.state.lines = vec!["**€€€€".to_owned()];
+        app.state.active_editor.lines = vec!["**€€€€".to_owned()];
         app.state.set_document_cursor(2, false);
         let mut focus = FocusState::default();
         focus.focus(ids::EDITOR);
 
         press_ctrl(&mut app, "b", &mut focus);
-        assert_eq!(app.state.lines[0], "******€€€€");
+        assert_eq!(app.state.active_editor.lines[0], "******€€€€");
     }
 
     #[test]
@@ -7134,10 +7301,10 @@ mod tests {
         press_ctrl(&mut app, "c", &mut focus);
         assert_eq!(pl_clipboard::read_text().as_deref(), Some("hello"));
         press_ctrl(&mut app, "x", &mut focus);
-        assert_eq!(app.state.lines[0], " world");
+        assert_eq!(app.state.active_editor.lines[0], " world");
         app.state.set_document_cursor(0, false);
         press_ctrl(&mut app, "v", &mut focus);
-        assert_eq!(app.state.lines[0], "hello world");
+        assert_eq!(app.state.active_editor.lines[0], "hello world");
     }
 
     #[test]
@@ -7184,7 +7351,7 @@ mod tests {
         press_ctrl(&mut app, "ArrowLeft", &mut focus);
         assert_eq!(app.state.document_offset(), 6);
         press_ctrl(&mut app, "Backspace", &mut focus);
-        assert_eq!(app.state.lines[0], "world");
+        assert_eq!(app.state.active_editor.lines[0], "world");
     }
 
     #[test]
@@ -7315,14 +7482,14 @@ mod tests {
             ),
         ];
         for (id, initial, expected) in cases {
-            app.state.lines = initial.into_iter().map(str::to_owned).collect();
-            app.state.doc_revision += 1;
+            app.state.active_editor.lines = initial.into_iter().map(str::to_owned).collect();
+            app.state.active_editor.doc_revision += 1;
             let len = app.state.source_text().len();
             app.state.select_document_range(0, len);
             app.state.open_context_menu(TextTarget::Source, (10, 10));
 
             app.handle_click(Some(id), &mut focus, &mut measurer);
-            assert_eq!(app.state.lines, expected);
+            assert_eq!(app.state.active_editor.lines, expected);
             assert!(app.state.context_menu().is_none());
             assert!(focus.is_focused(ids::EDITOR));
         }
@@ -7331,8 +7498,8 @@ mod tests {
     #[test]
     fn selection_toolbar_formats_current_selection() {
         let mut app = test_app();
-        app.state.lines = vec!["hello".to_owned()];
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = vec!["hello".to_owned()];
+        app.state.active_editor.doc_revision += 1;
         app.state.select_document_range(0, 5);
         app.state
             .open_selection_toolbar(TextTarget::Source, (300, 200));
@@ -7340,7 +7507,7 @@ mod tests {
         let mut measurer = rr_shell::ApproxMeasurer;
 
         app.handle_click(Some(ids::SELECTION_TOOL_BOLD), &mut focus, &mut measurer);
-        assert_eq!(app.state.lines[0], "**hello**");
+        assert_eq!(app.state.active_editor.lines[0], "**hello**");
         assert!(app.state.selection_toolbar().is_some());
         assert!(focus.is_focused(ids::EDITOR));
     }
@@ -7355,8 +7522,8 @@ mod tests {
         ];
         for (id, expected) in cases {
             let mut app = test_app();
-            app.state.lines = vec!["hello".to_owned()];
-            app.state.doc_revision += 1;
+            app.state.active_editor.lines = vec!["hello".to_owned()];
+            app.state.active_editor.doc_revision += 1;
             app.state.select_document_range(0, 5);
             app.state
                 .open_selection_toolbar(TextTarget::Source, (300, 200));
@@ -7364,7 +7531,7 @@ mod tests {
             let mut measurer = rr_shell::ApproxMeasurer;
 
             app.handle_click(Some(id), &mut focus, &mut measurer);
-            assert_eq!(app.state.lines[0], expected);
+            assert_eq!(app.state.active_editor.lines[0], expected);
         }
     }
 
@@ -7687,8 +7854,8 @@ mod tests {
     #[test]
     fn wysiwyg_enter_creates_a_new_paragraph() {
         let mut app = test_app();
-        app.state.lines = vec!["body".to_owned()];
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = vec!["body".to_owned()];
+        app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor(app.state.source_text().len());
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
@@ -7698,13 +7865,13 @@ mod tests {
         let caret_baseline = |app: &PlumarkApp, measurer: &mut rr_shell::ApproxMeasurer| {
             let layout = app.layout_cache.get_or_layout(
                 app.state.active_doc_index,
-                app.state.doc_revision,
+                app.state.active_editor.doc_revision,
                 &app.state.source_text(),
                 rect,
                 &app.cache,
                 measurer,
             );
-            pl_view::wysiwyg::offset_to_point(&layout, app.state.wysiwyg_cursor)
+            pl_view::wysiwyg::offset_to_point(&layout, app.state.active_editor.wysiwyg_cursor)
                 .unwrap()
                 .baseline
         };
@@ -7721,7 +7888,7 @@ mod tests {
         );
 
         assert_eq!(
-            app.state.lines,
+            app.state.active_editor.lines,
             vec!["body".to_owned(), String::new(), String::new()]
         );
         assert!(caret_baseline(&app, &mut measurer) > before);
@@ -7730,8 +7897,8 @@ mod tests {
     #[test]
     fn wysiwyg_shift_enter_inserts_hard_break() {
         let mut app = test_app();
-        app.state.lines = vec!["bodyend".to_owned()];
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = vec!["bodyend".to_owned()];
+        app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor("body".len());
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
@@ -7739,15 +7906,18 @@ mod tests {
 
         app.handle_key("Enter", None, &mut focus);
 
-        assert_eq!(app.state.lines, vec!["body  ".to_owned(), "end".to_owned()]);
-        assert_eq!(app.state.wysiwyg_cursor, "body  \n".len());
+        assert_eq!(
+            app.state.active_editor.lines,
+            vec!["body  ".to_owned(), "end".to_owned()]
+        );
+        assert_eq!(app.state.active_editor.wysiwyg_cursor, "body  \n".len());
     }
 
     #[test]
     fn wysiwyg_enter_continues_ordered_list() {
         let mut app = test_app();
-        app.state.lines = vec!["1. first".to_owned()];
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = vec!["1. first".to_owned()];
+        app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor(app.state.source_text().len());
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
@@ -7764,7 +7934,7 @@ mod tests {
         );
 
         assert_eq!(
-            app.state.lines,
+            app.state.active_editor.lines,
             vec!["1. first".to_owned(), "2. ".to_owned()]
         );
     }
@@ -7772,8 +7942,8 @@ mod tests {
     #[test]
     fn full_list_exit_flow_via_events() {
         let mut app = test_app();
-        app.state.lines = vec![String::new()];
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = vec![String::new()];
+        app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor(0);
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
@@ -7803,7 +7973,10 @@ mod tests {
             None,
             &mut measurer,
         );
-        assert_eq!(app.state.lines, vec!["* bar".to_owned(), "- ".to_owned()]);
+        assert_eq!(
+            app.state.active_editor.lines,
+            vec!["* bar".to_owned(), "- ".to_owned()]
+        );
 
         // Second Enter (empty list item): end the list and return to a normal paragraph.
         app.event(
@@ -7816,22 +7989,26 @@ mod tests {
             &mut measurer,
         );
         assert_eq!(
-            app.state.lines,
+            app.state.active_editor.lines,
             vec!["* bar".to_owned(), String::new(), String::new()]
         );
-        assert_eq!(app.state.wysiwyg_cursor, app.state.source_text().len());
+        assert_eq!(
+            app.state.active_editor.wysiwyg_cursor,
+            app.state.source_text().len()
+        );
 
         let rect = pl_view::editor_text_rect(pl_view::panes(&app.state).1);
         let layout = app.layout_cache.get_or_layout(
             app.state.active_doc_index,
-            app.state.doc_revision,
+            app.state.active_editor.doc_revision,
             &app.state.source_text(),
             rect,
             &app.cache,
             &mut measurer,
         );
-        let caret = pl_view::wysiwyg::offset_to_point(&layout, app.state.wysiwyg_cursor)
-            .expect("caret anchor");
+        let caret =
+            pl_view::wysiwyg::offset_to_point(&layout, app.state.active_editor.wysiwyg_cursor)
+                .expect("caret anchor");
         let item_baseline = layout
             .spans
             .iter()
@@ -7858,7 +8035,7 @@ mod tests {
             &mut measurer,
         );
         assert_eq!(
-            app.state.lines,
+            app.state.active_editor.lines,
             vec!["* bar".to_owned(), String::new(), "x".to_owned()]
         );
     }
@@ -7866,13 +8043,14 @@ mod tests {
     #[test]
     fn enter_between_two_quote_paragraphs_keeps_caret_on_new_quote_line() {
         let mut app = test_app();
-        app.state.lines = vec![
+        app.state.active_editor.lines = vec![
             "> quote 1".to_owned(),
             String::new(),
             "> quote 2".to_owned(),
         ];
-        app.state.doc_revision += 1;
-        app.state.set_wysiwyg_cursor(app.state.lines[0].len());
+        app.state.active_editor.doc_revision += 1;
+        app.state
+            .set_wysiwyg_cursor(app.state.active_editor.lines[0].len());
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
         let mut measurer = rr_shell::ApproxMeasurer;
@@ -7885,18 +8063,23 @@ mod tests {
             None,
             &mut measurer,
         );
-        assert_eq!(app.state.lines, vec!["> quote 1", "> ", "", "> quote 2"]);
+        assert_eq!(
+            app.state.active_editor.lines,
+            vec!["> quote 1", "> ", "", "> quote 2"]
+        );
 
         let rect = pl_view::editor_text_rect(pl_view::panes(&app.state).1);
         let layout = app.layout_cache.get_or_layout(
             app.state.active_doc_index,
-            app.state.doc_revision,
+            app.state.active_editor.doc_revision,
             &app.state.source_text(),
             rect,
             &app.cache,
             &mut measurer,
         );
-        let caret = pl_view::wysiwyg::offset_to_point(&layout, app.state.wysiwyg_cursor).unwrap();
+        let caret =
+            pl_view::wysiwyg::offset_to_point(&layout, app.state.active_editor.wysiwyg_cursor)
+                .unwrap();
         let following = pl_view::wysiwyg::offset_to_point(
             &layout,
             app.state.source_text().find("quote 2").unwrap(),
@@ -7908,8 +8091,8 @@ mod tests {
     #[test]
     fn quote_enter_then_click_and_type_keeps_marker_after_insertion() {
         let mut app = test_app();
-        app.state.lines = vec!["> abc1".to_owned(), "> abc2".to_owned()];
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = vec!["> abc1".to_owned(), "> abc2".to_owned()];
+        app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor(6);
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
@@ -7923,24 +8106,29 @@ mod tests {
             None,
             &mut measurer,
         );
-        assert_eq!(app.state.lines, vec!["> abc1", "> ", "> abc2"]);
+        assert_eq!(
+            app.state.active_editor.lines,
+            vec!["> abc1", "> ", "> abc2"]
+        );
 
         let rect = pl_view::editor_text_rect(pl_view::panes(&app.state).1);
         let layout = app.layout_cache.get_or_layout(
             app.state.active_doc_index,
-            app.state.doc_revision,
+            app.state.active_editor.doc_revision,
             &app.state.source_text(),
             rect,
             &app.cache,
             &mut measurer,
         );
-        let caret = pl_view::wysiwyg::offset_to_point(&layout, app.state.wysiwyg_cursor).unwrap();
+        let caret =
+            pl_view::wysiwyg::offset_to_point(&layout, app.state.active_editor.wysiwyg_cursor)
+                .unwrap();
         let hit = pl_view::wysiwyg::hit_to_offset(
             &layout,
             &app.state.source_text(),
             (caret.x, caret.baseline - 5),
         );
-        assert_eq!(hit, Some(app.state.wysiwyg_cursor));
+        assert_eq!(hit, Some(app.state.active_editor.wysiwyg_cursor));
 
         app.state.set_wysiwyg_cursor(hit.unwrap());
         app.event(
@@ -7952,14 +8140,17 @@ mod tests {
             None,
             &mut measurer,
         );
-        assert_eq!(app.state.lines, vec!["> abc1", "> x", "> abc2"]);
+        assert_eq!(
+            app.state.active_editor.lines,
+            vec!["> abc1", "> x", "> abc2"]
+        );
     }
 
     #[test]
     fn empty_list_item_enter_ends_list_even_with_stale_shift() {
         let mut app = test_app();
-        app.state.lines = vec!["* bar".to_owned(), "- ".to_owned()];
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = vec!["* bar".to_owned(), "- ".to_owned()];
+        app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor(app.state.source_text().len());
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
@@ -7978,20 +8169,21 @@ mod tests {
         );
 
         assert_eq!(
-            app.state.lines,
+            app.state.active_editor.lines,
             vec!["* bar".to_owned(), String::new(), String::new()]
         );
         let rect = pl_view::editor_text_rect(pl_view::panes(&app.state).1);
         let layout = app.layout_cache.get_or_layout(
             app.state.active_doc_index,
-            app.state.doc_revision,
+            app.state.active_editor.doc_revision,
             &app.state.source_text(),
             rect,
             &app.cache,
             &mut measurer,
         );
-        let caret = pl_view::wysiwyg::offset_to_point(&layout, app.state.wysiwyg_cursor)
-            .expect("caret anchor");
+        let caret =
+            pl_view::wysiwyg::offset_to_point(&layout, app.state.active_editor.wysiwyg_cursor)
+                .expect("caret anchor");
         assert_eq!(caret.x, rect.x, "caret should be at the new paragraph");
     }
 
@@ -8006,8 +8198,8 @@ mod tests {
             ),
         ] {
             let mut app = test_app();
-            app.state.lines = lines.into_iter().map(str::to_owned).collect();
-            app.state.doc_revision += 1;
+            app.state.active_editor.lines = lines.into_iter().map(str::to_owned).collect();
+            app.state.active_editor.doc_revision += 1;
             let marker_end = app.state.byte_from_line_col(1, usize::MAX);
             app.state.set_wysiwyg_cursor(marker_end);
             let mut focus = FocusState::default();
@@ -8025,28 +8217,29 @@ mod tests {
             );
 
             assert_eq!(
-                app.state.lines,
+                app.state.active_editor.lines,
                 expected_lines
                     .into_iter()
                     .map(str::to_owned)
                     .collect::<Vec<_>>()
             );
             assert_eq!(
-                app.state.wysiwyg_cursor,
+                app.state.active_editor.wysiwyg_cursor,
                 app.state.byte_from_line_col(expected_line, 0)
             );
 
             let rect = pl_view::editor_text_rect(pl_view::panes(&app.state).1);
             let layout = app.layout_cache.get_or_layout(
                 app.state.active_doc_index,
-                app.state.doc_revision,
+                app.state.active_editor.doc_revision,
                 &app.state.source_text(),
                 rect,
                 &app.cache,
                 &mut measurer,
             );
-            let caret = pl_view::wysiwyg::offset_to_point(&layout, app.state.wysiwyg_cursor)
-                .expect("caret anchor");
+            let caret =
+                pl_view::wysiwyg::offset_to_point(&layout, app.state.active_editor.wysiwyg_cursor)
+                    .expect("caret anchor");
             assert_eq!(
                 caret.x, rect.x,
                 "caret should sit on the following paragraph, not the previous list item"
@@ -8057,8 +8250,8 @@ mod tests {
     #[test]
     fn wysiwyg_typing_trailing_space_advances_caret() {
         let mut app = test_app();
-        app.state.lines = vec!["body".to_owned()];
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = vec!["body".to_owned()];
+        app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor(app.state.source_text().len());
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
@@ -8068,13 +8261,13 @@ mod tests {
         let mut caret_x = |app: &PlumarkApp| {
             let layout = app.layout_cache.get_or_layout(
                 app.state.active_doc_index,
-                app.state.doc_revision,
+                app.state.active_editor.doc_revision,
                 &app.state.source_text(),
                 rect,
                 &app.cache,
                 &mut measurer,
             );
-            pl_view::wysiwyg::offset_to_point(&layout, app.state.wysiwyg_cursor)
+            pl_view::wysiwyg::offset_to_point(&layout, app.state.active_editor.wysiwyg_cursor)
                 .expect("caret anchor")
                 .x
         };
@@ -8083,15 +8276,15 @@ mod tests {
         let after = caret_x(&app);
 
         assert_eq!(app.state.source_text(), "body ");
-        assert_eq!(app.state.wysiwyg_cursor, "body ".len());
+        assert_eq!(app.state.active_editor.wysiwyg_cursor, "body ".len());
         assert!(after > before, "caret should advance past the typed space");
     }
 
     #[test]
     fn wysiwyg_enter_on_empty_list_item_ends_list_and_starts_paragraph() {
         let mut app = test_app();
-        app.state.lines = vec!["First item".to_owned(), "- ".to_owned()];
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = vec!["First item".to_owned(), "- ".to_owned()];
+        app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor(app.state.source_text().len());
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
@@ -8108,23 +8301,27 @@ mod tests {
         );
 
         assert_eq!(
-            app.state.lines,
+            app.state.active_editor.lines,
             vec!["First item".to_owned(), String::new(), String::new()]
         );
-        assert_eq!(app.state.wysiwyg_cursor, app.state.source_text().len());
-        assert_eq!(app.state.active_pane, EditorPane::Wysiwyg);
+        assert_eq!(
+            app.state.active_editor.wysiwyg_cursor,
+            app.state.source_text().len()
+        );
+        assert_eq!(app.state.active_editor.active_pane, EditorPane::Wysiwyg);
 
         let rect = pl_view::editor_text_rect(pl_view::panes(&app.state).1);
         let layout = app.layout_cache.get_or_layout(
             app.state.active_doc_index,
-            app.state.doc_revision,
+            app.state.active_editor.doc_revision,
             &app.state.source_text(),
             rect,
             &app.cache,
             &mut measurer,
         );
-        let caret = pl_view::wysiwyg::offset_to_point(&layout, app.state.wysiwyg_cursor)
-            .expect("caret anchor");
+        let caret =
+            pl_view::wysiwyg::offset_to_point(&layout, app.state.active_editor.wysiwyg_cursor)
+                .expect("caret anchor");
         assert_eq!(
             caret.x, rect.x,
             "caret should sit at the new paragraph's left edge, not aligned with list text"
@@ -8134,36 +8331,36 @@ mod tests {
     #[test]
     fn clicking_details_toggle_collapses_and_expands() {
         let mut app = test_app();
-        app.state.lines = vec![
+        app.state.active_editor.lines = vec![
             "<details>".to_owned(),
             "  <summary>title</summary>".to_owned(),
             "  content".to_owned(),
             "</details>".to_owned(),
         ];
-        app.state.doc_revision += 1;
+        app.state.active_editor.doc_revision += 1;
         let start = app.state.source_text().find("<details>").unwrap();
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
-        let before = app.state.details_revision;
+        let before = app.state.active_editor.details_revision;
 
         app.handle_click(Some(ids::details_toggle(start)), &mut focus, &mut measurer);
         assert!(app.state.is_details_collapsed(start));
-        assert_eq!(app.state.details_revision, before + 1);
+        assert_eq!(app.state.active_editor.details_revision, before + 1);
 
         app.handle_click(Some(ids::details_toggle(start)), &mut focus, &mut measurer);
         assert!(!app.state.is_details_collapsed(start));
-        assert_eq!(app.state.details_revision, before + 2);
+        assert_eq!(app.state.active_editor.details_revision, before + 2);
     }
 
     #[test]
     fn code_language_selector_switches_fence_language() {
         let mut app = test_app();
-        app.state.lines = vec![
+        app.state.active_editor.lines = vec![
             "```rust".to_owned(),
             "fn main() {}".to_owned(),
             "```".to_owned(),
         ];
-        app.state.doc_revision += 1;
+        app.state.active_editor.doc_revision += 1;
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
 
@@ -8178,40 +8375,40 @@ mod tests {
         );
 
         app.set_code_language(0, "python");
-        assert_eq!(app.state.lines[0], "```python");
+        assert_eq!(app.state.active_editor.lines[0], "```python");
         assert!(app.state.code_language_menu().is_none());
-        assert_eq!(app.state.lines[1], "fn main() {}");
+        assert_eq!(app.state.active_editor.lines[1], "fn main() {}");
     }
 
     #[test]
     fn clicking_task_checkbox_toggles_marker() {
         let mut app = test_app();
-        app.state.lines = vec!["- [ ] task".to_owned()];
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = vec!["- [ ] task".to_owned()];
+        app.state.active_editor.doc_revision += 1;
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
 
         app.handle_click(Some(ids::task_checkbox(0)), &mut focus, &mut measurer);
-        assert_eq!(app.state.lines[0], "- [x] task");
+        assert_eq!(app.state.active_editor.lines[0], "- [x] task");
         assert!(focus.is_focused(ids::WYSIWYG_PANE));
 
         app.handle_click(Some(ids::task_checkbox(0)), &mut focus, &mut measurer);
-        assert_eq!(app.state.lines[0], "- [ ] task");
+        assert_eq!(app.state.active_editor.lines[0], "- [ ] task");
     }
 
     #[test]
     fn clicking_star_task_checkbox_toggles_marker() {
         let mut app = test_app();
-        app.state.lines = vec!["* [ ] task".to_owned()];
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = vec!["* [ ] task".to_owned()];
+        app.state.active_editor.doc_revision += 1;
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
 
         app.handle_click(Some(ids::task_checkbox(0)), &mut focus, &mut measurer);
-        assert_eq!(app.state.lines[0], "* [x] task");
+        assert_eq!(app.state.active_editor.lines[0], "* [x] task");
 
         app.handle_click(Some(ids::task_checkbox(0)), &mut focus, &mut measurer);
-        assert_eq!(app.state.lines[0], "* [ ] task");
+        assert_eq!(app.state.active_editor.lines[0], "* [ ] task");
     }
 
     fn temp_vault_app() -> (PlumarkApp, PathBuf) {
@@ -8243,6 +8440,8 @@ mod tests {
             path: Some(path.clone()),
         });
         app.state.open_doc(index);
+        app.state
+            .set_document_cursor(app.state.source_text().len(), false);
 
         app.state.insert_text("A");
         app.track_auto_save();
@@ -8306,6 +8505,8 @@ mod tests {
             path: Some(path.clone()),
         });
         app.state.open_doc(index);
+        app.state
+            .set_document_cursor(app.state.source_text().len(), false);
         app.state.insert_text("B");
         app.track_auto_save();
         assert!(app.auto_save_deadline.is_some());
@@ -8517,7 +8718,7 @@ mod tests {
         assert_eq!(journals.active_day().expect("active day").date, future);
         assert!(journals.scroll_y > 0);
         assert_eq!(
-            app.state.wysiwyg_cursor,
+            app.state.active_editor.wysiwyg_cursor,
             app.state
                 .source_text()
                 .find("- [ ] future task")
@@ -8544,7 +8745,7 @@ mod tests {
         let journals = app.state.journals().expect("journals loaded");
         assert_eq!(journals.active_day().expect("active day").date, future);
         assert!(journals.scroll_y > 0);
-        assert_eq!(app.state.wysiwyg_cursor, 0);
+        assert_eq!(app.state.active_editor.wysiwyg_cursor, 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -8586,7 +8787,7 @@ mod tests {
         let journals = app.state.journals().expect("journals loaded");
         assert_eq!(journals.active_day().expect("active day").date, selected);
         assert!(journals.scroll_y > 0);
-        assert_eq!(app.state.wysiwyg_cursor, 0);
+        assert_eq!(app.state.active_editor.wysiwyg_cursor, 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -8595,7 +8796,7 @@ mod tests {
         let (mut app, root) = temp_vault_app();
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
-        app.state.lines = vec!["draft".to_owned()];
+        app.state.active_editor.lines = vec!["draft".to_owned()];
 
         app.handle_click(Some(ids::sidebar_doc(0)), &mut focus, &mut measurer);
         app.handle_click(Some(ids::tab(0)), &mut focus, &mut measurer);
@@ -8621,7 +8822,7 @@ mod tests {
         let caret = {
             let layout = app.layout_cache.get_or_layout_with_images(
                 app.state.active_doc_index,
-                app.state.doc_revision,
+                app.state.active_editor.doc_revision,
                 &source,
                 text_rect,
                 &app.cache,
@@ -8658,8 +8859,8 @@ mod tests {
     fn clicking_link_text_places_caret_and_opens_toolbar() {
         let mut app = test_app();
         app.state.set_mode(ViewMode::Wysiwyg);
-        app.state.lines = vec!["[oldtext](https://example.com)".to_owned()];
-        app.state.doc_revision += 1;
+        app.state.active_editor.lines = vec!["[oldtext](https://example.com)".to_owned()];
+        app.state.active_editor.doc_revision += 1;
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
 
@@ -8668,7 +8869,7 @@ mod tests {
         let text_rect = pl_view::editor_text_rect(pane);
         let layout = app.layout_cache.get_or_layout_with_images(
             app.state.active_doc_index,
-            app.state.doc_revision,
+            app.state.active_editor.doc_revision,
             &source,
             text_rect,
             &app.cache,
@@ -8707,8 +8908,8 @@ mod tests {
             .expect("link toolbar after caret click");
         assert_eq!(toolbar.link.destination, "https://example.com");
         assert_eq!(&source[toolbar.link.label.clone()], "oldtext");
-        assert!(app.state.wysiwyg_cursor > toolbar.link.label.start);
-        assert!(app.state.wysiwyg_cursor <= toolbar.link.label.end);
+        assert!(app.state.active_editor.wysiwyg_cursor > toolbar.link.label.start);
+        assert!(app.state.active_editor.wysiwyg_cursor <= toolbar.link.label.end);
     }
 
     #[test]
@@ -8756,8 +8957,8 @@ mod tests {
         for (source, needle, prefix, label, destination) in cases {
             let mut app = test_app();
             app.state.set_mode(ViewMode::Wysiwyg);
-            app.state.lines = source.lines().map(str::to_owned).collect();
-            app.state.doc_revision += 1;
+            app.state.active_editor.lines = source.lines().map(str::to_owned).collect();
+            app.state.active_editor.doc_revision += 1;
             let mut focus = FocusState::default();
             let mut measurer = rr_shell::ApproxMeasurer;
             let label_start = source.find(needle).expect("link needle") + prefix;
@@ -8770,8 +8971,8 @@ mod tests {
             assert_eq!(toolbar.link.destination, destination, "{needle}");
             assert_eq!(&source[toolbar.link.label.clone()], label, "{needle}");
             assert!(
-                app.state.wysiwyg_cursor > toolbar.link.label.start
-                    && app.state.wysiwyg_cursor <= toolbar.link.label.end,
+                app.state.active_editor.wysiwyg_cursor > toolbar.link.label.start
+                    && app.state.active_editor.wysiwyg_cursor <= toolbar.link.label.end,
                 "caret should stay inside {label}"
             );
         }
@@ -8780,7 +8981,7 @@ mod tests {
     #[test]
     fn link_toolbar_edit_saves_new_label_and_destination() {
         let mut app = test_app();
-        app.state.lines = vec!["See [oldtext](https://a.example) end".to_owned()];
+        app.state.active_editor.lines = vec!["See [oldtext](https://a.example) end".to_owned()];
         let link = link_in_source(&app.state.source_text());
         app.state.open_link_toolbar(link, (10, 10));
         let mut focus = FocusState::default();
@@ -8806,7 +9007,7 @@ mod tests {
     #[test]
     fn link_toolbar_remove_keeps_link_text() {
         let mut app = test_app();
-        app.state.lines = vec!["See [oldtext](https://a.example) end".to_owned()];
+        app.state.active_editor.lines = vec!["See [oldtext](https://a.example) end".to_owned()];
         let link = link_in_source(&app.state.source_text());
         app.state.open_link_toolbar(link, (10, 10));
         let mut focus = FocusState::default();
@@ -8820,7 +9021,7 @@ mod tests {
     #[test]
     fn link_dialog_escape_keeps_source_unchanged() {
         let mut app = test_app();
-        app.state.lines = vec!["[oldtext](https://a.example)".to_owned()];
+        app.state.active_editor.lines = vec!["[oldtext](https://a.example)".to_owned()];
         let link = link_in_source(&app.state.source_text());
         app.state.open_link_edit(link, "oldtext".to_owned());
         let mut focus = FocusState::default();
@@ -8835,7 +9036,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::EDITOR);
-        app.state.cursor_col = "hello world".chars().count();
+        app.state.active_editor.cursor_col = "hello world".chars().count();
         app.state.modifiers.control = true;
         app.state.modifiers.shift = true;
 
@@ -8918,25 +9119,28 @@ mod tests {
         let mut focus = FocusState::default();
 
         let mut app = test_app();
-        app.state.lines = vec!["## title".to_owned(), "body".to_owned()];
+        app.state.active_editor.lines = vec!["## title".to_owned(), "body".to_owned()];
         let end = app.state.source_text().find('\n').unwrap();
         app.state.open_block_menu((100, 100), 0, end);
         app.handle_block_menu_action(2, &mut focus);
-        assert_eq!(app.state.lines, vec!["## title", "## title", "body"]);
+        assert_eq!(
+            app.state.active_editor.lines,
+            vec!["## title", "## title", "body"]
+        );
 
         let mut app = test_app();
-        app.state.lines = vec!["## title".to_owned(), "body".to_owned()];
+        app.state.active_editor.lines = vec!["## title".to_owned(), "body".to_owned()];
         let end = app.state.source_text().find('\n').unwrap();
         app.state.open_block_menu((100, 100), 0, end);
         app.handle_block_menu_action(1, &mut focus);
-        assert_eq!(app.state.lines, vec!["body"]);
+        assert_eq!(app.state.active_editor.lines, vec!["body"]);
 
         let mut app = test_app();
-        app.state.lines = vec!["## title".to_owned(), "body".to_owned()];
+        app.state.active_editor.lines = vec!["## title".to_owned(), "body".to_owned()];
         let end = app.state.source_text().find('\n').unwrap();
         app.state.open_block_menu((100, 100), 0, end);
         app.handle_block_menu_action(3, &mut focus);
-        assert_eq!(app.state.lines, vec!["## title", "", "body"]);
+        assert_eq!(app.state.active_editor.lines, vec!["## title", "", "body"]);
         assert!(focus.is_focused(ids::WYSIWYG_PANE));
     }
 
@@ -8944,29 +9148,29 @@ mod tests {
     fn block_menu_convert_toggles_submenu_then_rewrites_block() {
         let mut app = test_app();
         let mut focus = FocusState::default();
-        app.state.lines = vec!["## title".to_owned(), "body".to_owned()];
+        app.state.active_editor.lines = vec!["## title".to_owned(), "body".to_owned()];
         let end = app.state.source_text().find('\n').unwrap();
         app.state.open_block_menu((100, 100), 0, end);
 
         app.handle_block_menu_action(0, &mut focus);
         assert!(app.state.block_menu().unwrap().convert_open);
-        assert_eq!(app.state.lines, vec!["## title", "body"]);
+        assert_eq!(app.state.active_editor.lines, vec!["## title", "body"]);
 
         app.handle_block_convert_action(4, &mut focus);
         assert!(app.state.block_menu().is_none());
-        assert_eq!(app.state.lines, vec!["- title", "body"]);
+        assert_eq!(app.state.active_editor.lines, vec!["- title", "body"]);
     }
 
     #[test]
     fn block_drag_reorders_lines_and_supports_undo() {
         let mut app = test_app();
         let mut focus = FocusState::default();
-        app.state.lines = vec!["A".to_owned(), "B".to_owned(), "C".to_owned()];
+        app.state.active_editor.lines = vec!["A".to_owned(), "B".to_owned(), "C".to_owned()];
         app.move_block(0, 1, 3, &mut focus);
-        assert_eq!(app.state.lines, vec!["B", "C", "A"]);
+        assert_eq!(app.state.active_editor.lines, vec!["B", "C", "A"]);
         assert!(app.state.can_undo());
         assert!(app.state.undo());
-        assert_eq!(app.state.lines, vec!["A", "B", "C"]);
+        assert_eq!(app.state.active_editor.lines, vec!["A", "B", "C"]);
     }
 
     fn type_wysiwyg(app: &mut PlumarkApp, value: &str, focus: &mut FocusState) {
@@ -8982,7 +9186,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.lines = vec![String::new()];
+        app.state.active_editor.lines = vec![String::new()];
         app.state.set_wysiwyg_cursor(0);
 
         type_wysiwyg(&mut app, "/h2", &mut focus);
@@ -8994,7 +9198,7 @@ mod tests {
 
         app.handle_key("Escape", None, &mut focus);
         assert!(app.state.slash_menu().is_none());
-        assert_eq!(app.state.lines, vec!["/h2"]);
+        assert_eq!(app.state.active_editor.lines, vec!["/h2"]);
     }
 
     #[test]
@@ -9002,7 +9206,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.lines = vec![String::new()];
+        app.state.active_editor.lines = vec![String::new()];
         app.state.set_wysiwyg_cursor(0);
 
         type_wysiwyg(&mut app, "/", &mut focus);
@@ -9010,8 +9214,8 @@ mod tests {
         app.handle_key("ArrowDown", None, &mut focus);
         assert_eq!(app.state.slash_menu().unwrap().selected, 2);
         app.handle_key("Enter", None, &mut focus);
-        assert_eq!(app.state.lines, vec!["## "]);
-        assert_eq!(app.state.wysiwyg_cursor, 3);
+        assert_eq!(app.state.active_editor.lines, vec!["## "]);
+        assert_eq!(app.state.active_editor.wysiwyg_cursor, 3);
         assert!(app.state.slash_menu().is_none());
         assert!(focus.is_focused(ids::WYSIWYG_PANE));
     }
@@ -9021,20 +9225,20 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.lines = vec![String::new()];
+        app.state.active_editor.lines = vec![String::new()];
         app.state.set_wysiwyg_cursor(0);
 
         type_wysiwyg(&mut app, "/todo", &mut focus);
         app.handle_key("Enter", None, &mut focus);
-        assert_eq!(app.state.lines, vec!["- [ ] "]);
-        assert_eq!(app.state.wysiwyg_cursor, 6);
+        assert_eq!(app.state.active_editor.lines, vec!["- [ ] "]);
+        assert_eq!(app.state.active_editor.wysiwyg_cursor, 6);
 
         // "/" right after a block marker converts that marker instead of stacking two.
         type_wysiwyg(&mut app, "/code", &mut focus);
         assert_eq!(app.state.slash_menu().unwrap().query, "code");
         app.handle_key("Enter", None, &mut focus);
         assert_eq!(app.state.source_text(), "```\n\n```");
-        assert_eq!(app.state.wysiwyg_cursor, "```\n".len());
+        assert_eq!(app.state.active_editor.wysiwyg_cursor, "```\n".len());
     }
 
     #[test]
@@ -9042,13 +9246,13 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.lines = vec!["Hello".to_owned()];
+        app.state.active_editor.lines = vec!["Hello".to_owned()];
         app.state.set_wysiwyg_cursor(5);
         type_wysiwyg(&mut app, "/", &mut focus);
         assert!(app.state.slash_menu().is_none());
-        assert_eq!(app.state.lines, vec!["Hello/"]);
+        assert_eq!(app.state.active_editor.lines, vec!["Hello/"]);
 
-        app.state.lines = vec![String::new()];
+        app.state.active_editor.lines = vec![String::new()];
         app.state.set_wysiwyg_cursor(0);
         type_wysiwyg(&mut app, "/h1 ", &mut focus);
         assert!(app.state.slash_menu().is_none());
@@ -9059,7 +9263,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.lines = vec![String::new()];
+        app.state.active_editor.lines = vec![String::new()];
         app.state.set_wysiwyg_cursor(0);
         type_wysiwyg(&mut app, "/h1", &mut focus);
         assert!(app.state.slash_menu().is_some());
@@ -9068,7 +9272,7 @@ mod tests {
         assert!(app.state.slash_menu().is_some());
         app.handle_key("Backspace", None, &mut focus);
         assert!(app.state.slash_menu().is_none());
-        assert_eq!(app.state.lines, vec![""]);
+        assert_eq!(app.state.active_editor.lines, vec![""]);
     }
 
     #[test]
@@ -9076,7 +9280,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.lines = vec!["/".to_owned()];
+        app.state.active_editor.lines = vec!["/".to_owned()];
         app.state.set_wysiwyg_cursor(1);
         app.state.open_slash_menu(0);
         app.state.refresh_slash_menu();
@@ -9112,7 +9316,7 @@ mod tests {
             Some(target),
             &mut measurer,
         );
-        assert_eq!(app.state.lines, vec!["- "]);
+        assert_eq!(app.state.active_editor.lines, vec!["- "]);
         assert!(app.state.slash_menu().is_none());
     }
 
@@ -9121,7 +9325,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.lines = vec!["/".to_owned()];
+        app.state.active_editor.lines = vec!["/".to_owned()];
         app.state.set_wysiwyg_cursor(1);
         app.state.open_slash_menu(0);
         app.state.refresh_slash_menu();
@@ -9138,7 +9342,7 @@ mod tests {
             &mut measurer,
         );
         assert!(app.state.slash_menu().unwrap().scroll_y > 0);
-        assert_eq!(app.state.lines, vec!["/"]);
+        assert_eq!(app.state.active_editor.lines, vec!["/"]);
 
         // Arrow navigation keeps the highlighted row within the scrolled viewport.
         app.state
@@ -9161,7 +9365,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.lines = vec!["/".to_owned()];
+        app.state.active_editor.lines = vec!["/".to_owned()];
         app.state.set_wysiwyg_cursor(1);
         app.state.open_slash_menu(0);
         app.state.refresh_slash_menu();
@@ -9188,7 +9392,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.lines = vec!["/".to_owned()];
+        app.state.active_editor.lines = vec!["/".to_owned()];
         app.state.set_wysiwyg_cursor(1);
         app.state.open_slash_menu(0);
         app.state.refresh_slash_menu();

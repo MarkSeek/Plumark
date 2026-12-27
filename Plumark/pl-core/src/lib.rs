@@ -16,7 +16,7 @@ pub mod vault;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -33,6 +33,23 @@ pub use rr_core::text::{
 
 /// Byte budget for undo/redo snapshots; the oldest records are dropped once exceeded so long documents do not use too much memory.
 const UNDO_MEMORY_BUDGET: usize = 16 * 1024 * 1024;
+
+// Monotonic source revision allocator shared by every `Editor` on a thread so layout cache keys never collide.
+thread_local! {
+    static THREAD_REVISION: Cell<u64> = Cell::new(1);
+}
+
+fn next_revision_after(min: u64) -> u64 {
+    THREAD_REVISION.with(|revision| {
+        let next = revision.get().max(min).wrapping_add(1);
+        revision.set(next);
+        next
+    })
+}
+
+fn next_global_revision() -> u64 {
+    next_revision_after(0)
+}
 
 /// Default maximum number of real files shown and saved in the RECENT list.
 pub const MAX_RECENT_FILES: usize = 7;
@@ -205,13 +222,7 @@ fn modified_unix_seconds(path: &Path) -> u64 {
 }
 
 /// Input box to which an edit belongs, used to group undo records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UndoGroup {
-    Document,
-    Chat,
-}
-
-/// Edit kind; only operations in the same group, of the same kind, and contiguous are merged into one undo step.
+/// Edit kind; only operations of the same kind and contiguous are merged into one undo step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UndoKind {
     Insert,
@@ -221,7 +232,6 @@ enum UndoKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct UndoMarker {
-    group: UndoGroup,
     kind: UndoKind,
     end: usize,
 }
@@ -235,7 +245,13 @@ struct EditSnapshot {
     cursor_col: usize,
     wysiwyg_cursor: usize,
     selection: Option<TextSelection>,
-    chat_input: TextInput,
+}
+
+/// Which editing surface produced the most recent undoable change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UndoTarget {
+    Document,
+    Chat,
 }
 
 use mock::{ChatMessage, ChatMessageState, ChatRole};
@@ -288,7 +304,7 @@ pub use rr_core::scroll::{
 pub const TREE_ROW_HEIGHT: i32 = 28;
 
 /// Target of a tab: an ordinary document, or the Journals or Calendar virtual page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TabTarget {
     Doc(usize),
     Journals,
@@ -523,6 +539,697 @@ struct ScrollDrag {
     travel: i32,
 }
 
+/// Per-open-file editor state: source lines, caret, selection, scroll, IME preedit, folds, and undo history.
+///
+/// Every tab owns one `Editor`; switching tabs swaps the active editor rather than resetting state.
+#[derive(Debug, Clone)]
+pub struct Editor {
+    /// Document source stored as lines, the single source of truth shared by all three modes.
+    pub lines: Vec<String>,
+    /// Version incremented when source content changes, used to invalidate the Markdown parse cache.
+    pub doc_revision: u64,
+    /// Count of actual source content changes, incremented only on edits and undo/redo; debounced autosave restarts its timer from this.
+    pub content_revision: u64,
+    /// Editing pane currently accepting input.
+    pub active_pane: EditorPane,
+    pub cursor_line: usize,
+    pub cursor_col: usize,
+    /// Document selection; source and WYSIWYG panes share the same byte offsets.
+    pub selection: Option<TextSelection>,
+    /// Shared multi-click and drag state for all text selection regions.
+    text_pointer: TextPointerState<TextTarget>,
+    pub editor_preedit: String,
+    pub doc_scroll_y: i32,
+    /// Byte offset in the source of the WYSIWYG caret.
+    pub wysiwyg_cursor: usize,
+    pub wysiwyg_preedit: String,
+    pub wysiwyg_scroll_y: i32,
+    /// Collapsed HTML `<details>` elements, keyed by the tag's byte offset in the source.
+    pub collapsed_details: HashSet<usize>,
+    /// Version incremented when fold state changes, used to invalidate the WYSIWYG layout cache.
+    pub details_revision: u64,
+    undo_stack: Vec<EditSnapshot>,
+    redo_stack: Vec<EditSnapshot>,
+    undo_bytes: usize,
+    redo_bytes: usize,
+    last_edit: Option<UndoMarker>,
+}
+
+impl Editor {
+    const SOURCE_LINE_HEIGHT: i32 = 21;
+    const WYSIWYG_LINE_HEIGHT: i32 = 21;
+
+    fn bump_revision(&mut self) {
+        self.doc_revision = next_revision_after(self.doc_revision);
+    }
+
+    /// Create an editor initialized at the start of `source`; `revision` must be globally unique.
+    pub fn from_source(source: &str, revision: u64) -> Self {
+        let lines = split_lines(source);
+        Self {
+            lines,
+            doc_revision: revision,
+            content_revision: 0,
+            active_pane: EditorPane::Wysiwyg,
+            cursor_line: 0,
+            cursor_col: 0,
+            selection: None,
+            text_pointer: TextPointerState::new(),
+            editor_preedit: String::new(),
+            doc_scroll_y: 0,
+            wysiwyg_cursor: 0,
+            wysiwyg_preedit: String::new(),
+            wysiwyg_scroll_y: 0,
+            collapsed_details: HashSet::new(),
+            details_revision: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            undo_bytes: 0,
+            redo_bytes: 0,
+            last_edit: None,
+        }
+    }
+
+    /// Create an empty editor for a virtual tab with no document.
+    pub fn empty(revision: u64) -> Self {
+        Self::from_source("", revision)
+    }
+
+    /// Switch which pane receives input, keeping the two caret representations synchronized.
+    pub fn set_active_pane(&mut self, pane: EditorPane) {
+        if self.active_pane == pane {
+            return;
+        }
+        self.sync_cursors(self.active_pane, pane);
+        self.active_pane = pane;
+    }
+
+    /// Clear transient pointer/IME interaction state that must not survive a tab switch.
+    pub fn clear_transient(&mut self) {
+        self.text_pointer.clear();
+        self.text_pointer.end_drag();
+        self.editor_preedit.clear();
+        self.wysiwyg_preedit.clear();
+    }
+    /// Whether undoable/redoable operations exist, used to gray out context-menu entries.
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Query whether the given `<details>` is collapsed.
+    pub fn is_details_collapsed(&self, offset: usize) -> bool {
+        self.collapsed_details.contains(&offset)
+    }
+
+    /// Toggle the expanded state of a `<details>` and invalidate the layout cache.
+    pub fn toggle_details(&mut self, offset: usize) {
+        if !self.collapsed_details.remove(&offset) {
+            self.collapsed_details.insert(offset);
+        }
+        self.details_revision = self.details_revision.wrapping_add(1);
+    }
+
+    fn sync_cursors(&mut self, from: EditorPane, to: EditorPane) {
+        match (from, to) {
+            (EditorPane::Wysiwyg, EditorPane::Source) => {
+                let (line, col) = self.line_col_from_byte(self.wysiwyg_cursor);
+                self.cursor_line = line;
+                self.cursor_col = col;
+            }
+            (EditorPane::Source, EditorPane::Wysiwyg) => {
+                self.wysiwyg_cursor = self.byte_from_line_col(self.cursor_line, self.cursor_col);
+            }
+            _ => {}
+        }
+    }
+
+    /// Full Markdown source of the current document.
+    pub fn source_text(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    /// Line and character column corresponding to a source byte offset.
+    pub fn line_col_from_byte(&self, offset: usize) -> (usize, usize) {
+        let source = self.source_text();
+        let offset = offset.min(source.len());
+        let mut line = 0usize;
+        let mut line_start = 0usize;
+        for (index, byte) in source.bytes().enumerate() {
+            if index >= offset {
+                break;
+            }
+            if byte == b'\n' {
+                line += 1;
+                line_start = index + 1;
+            }
+        }
+        let col = source[line_start..offset].chars().count();
+        (line, col)
+    }
+
+    /// Source byte offset corresponding to a line and character column.
+    pub fn byte_from_line_col(&self, line: usize, col: usize) -> usize {
+        let source = self.source_text();
+        let mut starts = vec![0usize];
+        for (index, byte) in source.bytes().enumerate() {
+            if byte == b'\n' {
+                starts.push(index + 1);
+            }
+        }
+        let line = line.min(starts.len() - 1);
+        let line_start = starts[line];
+        let line_end = starts
+            .get(line + 1)
+            .map(|next| next.saturating_sub(1))
+            .unwrap_or(source.len());
+        let mut offset = line_start;
+        for (index, character) in source[line_start..line_end].char_indices().take(col) {
+            offset = line_start + index + character.len_utf8();
+        }
+        offset.min(line_end)
+    }
+
+    pub fn line_char_len(&self, line: usize) -> usize {
+        self.lines
+            .get(line)
+            .map(|value| value.chars().count())
+            .unwrap_or(0)
+    }
+
+    /// Document-wide byte offset corresponding to the current source caret.
+    pub fn document_offset(&self) -> usize {
+        self.byte_from_line_col(self.cursor_line, self.cursor_col)
+    }
+
+    /// Ordered byte range of the document selection.
+    pub fn selection_range(&self) -> Option<(usize, usize)> {
+        self.selection
+            .map(|selection| (selection.start(), selection.end()))
+    }
+
+    /// Target of the currently in-progress text drag.
+    pub fn dragging_text(&self) -> Option<TextTarget> {
+        self.text_pointer.dragging()
+    }
+
+    /// Start a text drag; the selection's fixed end is maintained from the current selection or caret.
+    pub fn begin_text_drag(&mut self, target: TextTarget) {
+        self.text_pointer.begin_drag(target);
+    }
+
+    /// End the text drag.
+    pub fn end_text_drag(&mut self) {
+        self.text_pointer.end_drag();
+    }
+
+    /// Record the click count; clicks in the same area within 6 pixels and 500 milliseconds count as a sequence.
+    pub fn register_text_click(&mut self, target: TextTarget, point: (i32, i32)) -> u8 {
+        self.text_pointer.register_click(target, point)
+    }
+
+    /// Place the caret by source line and column; when `extend` is true, expand the existing selection.
+    pub fn set_cursor_from_click(&mut self, line: usize, col: usize, extend: bool) {
+        let line = line.min(self.lines.len().saturating_sub(1));
+        let col = col.min(self.line_char_len(line));
+        let offset = self.byte_from_line_col(line, col);
+        self.set_document_cursor(offset, extend);
+    }
+
+    /// Place the document caret at a byte offset, using `extend` to decide whether to keep the selection anchor.
+    pub fn set_document_cursor(&mut self, offset: usize, extend: bool) {
+        let source = self.source_text();
+        let offset = clamp_char_boundary(&source, offset);
+        if extend {
+            let anchor = self
+                .selection
+                .map(|selection| selection.anchor)
+                .unwrap_or(self.wysiwyg_cursor);
+            self.selection = Some(TextSelection {
+                anchor,
+                head: offset,
+            });
+        } else {
+            self.selection = None;
+        }
+        self.sync_cursor_from_offset(offset);
+    }
+
+    /// Directly select a byte range in the document.
+    pub fn select_document_range(&mut self, start: usize, end: usize) {
+        let source = self.source_text();
+        let start = clamp_char_boundary(&source, start);
+        let end = clamp_char_boundary(&source, end.max(start));
+        self.selection = Some(TextSelection {
+            anchor: start,
+            head: end,
+        });
+        self.sync_cursor_from_offset(end);
+    }
+
+    /// "Word" range containing the click position: alphanumerics, whitespace, and punctuation each form their own group.
+    pub fn word_range_at(&self, offset: usize) -> (usize, usize) {
+        word_range_in(&self.source_text(), offset)
+    }
+
+    /// Range of the source line containing the click; blank lines include adjacent newlines to make whole-line selection and deletion easier.
+    pub fn line_range_at(&self, offset: usize) -> (usize, usize) {
+        let (line, _) = self.line_col_from_byte(offset);
+        let start = self.byte_from_line_col(line, 0);
+        let end = self.byte_from_line_col(line, usize::MAX);
+        if start == end {
+            if line + 1 < self.lines.len() {
+                (start, end + 1)
+            } else if line > 0 {
+                (start - 1, start)
+            } else {
+                (start, end)
+            }
+        } else {
+            (start, end)
+        }
+    }
+
+    fn sync_cursor_from_offset(&mut self, offset: usize) {
+        let source = self.source_text();
+        let offset = clamp_char_boundary(&source, offset);
+        let (line, col) = self.line_col_from_byte(offset);
+        self.wysiwyg_cursor = offset;
+        self.cursor_line = line;
+        self.cursor_col = col;
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let offset = self.document_offset();
+        let (start, end) = self.selection_range().unwrap_or((offset, offset));
+        self.replace_document_range(start, end, text);
+    }
+
+    /// Replace a byte range in the document and place the caret after the inserted text.
+    fn replace_document_range(&mut self, start: usize, end: usize, replacement: &str) {
+        let source = self.source_text();
+        let start = clamp_char_boundary(&source, start);
+        let end = clamp_char_boundary(&source, end.max(start));
+        let after = start + replacement.len();
+        let before = self.document_offset();
+        let kind = if replacement.is_empty() {
+            UndoKind::Delete
+        } else if start == end && replacement.chars().count() == 1 {
+            UndoKind::Insert
+        } else {
+            UndoKind::Other
+        };
+        self.record_edit(kind, before, after);
+        let mut next = source;
+        next.replace_range(start..end, replacement);
+        self.apply_source(next);
+        self.selection = None;
+        self.sync_cursor_from_offset(after);
+    }
+
+    /// With no modifier key, collapse the caret to one end of the existing selection.
+    fn collapse_doc_selection(&mut self, delta: i32) -> Option<usize> {
+        let selection = self.selection?;
+        self.selection = None;
+        let target = if delta < 0 {
+            selection.start()
+        } else {
+            selection.end()
+        };
+        self.sync_cursor_from_offset(target);
+        Some(target)
+    }
+
+    pub fn set_editor_preedit(&mut self, text: String) {
+        self.editor_preedit = text;
+    }
+
+    pub fn commit_editor_preedit(&mut self, text: &str) {
+        self.insert_text(text);
+        self.editor_preedit.clear();
+    }
+
+    pub fn backspace(&mut self) {
+        if let Some((start, end)) = self.selection_range() {
+            self.replace_document_range(start, end, "");
+            return;
+        }
+        if self.cursor_col > 0 {
+            let offset = self.document_offset();
+            let previous = self.source_text()[..offset]
+                .char_indices()
+                .next_back()
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+            self.replace_document_range(previous, offset, "");
+        } else if self.cursor_line > 0 {
+            let offset = self.document_offset();
+            self.replace_document_range(offset.saturating_sub(1), offset, "");
+        }
+    }
+
+    /// Delete the character after the caret; delete the selection when one exists.
+    pub fn delete_forward(&mut self) {
+        if let Some((start, end)) = self.selection_range() {
+            self.replace_document_range(start, end, "");
+            return;
+        }
+        let source = self.source_text();
+        let offset = self.document_offset();
+        if let Some((index, character)) = source[offset..].char_indices().next() {
+            let end = offset + index + character.len_utf8();
+            self.replace_document_range(offset, end, "");
+        }
+    }
+
+    pub fn newline(&mut self) {
+        self.insert_text("\n");
+    }
+
+    /// Insert text at a source byte offset and return the new byte offset.
+    pub fn insert_text_at_byte(&mut self, offset: usize, text: &str) -> usize {
+        if text.is_empty() {
+            return self.wysiwyg_cursor;
+        }
+        let (start, end) = self.selection_range().unwrap_or((offset, offset));
+        self.replace_document_range(start, end, text);
+        self.wysiwyg_cursor
+    }
+
+    /// Replace the given source byte range, ignoring the current selection.
+    pub fn replace_document_bytes(&mut self, start: usize, end: usize, replacement: &str) {
+        self.replace_document_range(start, end, replacement);
+    }
+
+    /// Delete a source byte range and return the byte offset after deletion.
+    pub fn delete_range(&mut self, start: usize, end: usize) -> usize {
+        let mut source = self.source_text();
+        let start = clamp_char_boundary(&source, start);
+        let end = clamp_char_boundary(&source, end.max(start));
+        if start == end {
+            return start;
+        }
+        let before = self.document_offset();
+        self.record_edit(UndoKind::Delete, before, start);
+        source.replace_range(start..end, "");
+        self.apply_source(source);
+        self.selection = None;
+        self.sync_cursor_from_offset(start);
+        start
+    }
+
+    fn apply_source(&mut self, source: String) {
+        self.lines = split_lines(&source);
+        self.bump_revision();
+        self.content_revision = self.content_revision.wrapping_add(1);
+    }
+
+    pub fn set_wysiwyg_cursor(&mut self, offset: usize) {
+        self.selection = None;
+        self.sync_cursor_from_offset(offset);
+    }
+
+    /// Move the WYSIWYG caret by characters.
+    pub fn move_wysiwyg_cursor_chars(&mut self, delta: i32, extend: bool) {
+        if !extend && self.collapse_doc_selection(delta).is_some() {
+            return;
+        }
+        let source = self.source_text();
+        let mut offset = self.wysiwyg_cursor;
+        if delta >= 0 {
+            for _ in 0..delta {
+                match source[offset..].chars().next() {
+                    Some(character) => offset += character.len_utf8(),
+                    None => break,
+                }
+            }
+        } else {
+            for _ in 0..delta.abs() {
+                match source[..offset].char_indices().next_back() {
+                    Some((index, _)) => offset = index,
+                    None => break,
+                }
+            }
+        }
+        self.set_document_cursor(offset, extend);
+    }
+
+    pub fn set_wysiwyg_preedit(&mut self, text: String) {
+        self.wysiwyg_preedit = text;
+    }
+
+    pub fn commit_wysiwyg_preedit(&mut self, text: &str) {
+        self.insert_text_at_byte(self.wysiwyg_cursor, text);
+        self.wysiwyg_preedit.clear();
+    }
+
+    pub fn scroll_wysiwyg(&mut self, delta_lines: f32, max_scroll: i32) {
+        let pixels = (delta_lines * Self::WYSIWYG_LINE_HEIGHT as f32).round() as i32;
+        self.wysiwyg_scroll_y = (self.wysiwyg_scroll_y + pixels).clamp(0, max_scroll);
+    }
+
+    pub fn move_cursor_left(&mut self, extend: bool) {
+        if !extend && self.collapse_doc_selection(-1).is_some() {
+            return;
+        }
+        let mut line = self.cursor_line;
+        let mut col = self.cursor_col;
+        if col > 0 {
+            col -= 1;
+        } else if line > 0 {
+            line -= 1;
+            col = self.line_char_len(line);
+        }
+        let offset = self.byte_from_line_col(line, col);
+        self.set_document_cursor(offset, extend);
+    }
+
+    pub fn move_cursor_right(&mut self, extend: bool) {
+        if !extend && self.collapse_doc_selection(1).is_some() {
+            return;
+        }
+        let mut line = self.cursor_line;
+        let mut col = self.cursor_col;
+        if col < self.line_char_len(line) {
+            col += 1;
+        } else if line + 1 < self.lines.len() {
+            line += 1;
+            col = 0;
+        }
+        let offset = self.byte_from_line_col(line, col);
+        self.set_document_cursor(offset, extend);
+    }
+
+    pub fn move_cursor_vertical(&mut self, delta: i32, extend: bool) {
+        if !extend && self.collapse_doc_selection(delta).is_some() {
+            return;
+        }
+        let target = (self.cursor_line as i32 + delta).max(0) as usize;
+        let line = target.min(self.lines.len().saturating_sub(1));
+        let col = self.cursor_col.min(self.line_char_len(line));
+        let offset = self.byte_from_line_col(line, col);
+        self.set_document_cursor(offset, extend);
+    }
+
+    pub fn move_cursor_home(&mut self, extend: bool) {
+        if !extend && self.collapse_doc_selection(-1).is_some() {
+            return;
+        }
+        let offset = self.byte_from_line_col(self.cursor_line, 0);
+        self.set_document_cursor(offset, extend);
+    }
+
+    pub fn move_cursor_end(&mut self, extend: bool) {
+        if !extend && self.collapse_doc_selection(1).is_some() {
+            return;
+        }
+        let offset = self.byte_from_line_col(self.cursor_line, usize::MAX);
+        self.set_document_cursor(offset, extend);
+    }
+
+    /// Ctrl+Home / Ctrl+End: jump to the start or end of the whole document.
+    pub fn move_cursor_document(&mut self, to_end: bool, extend: bool) {
+        let offset = if to_end { self.source_text().len() } else { 0 };
+        self.set_document_cursor(offset, extend);
+    }
+
+    /// Ctrl+Left/Right: move the caret by word.
+    pub fn move_cursor_word(&mut self, delta: i32, extend: bool) {
+        if !extend && self.collapse_doc_selection(delta).is_some() {
+            return;
+        }
+        let source = self.source_text();
+        let offset = self.document_offset();
+        let target = if delta < 0 {
+            prev_word_offset(&source, offset)
+        } else {
+            next_word_offset(&source, offset)
+        };
+        self.set_document_cursor(target, extend);
+    }
+
+    pub fn scroll_doc(&mut self, delta_lines: f32, max_scroll: i32) {
+        let pixels = (delta_lines * Self::SOURCE_LINE_HEIGHT as f32).round() as i32;
+        self.doc_scroll_y = (self.doc_scroll_y + pixels).clamp(0, max_scroll.max(0));
+    }
+
+    /// Undo the most recent document edit; return false when there is nothing to undo.
+    pub fn undo(&mut self) -> bool {
+        let Some(snapshot) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.undo_bytes = self.undo_bytes.saturating_sub(snapshot.bytes);
+        let current = self.edit_snapshot();
+        self.push_redo(current);
+        self.restore_snapshot(snapshot);
+        true
+    }
+
+    /// Redo the most recent document undo; return false when there is nothing to redo.
+    pub fn redo(&mut self) -> bool {
+        let Some(snapshot) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.redo_bytes = self.redo_bytes.saturating_sub(snapshot.bytes);
+        let current = self.edit_snapshot();
+        self.push_undo(current);
+        self.restore_snapshot(snapshot);
+        true
+    }
+
+    /// Record a snapshot before editing; consecutive inputs of the same kind that are contiguous are merged into one undo step.
+    fn record_edit(&mut self, kind: UndoKind, before: usize, after: usize) {
+        let marker = UndoMarker { kind, end: after };
+        let coalesce = self
+            .last_edit
+            .is_some_and(|last| last.kind == kind && last.end == before);
+        if !coalesce {
+            let snapshot = self.edit_snapshot();
+            self.push_undo(snapshot);
+            self.clear_redo();
+        }
+        self.last_edit = Some(marker);
+    }
+
+    fn push_undo(&mut self, snapshot: EditSnapshot) {
+        self.undo_bytes += snapshot.bytes;
+        self.undo_stack.push(snapshot);
+        while self.undo_bytes > UNDO_MEMORY_BUDGET && self.undo_stack.len() > 1 {
+            let dropped = self.undo_stack.remove(0);
+            self.undo_bytes = self.undo_bytes.saturating_sub(dropped.bytes);
+        }
+    }
+
+    fn push_redo(&mut self, snapshot: EditSnapshot) {
+        self.redo_bytes += snapshot.bytes;
+        self.redo_stack.push(snapshot);
+        while self.redo_bytes > UNDO_MEMORY_BUDGET && self.redo_stack.len() > 1 {
+            let dropped = self.redo_stack.remove(0);
+            self.redo_bytes = self.redo_bytes.saturating_sub(dropped.bytes);
+        }
+    }
+
+    /// Drop the oldest undo snapshots until this editor's history fits `max_bytes`.
+    pub fn trim_undo(&mut self, max_bytes: usize) {
+        while self.undo_bytes > max_bytes && self.undo_stack.len() > 1 {
+            let dropped = self.undo_stack.remove(0);
+            self.undo_bytes = self.undo_bytes.saturating_sub(dropped.bytes);
+        }
+    }
+
+    /// Drop the oldest redo snapshots until this editor's history fits `max_bytes`.
+    pub fn trim_redo(&mut self, max_bytes: usize) {
+        while self.redo_bytes > max_bytes && self.redo_stack.len() > 1 {
+            let dropped = self.redo_stack.remove(0);
+            self.redo_bytes = self.redo_bytes.saturating_sub(dropped.bytes);
+        }
+    }
+
+    /// Accounted bytes of undo (or redo) snapshots owned by this editor.
+    pub fn history_bytes(&self, redo: bool) -> usize {
+        if redo {
+            self.redo_bytes
+        } else {
+            self.undo_bytes
+        }
+    }
+
+    /// Number of undo (or redo) snapshots owned by this editor.
+    pub fn history_len(&self, redo: bool) -> usize {
+        if redo {
+            self.redo_stack.len()
+        } else {
+            self.undo_stack.len()
+        }
+    }
+
+    /// Remove the oldest undo snapshot, returning its accounted byte size.
+    pub fn drop_oldest_undo(&mut self) -> Option<usize> {
+        if self.undo_stack.len() <= 1 {
+            return None;
+        }
+        let dropped = self.undo_stack.remove(0);
+        self.undo_bytes = self.undo_bytes.saturating_sub(dropped.bytes);
+        Some(dropped.bytes)
+    }
+
+    /// Remove the oldest redo snapshot, returning its accounted byte size.
+    pub fn drop_oldest_redo(&mut self) -> Option<usize> {
+        if self.redo_stack.len() <= 1 {
+            return None;
+        }
+        let dropped = self.redo_stack.remove(0);
+        self.redo_bytes = self.redo_bytes.saturating_sub(dropped.bytes);
+        Some(dropped.bytes)
+    }
+
+    fn clear_undo(&mut self) {
+        self.undo_stack.clear();
+        self.undo_bytes = 0;
+    }
+
+    /// Clear the editor's undo/redo history, preventing edits from the previous day from mixing into the current source when switching journal dates.
+    pub fn clear_edit_history(&mut self) {
+        self.clear_undo();
+        self.clear_redo();
+        self.last_edit = None;
+    }
+
+    fn clear_redo(&mut self) {
+        self.redo_stack.clear();
+        self.redo_bytes = 0;
+    }
+
+    fn edit_snapshot(&self) -> EditSnapshot {
+        let bytes = self.lines.iter().map(|line| line.len() + 1).sum::<usize>();
+        EditSnapshot {
+            lines: self.lines.clone(),
+            bytes,
+            cursor_line: self.cursor_line,
+            cursor_col: self.cursor_col,
+            wysiwyg_cursor: self.wysiwyg_cursor,
+            selection: self.selection,
+        }
+    }
+
+    fn restore_snapshot(&mut self, snapshot: EditSnapshot) {
+        self.lines = snapshot.lines;
+        self.bump_revision();
+        self.content_revision = self.content_revision.wrapping_add(1);
+        self.cursor_line = snapshot.cursor_line;
+        self.cursor_col = snapshot.cursor_col;
+        self.wysiwyg_cursor = snapshot.wysiwyg_cursor;
+        self.selection = snapshot.selection;
+        self.last_edit = None;
+    }
+}
+
 /// Application state during the interactive demo phase.
 ///
 /// All data is kept in memory with no persistence; `rr_shell::App::draw` does not receive the window size,
@@ -587,30 +1294,11 @@ pub struct AppState {
     /// Date and view state of the Calendar virtual page, which corresponds to no document.
     pub calendar: CalendarState,
 
-    /// Document source stored as lines, the single source of truth shared by all three modes.
-    pub lines: Vec<String>,
-    /// Version incremented when source content changes, used to invalidate the Markdown parse cache.
-    pub doc_revision: u64,
-    /// Count of actual source content changes, incremented only on edits and undo/redo; debounced autosave restarts its timer from this.
-    pub content_revision: u64,
-    /// Editing pane currently accepting input.
-    pub active_pane: EditorPane,
-    pub cursor_line: usize,
-    pub cursor_col: usize,
-    /// Document selection; source and WYSIWYG panes share the same byte offsets.
-    pub selection: Option<TextSelection>,
-    /// Shared multi-click and drag state for all text selection regions.
-    text_pointer: TextPointerState<TextTarget>,
-    pub editor_preedit: String,
-    pub doc_scroll_y: i32,
-    /// Byte offset in the source of the WYSIWYG caret.
-    pub wysiwyg_cursor: usize,
-    pub wysiwyg_preedit: String,
-    pub wysiwyg_scroll_y: i32,
-    /// Collapsed HTML `<details>` elements, keyed by the tag's byte offset in the source.
-    pub collapsed_details: HashSet<usize>,
-    /// Version incremented when fold state changes, used to invalidate the WYSIWYG layout cache.
-    pub details_revision: u64,
+    /// Independent editor state of every inactive tab, keyed by its tab target.
+    pub editors: HashMap<TabTarget, Editor>,
+    /// Editor state of the currently active tab.
+    pub active_editor: Editor,
+    pub active_editor_target: Option<TabTarget>,
 
     /// Multi-line chat input box, sharing the common text-input state and layout cache.
     pub chat_input: TextInput,
@@ -650,11 +1338,10 @@ pub struct AppState {
     pub emoji_picker: EmojiPickerState,
     /// State of the Ctrl+, settings panel and all adjustable setting values.
     pub settings: SettingsState,
-    undo_stack: Vec<EditSnapshot>,
-    redo_stack: Vec<EditSnapshot>,
-    undo_bytes: usize,
-    redo_bytes: usize,
-    last_edit: Option<UndoMarker>,
+    /// Undo/redo history for the chat input box, independent of document editors.
+    chat_undo_stack: Vec<TextInput>,
+    chat_redo_stack: Vec<TextInput>,
+    last_undo_target: Option<UndoTarget>,
 }
 
 /// Adapter that routes `TextBuffer` operations on the chat box through the app's undo history.
@@ -697,18 +1384,13 @@ impl TextBuffer for ChatInputAdapter<'_> {
 impl AppState {
     pub const DEFAULT_WIDTH: u32 = 1112;
     pub const DEFAULT_HEIGHT: u32 = 647;
-    const SOURCE_LINE_HEIGHT: i32 = 21;
-    const WYSIWYG_LINE_HEIGHT: i32 = 21;
 
     pub fn new(viewport_width: u32, viewport_height: u32) -> Self {
         // No sample documents or tabs are injected at startup; the editing area stays blank.
         let docs = Vec::new();
         let tabs = Vec::new();
         let active_doc_index = 0;
-        let content = String::new();
-        let lines = split_lines(&content);
-        let cursor_line = lines.len().saturating_sub(1);
-        let cursor_col = lines.last().map(|line| line.chars().count()).unwrap_or(0);
+        let active_editor = Editor::empty(next_global_revision());
         Self {
             viewport_width: viewport_width.max(1),
             viewport_height: viewport_height.max(1),
@@ -756,21 +1438,9 @@ impl AppState {
             active_doc_index,
             journals: None,
             calendar: CalendarState::now(),
-            lines,
-            doc_revision: 1,
-            content_revision: 0,
-            active_pane: EditorPane::Wysiwyg,
-            cursor_line,
-            cursor_col,
-            selection: None,
-            text_pointer: TextPointerState::new(),
-            editor_preedit: String::new(),
-            doc_scroll_y: 0,
-            wysiwyg_cursor: content.len(),
-            wysiwyg_preedit: String::new(),
-            wysiwyg_scroll_y: 0,
-            collapsed_details: HashSet::new(),
-            details_revision: 0,
+            editors: HashMap::new(),
+            active_editor,
+            active_editor_target: None,
             chat_input: TextInput::default(),
             chat_input_height: DEFAULT_CHAT_INPUT_HEIGHT,
             chat_messages: Vec::new(),
@@ -791,12 +1461,63 @@ impl AppState {
             search: SearchState::default(),
             emoji_picker: EmojiPickerState::default(),
             settings: SettingsState::default(),
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            undo_bytes: 0,
-            redo_bytes: 0,
-            last_edit: None,
+            chat_undo_stack: Vec::new(),
+            chat_redo_stack: Vec::new(),
+            last_undo_target: None,
         }
+    }
+
+    /// Allocate a globally unique source revision for cache keys.
+    fn next_revision(&mut self) -> u64 {
+        next_global_revision()
+    }
+
+    /// Bump the active editor's source revision using the global counter.
+    pub fn bump_doc_revision(&mut self) {
+        self.active_editor.bump_revision();
+    }
+
+    /// Invalidate cached source layouts for the active editor and every stashed tab.
+    pub fn invalidate_all_editor_revisions(&mut self) {
+        self.active_editor.bump_revision();
+        for editor in self.editors.values_mut() {
+            editor.bump_revision();
+        }
+    }
+
+    /// Active editor state, independent of the tab currently displayed.
+    pub fn active_editor(&self) -> &Editor {
+        &self.active_editor
+    }
+
+    /// Mutable active editor state for event handling.
+    pub fn active_editor_mut(&mut self) -> &mut Editor {
+        &mut self.active_editor
+    }
+
+    /// Editor state owned by `target`, whether currently active or stashed.
+    pub fn editor_for_tab(&self, target: TabTarget) -> Option<&Editor> {
+        if self.active_editor_target == Some(target) {
+            Some(&self.active_editor)
+        } else {
+            self.editors.get(&target)
+        }
+    }
+
+    /// Mutable editor state owned by `target`.
+    pub fn editor_for_tab_mut(&mut self, target: TabTarget) -> Option<&mut Editor> {
+        if self.active_editor_target == Some(target) {
+            Some(&mut self.active_editor)
+        } else {
+            self.editors.get_mut(&target)
+        }
+    }
+
+    /// Mutable editor access for editing operations that dismiss the selection toolbar.
+    pub fn editor_mut(&mut self) -> &mut Editor {
+        self.close_selection_toolbar();
+        self.last_undo_target = Some(UndoTarget::Document);
+        &mut self.active_editor
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -987,7 +1708,8 @@ impl AppState {
     /// following a `/` at the start of its line, with no selection or IME preedit active.
     pub fn slash_query(&self) -> Option<String> {
         let menu = self.slash_menu.as_ref()?;
-        if self.selection.is_some() || !self.wysiwyg_preedit.is_empty() {
+        if self.active_editor.selection.is_some() || !self.active_editor.wysiwyg_preedit.is_empty()
+        {
             return None;
         }
         let source = self.source_text();
@@ -995,21 +1717,23 @@ impl AppState {
         if slash >= source.len()
             || !source.is_char_boundary(slash)
             || &source[slash..slash + 1] != "/"
-            || !source.is_char_boundary(self.wysiwyg_cursor)
+            || !source.is_char_boundary(self.active_editor.wysiwyg_cursor)
         {
             return None;
         }
         let (slash_line, _) = self.line_col_from_byte(slash);
-        let (cursor_line, _) = self.line_col_from_byte(self.wysiwyg_cursor);
-        if cursor_line != slash_line || self.wysiwyg_cursor < slash + 1 {
+        let (cursor_line, _) = self.line_col_from_byte(self.active_editor.wysiwyg_cursor);
+        if cursor_line != slash_line || self.active_editor.wysiwyg_cursor < slash + 1 {
             return None;
         }
         let line_start = self.byte_from_line_col(slash_line, 0);
         let line_end = self.byte_from_line_col(slash_line, usize::MAX);
-        if self.wysiwyg_cursor > line_end || !is_slash_trigger_prefix(&source[line_start..slash]) {
+        if self.active_editor.wysiwyg_cursor > line_end
+            || !is_slash_trigger_prefix(&source[line_start..slash])
+        {
             return None;
         }
-        let query = &source[slash + 1..self.wysiwyg_cursor];
+        let query = &source[slash + 1..self.active_editor.wysiwyg_cursor];
         if query.chars().any(char::is_whitespace) {
             return None;
         }
@@ -1389,15 +2113,6 @@ impl AppState {
         };
     }
 
-    /// Whether undoable/redoable operations exist, used to gray out context-menu entries.
-    pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
-    }
-
-    pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
-    }
-
     pub fn toggle_sidebar(&mut self) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
         self.splitter_drag = None;
@@ -1541,7 +2256,6 @@ impl AppState {
     /// Open a real file relative to the vault root, shared by the tree and RECENT.
     pub fn open_path(&mut self, relative: &Path) {
         let path = self.vault_root.join(relative);
-        let content = std::fs::read_to_string(&path).unwrap_or_default();
         self.save_current_doc();
         let doc_index = match self
             .docs
@@ -1550,6 +2264,7 @@ impl AppState {
         {
             Some(index) => index,
             None => {
+                let content = std::fs::read_to_string(&path).unwrap_or_default();
                 let index = self.docs.len();
                 let title = relative
                     .file_name()
@@ -1557,15 +2272,12 @@ impl AppState {
                     .unwrap_or_default();
                 self.docs.push(mock::Doc {
                     title,
-                    content: String::new(),
+                    content,
                     path: Some(path.clone()),
                 });
                 index
             }
         };
-        if let Some(doc) = self.docs.get_mut(doc_index) {
-            doc.content = content;
-        }
         self.open_doc(doc_index);
     }
 
@@ -1588,12 +2300,15 @@ impl AppState {
             return false;
         };
         doc.content = content.clone();
-        self.lines = split_lines(&content);
-        self.doc_revision = self.doc_revision.wrapping_add(1);
-        self.cursor_line = self.cursor_line.min(self.lines.len().saturating_sub(1));
-        self.cursor_col = self.line_char_len(self.cursor_line);
-        self.wysiwyg_cursor = content.len();
-        self.selection = None;
+        self.active_editor.lines = split_lines(&content);
+        self.bump_doc_revision();
+        self.active_editor.cursor_line = self
+            .active_editor
+            .cursor_line
+            .min(self.active_editor.lines.len().saturating_sub(1));
+        self.active_editor.cursor_col = self.line_char_len(self.active_editor.cursor_line);
+        self.active_editor.wysiwyg_cursor = content.len();
+        self.active_editor.selection = None;
         true
     }
 
@@ -1710,19 +2425,6 @@ impl AppState {
         if self.recent_entries != before {
             self.recent_revision = self.recent_revision.wrapping_add(1);
         }
-    }
-
-    /// Query whether the given `<details>` is collapsed.
-    pub fn is_details_collapsed(&self, offset: usize) -> bool {
-        self.collapsed_details.contains(&offset)
-    }
-
-    /// Toggle the expanded state of a `<details>` and invalidate the layout cache.
-    pub fn toggle_details(&mut self, offset: usize) {
-        if !self.collapsed_details.remove(&offset) {
-            self.collapsed_details.insert(offset);
-        }
-        self.details_revision = self.details_revision.wrapping_add(1);
     }
 
     /// Number of recent files to keep, as specified in settings.
@@ -2124,10 +2826,10 @@ impl AppState {
 
     /// Start dragging a scrollbar; `design_y` is the logical-pixel y at the press and `travel` is the thumb travel.
     pub fn begin_scroll_drag(&mut self, target: ScrollTarget, design_y: i32, travel: i32) {
-        self.text_pointer.end_drag();
+        self.active_editor.text_pointer.end_drag();
         let start_scroll = match target {
-            ScrollTarget::Doc => self.doc_scroll_y,
-            ScrollTarget::Wysiwyg => self.wysiwyg_scroll_y,
+            ScrollTarget::Doc => self.active_editor.doc_scroll_y,
+            ScrollTarget::Wysiwyg => self.active_editor.wysiwyg_scroll_y,
             ScrollTarget::Chat => self.chat_scroll_y,
             ScrollTarget::Tree => self.tree_scroll_y,
             ScrollTarget::Journals => self.journals.as_ref().map_or(0, |state| state.scroll_y),
@@ -2152,8 +2854,8 @@ impl AppState {
         let delta = (design_y - drag.start_y) * max_scroll / drag.travel;
         let scroll = (start + delta).clamp(0, max_scroll);
         match drag.target {
-            ScrollTarget::Doc => self.doc_scroll_y = scroll,
-            ScrollTarget::Wysiwyg => self.wysiwyg_scroll_y = scroll,
+            ScrollTarget::Doc => self.active_editor.doc_scroll_y = scroll,
+            ScrollTarget::Wysiwyg => self.active_editor.wysiwyg_scroll_y = scroll,
             ScrollTarget::Chat => self.chat_scroll_y = scroll,
             ScrollTarget::Tree => self.tree_scroll_y = scroll,
             ScrollTarget::Journals => {
@@ -2174,8 +2876,8 @@ impl AppState {
     pub fn scroll_to(&mut self, target: ScrollTarget, scroll_y: i32, max_scroll: i32) {
         let scroll = scroll_y.clamp(0, max_scroll.max(0));
         match target {
-            ScrollTarget::Doc => self.doc_scroll_y = scroll,
-            ScrollTarget::Wysiwyg => self.wysiwyg_scroll_y = scroll,
+            ScrollTarget::Doc => self.active_editor.doc_scroll_y = scroll,
+            ScrollTarget::Wysiwyg => self.active_editor.wysiwyg_scroll_y = scroll,
             ScrollTarget::Chat => self.chat_scroll_y = scroll,
             ScrollTarget::Tree => self.tree_scroll_y = scroll,
             ScrollTarget::Journals => {
@@ -2216,7 +2918,7 @@ impl AppState {
     ) {
         let line_height = line_height.max(1);
         let top = line.saturating_sub(3) as i32 * line_height;
-        let content_height = self.lines.len() as i32 * line_height;
+        let content_height = self.active_editor.lines.len() as i32 * line_height;
         let max_scroll = (content_height - visible_height.max(1)).max(0);
         self.scroll_to(target, top, max_scroll);
     }
@@ -2250,44 +2952,29 @@ impl AppState {
         }
         self.save_current_doc();
         let next_pane = mode.default_pane();
-        self.sync_cursors(self.active_pane, next_pane);
+        self.sync_cursors(self.active_editor.active_pane, next_pane);
         self.mode = mode;
-        self.active_pane = next_pane;
-        self.text_pointer.end_drag();
+        self.active_editor.active_pane = next_pane;
+        self.active_editor.text_pointer.end_drag();
         self.close_selection_toolbar();
         self.close_block_menu();
         self.close_code_language_menu();
         self.close_slash_menu();
-        self.editor_preedit.clear();
-        self.wysiwyg_preedit.clear();
+        self.active_editor.editor_preedit.clear();
+        self.active_editor.wysiwyg_preedit.clear();
     }
 
     /// Switch which pane receives input in Split mode.
     pub fn set_active_pane(&mut self, pane: EditorPane) {
-        if self.active_pane == pane {
+        if self.active_editor.active_pane == pane {
             return;
         }
-        self.sync_cursors(self.active_pane, pane);
-        self.active_pane = pane;
-        self.text_pointer.end_drag();
+        self.active_editor.set_active_pane(pane);
+        self.active_editor.text_pointer.end_drag();
         self.close_selection_toolbar();
         self.close_slash_menu();
-        self.editor_preedit.clear();
-        self.wysiwyg_preedit.clear();
-    }
-
-    fn sync_cursors(&mut self, from: EditorPane, to: EditorPane) {
-        match (from, to) {
-            (EditorPane::Wysiwyg, EditorPane::Source) => {
-                let (line, col) = self.line_col_from_byte(self.wysiwyg_cursor);
-                self.cursor_line = line;
-                self.cursor_col = col;
-            }
-            (EditorPane::Source, EditorPane::Wysiwyg) => {
-                self.wysiwyg_cursor = self.byte_from_line_col(self.cursor_line, self.cursor_col);
-            }
-            _ => {}
-        }
+        self.active_editor.editor_preedit.clear();
+        self.active_editor.wysiwyg_preedit.clear();
     }
 
     pub fn add_doc(&mut self) {
@@ -2391,27 +3078,28 @@ impl AppState {
             }
         };
         let target = TabTarget::Journals;
-        if let Some(position) = self.tabs.iter().position(|item| *item == target) {
-            self.active_tab = position;
-        } else {
-            self.tabs.push(target);
-            self.active_tab = self.tabs.len() - 1;
-        }
+        let position = match self.tabs.iter().position(|item| *item == target) {
+            Some(position) => position,
+            None => {
+                self.tabs.push(target);
+                self.tabs.len() - 1
+            }
+        };
+        self.activate_tab_position(position, true);
         created_today
     }
 
     /// Open Calendar in the left column: reuse or create a virtual tab that corresponds to no file.
     pub fn open_calendar(&mut self) {
-        self.save_current_doc();
-        self.close_selection_toolbar();
-        self.close_slash_menu();
         let target = TabTarget::Calendar;
-        if let Some(position) = self.tabs.iter().position(|item| *item == target) {
-            self.active_tab = position;
-        } else {
-            self.tabs.push(target);
-            self.active_tab = self.tabs.len() - 1;
-        }
+        let position = match self.tabs.iter().position(|item| *item == target) {
+            Some(position) => position,
+            None => {
+                self.tabs.push(target);
+                self.tabs.len() - 1
+            }
+        };
+        self.activate_tab_position(position, true);
     }
 
     fn load_journals(&mut self) {
@@ -2420,12 +3108,10 @@ impl AppState {
         }
         self.close_selection_toolbar();
         if self.journals.is_none() {
-            if let Ok((state, _)) = journals::JournalState::load(&self.vault_root) {
+            if let Ok((mut state, _)) = journals::JournalState::load(&self.vault_root) {
+                state.scroll_y = 0;
                 self.journals = Some(state);
             }
-        }
-        if let Some(state) = self.journals.as_mut() {
-            state.scroll_y = 0;
         }
     }
 
@@ -2433,30 +3119,149 @@ impl AppState {
         if doc_index >= self.docs.len() {
             return;
         }
-        self.save_current_doc();
         let target = TabTarget::Doc(doc_index);
-        if let Some(position) = self.tabs.iter().position(|item| *item == target) {
-            self.active_tab = position;
-        } else {
-            self.tabs.push(target);
-            self.active_tab = self.tabs.len() - 1;
+        if self.active_editor_target == Some(target) && self.active_tab_target() == Some(target) {
+            return;
         }
-        self.load_doc(doc_index);
+        self.save_current_doc();
+        let position = match self.tabs.iter().position(|item| *item == target) {
+            Some(position) => position,
+            None => {
+                self.tabs.push(target);
+                self.tabs.len() - 1
+            }
+        };
+        self.activate_tab_position(position, false);
     }
 
     pub fn activate_tab(&mut self, tab_index: usize) {
         let Some(target) = self.tabs.get(tab_index).copied() else {
             return;
         };
-        if tab_index == self.active_tab {
+        if tab_index == self.active_tab && self.active_editor_target == Some(target) {
             return;
         }
-        self.save_current_doc();
+        self.activate_tab_position(tab_index, true);
+    }
+
+    /// Stash the active editor under its tab and install the editor owned by `target`.
+    fn switch_editor(&mut self, target: TabTarget) {
+        if self.active_editor_target == Some(target) {
+            return;
+        }
+        let replacement = Editor::empty(self.next_revision());
+        if let Some(old_target) = self.active_editor_target.take() {
+            let old = std::mem::replace(&mut self.active_editor, replacement);
+            self.editors.insert(old_target, old);
+        } else {
+            self.active_editor = replacement;
+        }
+        let revision = self.next_revision();
+        let next = self
+            .editors
+            .remove(&target)
+            .unwrap_or_else(|| match target {
+                TabTarget::Doc(index) => Editor::from_source(
+                    self.docs
+                        .get(index)
+                        .map(|doc| doc.content.as_str())
+                        .unwrap_or(""),
+                    revision,
+                ),
+                TabTarget::Journals | TabTarget::Calendar => Editor::empty(revision),
+            });
+        self.active_editor = next;
+        self.active_editor_target = Some(target);
+    }
+
+    /// Clear transient interaction state that must not leak across tab switches.
+    fn close_transient_ui(&mut self) {
+        self.close_selection_toolbar();
+        self.close_block_menu();
+        self.close_code_language_menu();
+        self.close_slash_menu();
+        self.active_editor.clear_transient();
+        self.scroll_drag = None;
+        self.block_drag = None;
+    }
+
+    fn activate_tab_position(&mut self, tab_index: usize, flush_current: bool) {
+        let Some(target) = self.tabs.get(tab_index).copied() else {
+            return;
+        };
+        if flush_current {
+            self.save_current_doc();
+        }
+        self.close_transient_ui();
+        self.switch_editor(target);
         self.active_tab = tab_index;
         match target {
-            TabTarget::Doc(index) => self.load_doc(index),
+            TabTarget::Doc(index) => {
+                self.active_doc_index = index;
+                let recent_path = self.docs[index]
+                    .path
+                    .as_deref()
+                    .and_then(|path| path.strip_prefix(&self.vault_root).ok())
+                    .map(Path::to_path_buf);
+                if let Some(path) = recent_path {
+                    self.note_recent_path(&path);
+                }
+            }
             TabTarget::Journals => self.load_journals(),
             TabTarget::Calendar => {}
+        }
+    }
+
+    /// Drop editor states for tabs that no longer exist.
+    fn prune_editors(&mut self) {
+        self.editors.retain(|target, _| self.tabs.contains(target));
+    }
+
+    /// Enforce one global undo/redo byte budget across the active editor and all stashed editors.
+    pub fn enforce_undo_budget(&mut self) {
+        let targets: Vec<TabTarget> = self.editors.keys().copied().collect();
+        for redo in [false, true] {
+            loop {
+                let mut total = self.active_editor.history_bytes(redo);
+                let mut largest: Option<(Option<TabTarget>, usize)> = None;
+                for target in &targets {
+                    let Some(editor) = self.editors.get(target) else {
+                        continue;
+                    };
+                    total += editor.history_bytes(redo);
+                    let bytes = editor.history_bytes(redo);
+                    if editor.history_len(redo) > 1 && largest.is_none_or(|(_, best)| bytes > best)
+                    {
+                        largest = Some((Some(*target), bytes));
+                    }
+                }
+                if self.active_editor.history_len(redo) > 1
+                    && largest.is_none_or(|(_, best)| self.active_editor.history_bytes(redo) > best)
+                {
+                    largest = Some((None, self.active_editor.history_bytes(redo)));
+                }
+                if total <= UNDO_MEMORY_BUDGET || largest.is_none() {
+                    break;
+                }
+                match largest.unwrap().0 {
+                    None => {
+                        if redo {
+                            self.active_editor.drop_oldest_redo();
+                        } else {
+                            self.active_editor.drop_oldest_undo();
+                        }
+                    }
+                    Some(target) => {
+                        if let Some(editor) = self.editor_for_tab_mut(target) {
+                            if redo {
+                                editor.drop_oldest_redo();
+                            } else {
+                                editor.drop_oldest_undo();
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2483,6 +3288,7 @@ impl AppState {
         self.active_tab = active_target
             .and_then(|target| self.tabs.iter().position(|item| *item == target))
             .unwrap_or(0);
+        self.prune_editors();
         self.load_active_tab();
     }
 
@@ -2496,6 +3302,8 @@ impl AppState {
         self.save_current_doc();
         self.tabs.clear();
         self.active_tab = 0;
+        self.active_editor_target = None;
+        self.editors.clear();
     }
 
     /// Close all tabs except the target.
@@ -2538,21 +3346,18 @@ impl AppState {
         self.active_tab = active_target
             .and_then(|target| self.tabs.iter().position(|item| *item == target))
             .unwrap_or(0);
+        self.prune_editors();
         self.load_active_tab();
     }
 
-    /// Reload the editing-area content from the current active tab.
+    /// Install the editor owned by the current active tab after tab removal.
     fn load_active_tab(&mut self) {
         if self.tabs.is_empty() {
             self.active_tab = 0;
             return;
         }
         self.active_tab = self.active_tab.min(self.tabs.len() - 1);
-        match self.tabs[self.active_tab] {
-            TabTarget::Doc(index) => self.load_doc(index),
-            TabTarget::Journals => self.load_journals(),
-            TabTarget::Calendar => {}
-        }
+        self.activate_tab_position(self.active_tab, false);
     }
 
     pub fn active_title(&self) -> &str {
@@ -2566,70 +3371,6 @@ impl AppState {
             .get(self.active_doc_index)
             .map(|doc| doc.title.as_str())
             .unwrap_or("Untitled")
-    }
-
-    /// Full Markdown source of the current document.
-    pub fn source_text(&self) -> String {
-        self.lines.join("\n")
-    }
-
-    /// Line and character column corresponding to a source byte offset.
-    pub fn line_col_from_byte(&self, offset: usize) -> (usize, usize) {
-        let source = self.source_text();
-        let offset = offset.min(source.len());
-        let mut line = 0usize;
-        let mut line_start = 0usize;
-        for (index, byte) in source.bytes().enumerate() {
-            if index >= offset {
-                break;
-            }
-            if byte == b'\n' {
-                line += 1;
-                line_start = index + 1;
-            }
-        }
-        let col = source[line_start..offset].chars().count();
-        (line, col)
-    }
-
-    /// Source byte offset corresponding to a line and character column.
-    pub fn byte_from_line_col(&self, line: usize, col: usize) -> usize {
-        let source = self.source_text();
-        let mut starts = vec![0usize];
-        for (index, byte) in source.bytes().enumerate() {
-            if byte == b'\n' {
-                starts.push(index + 1);
-            }
-        }
-        let line = line.min(starts.len() - 1);
-        let line_start = starts[line];
-        let line_end = starts
-            .get(line + 1)
-            .map(|next| next.saturating_sub(1))
-            .unwrap_or(source.len());
-        let mut offset = line_start;
-        for (index, character) in source[line_start..line_end].char_indices().take(col) {
-            offset = line_start + index + character.len_utf8();
-        }
-        offset.min(line_end)
-    }
-
-    pub fn line_char_len(&self, line: usize) -> usize {
-        self.lines
-            .get(line)
-            .map(|value| value.chars().count())
-            .unwrap_or(0)
-    }
-
-    /// Document-wide byte offset corresponding to the current source caret.
-    pub fn document_offset(&self) -> usize {
-        self.byte_from_line_col(self.cursor_line, self.cursor_col)
-    }
-
-    /// Ordered byte range of the document selection.
-    pub fn selection_range(&self) -> Option<(usize, usize)> {
-        self.selection
-            .map(|selection| (selection.start(), selection.end()))
     }
 
     /// Ordered byte range of the chat input-box selection.
@@ -2673,66 +3414,6 @@ impl AppState {
             ids::TREE_EDIT => self.tree_edit.as_mut().map(|edit| &mut edit.input),
             _ => None,
         }
-    }
-
-    /// Target of the currently in-progress text drag.
-    pub fn dragging_text(&self) -> Option<TextTarget> {
-        self.text_pointer.dragging()
-    }
-
-    /// Start a text drag; the selection's fixed end is maintained from the current selection or caret.
-    pub fn begin_text_drag(&mut self, target: TextTarget) {
-        self.text_pointer.begin_drag(target);
-    }
-
-    /// End the text drag.
-    pub fn end_text_drag(&mut self) {
-        self.text_pointer.end_drag();
-    }
-
-    /// Record the click count; clicks in the same area within 6 pixels and 500 milliseconds count as a sequence.
-    pub fn register_text_click(&mut self, target: TextTarget, point: (i32, i32)) -> u8 {
-        self.text_pointer.register_click(target, point)
-    }
-
-    /// Place the caret by source line and column; when `extend` is true, expand the existing selection.
-    pub fn set_cursor_from_click(&mut self, line: usize, col: usize, extend: bool) {
-        let line = line.min(self.lines.len().saturating_sub(1));
-        let col = col.min(self.line_char_len(line));
-        let offset = self.byte_from_line_col(line, col);
-        self.set_document_cursor(offset, extend);
-    }
-
-    /// Place the document caret at a byte offset, using `extend` to decide whether to keep the selection anchor.
-    pub fn set_document_cursor(&mut self, offset: usize, extend: bool) {
-        let source = self.source_text();
-        let offset = clamp_char_boundary(&source, offset);
-        if extend {
-            let anchor = self
-                .selection
-                .map(|selection| selection.anchor)
-                .unwrap_or(self.wysiwyg_cursor);
-            self.selection = Some(TextSelection {
-                anchor,
-                head: offset,
-            });
-        } else {
-            self.selection = None;
-            self.close_selection_toolbar();
-        }
-        self.sync_cursor_from_offset(offset);
-    }
-
-    /// Directly select a byte range in the document.
-    pub fn select_document_range(&mut self, start: usize, end: usize) {
-        let source = self.source_text();
-        let start = clamp_char_boundary(&source, start);
-        let end = clamp_char_boundary(&source, end.max(start));
-        self.selection = Some(TextSelection {
-            anchor: start,
-            head: end,
-        });
-        self.sync_cursor_from_offset(end);
     }
 
     /// Place the chat input-box caret at a byte offset.
@@ -2891,7 +3572,7 @@ impl AppState {
 
     /// Move the selection's active end to a new byte offset during a drag.
     pub fn extend_selection_to(&mut self, offset: usize) {
-        match self.text_pointer.dragging() {
+        match self.active_editor.text_pointer.dragging() {
             Some(TextTarget::Chat) => self.set_chat_cursor(offset, true),
             Some(TextTarget::ChatMessage(message)) => {
                 self.set_chat_message_cursor(message, offset, true)
@@ -2902,29 +3583,6 @@ impl AppState {
                 }
             }
             _ => self.set_document_cursor(offset, true),
-        }
-    }
-
-    /// "Word" range containing the click position: alphanumerics, whitespace, and punctuation each form their own group.
-    pub fn word_range_at(&self, offset: usize) -> (usize, usize) {
-        word_range_in(&self.source_text(), offset)
-    }
-
-    /// Range of the source line containing the click; blank lines include adjacent newlines to make whole-line selection and deletion easier.
-    pub fn line_range_at(&self, offset: usize) -> (usize, usize) {
-        let (line, _) = self.line_col_from_byte(offset);
-        let start = self.byte_from_line_col(line, 0);
-        let end = self.byte_from_line_col(line, usize::MAX);
-        if start == end {
-            if line + 1 < self.lines.len() {
-                (start, end + 1)
-            } else if line > 0 {
-                (start - 1, start)
-            } else {
-                (start, end)
-            }
-        } else {
-            (start, end)
         }
     }
 
@@ -2942,278 +3600,6 @@ impl AppState {
             .map(|body| body.text.as_str())
             .unwrap_or("");
         word_range_in(text, offset)
-    }
-
-    fn sync_cursor_from_offset(&mut self, offset: usize) {
-        let source = self.source_text();
-        let offset = clamp_char_boundary(&source, offset);
-        let (line, col) = self.line_col_from_byte(offset);
-        self.wysiwyg_cursor = offset;
-        self.cursor_line = line;
-        self.cursor_col = col;
-    }
-
-    pub fn insert_text(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let offset = self.document_offset();
-        let (start, end) = self.selection_range().unwrap_or((offset, offset));
-        self.replace_document_range(start, end, text);
-    }
-
-    /// Replace a byte range in the document and place the caret after the inserted text.
-    fn replace_document_range(&mut self, start: usize, end: usize, replacement: &str) {
-        let source = self.source_text();
-        let start = clamp_char_boundary(&source, start);
-        let end = clamp_char_boundary(&source, end.max(start));
-        let after = start + replacement.len();
-        let before = self.document_offset();
-        let kind = if replacement.is_empty() {
-            UndoKind::Delete
-        } else if start == end && replacement.chars().count() == 1 {
-            UndoKind::Insert
-        } else {
-            UndoKind::Other
-        };
-        self.record_edit(UndoGroup::Document, kind, before, after);
-        let mut next = source;
-        next.replace_range(start..end, replacement);
-        self.apply_source(next);
-        self.selection = None;
-        self.close_selection_toolbar();
-        self.sync_cursor_from_offset(after);
-    }
-
-    /// With no modifier key, collapse the caret to one end of the existing selection.
-    fn collapse_doc_selection(&mut self, delta: i32) -> Option<usize> {
-        let selection = self.selection?;
-        self.selection = None;
-        let target = if delta < 0 {
-            selection.start()
-        } else {
-            selection.end()
-        };
-        self.sync_cursor_from_offset(target);
-        Some(target)
-    }
-
-    pub fn set_editor_preedit(&mut self, text: String) {
-        self.editor_preedit = text;
-    }
-
-    pub fn commit_editor_preedit(&mut self, text: &str) {
-        self.insert_text(text);
-        self.editor_preedit.clear();
-    }
-
-    pub fn backspace(&mut self) {
-        if let Some((start, end)) = self.selection_range() {
-            self.replace_document_range(start, end, "");
-            return;
-        }
-        if self.cursor_col > 0 {
-            let offset = self.document_offset();
-            let previous = self.source_text()[..offset]
-                .char_indices()
-                .next_back()
-                .map(|(index, _)| index)
-                .unwrap_or(0);
-            self.replace_document_range(previous, offset, "");
-        } else if self.cursor_line > 0 {
-            let offset = self.document_offset();
-            self.replace_document_range(offset.saturating_sub(1), offset, "");
-        }
-    }
-
-    /// Delete the character after the caret; delete the selection when one exists.
-    pub fn delete_forward(&mut self) {
-        if let Some((start, end)) = self.selection_range() {
-            self.replace_document_range(start, end, "");
-            return;
-        }
-        let source = self.source_text();
-        let offset = self.document_offset();
-        if let Some((index, character)) = source[offset..].char_indices().next() {
-            let end = offset + index + character.len_utf8();
-            self.replace_document_range(offset, end, "");
-        }
-    }
-
-    pub fn newline(&mut self) {
-        self.insert_text("\n");
-    }
-
-    /// Insert text at a source byte offset and return the new byte offset.
-    pub fn insert_text_at_byte(&mut self, offset: usize, text: &str) -> usize {
-        if text.is_empty() {
-            return self.wysiwyg_cursor;
-        }
-        let (start, end) = self.selection_range().unwrap_or((offset, offset));
-        self.replace_document_range(start, end, text);
-        self.wysiwyg_cursor
-    }
-
-    /// Replace the given source byte range, ignoring the current selection.
-    pub fn replace_document_bytes(&mut self, start: usize, end: usize, replacement: &str) {
-        self.replace_document_range(start, end, replacement);
-    }
-
-    /// Delete a source byte range and return the byte offset after deletion.
-    pub fn delete_range(&mut self, start: usize, end: usize) -> usize {
-        let mut source = self.source_text();
-        let start = clamp_char_boundary(&source, start);
-        let end = clamp_char_boundary(&source, end.max(start));
-        if start == end {
-            return start;
-        }
-        let before = self.document_offset();
-        self.record_edit(UndoGroup::Document, UndoKind::Delete, before, start);
-        source.replace_range(start..end, "");
-        self.apply_source(source);
-        self.selection = None;
-        self.close_selection_toolbar();
-        self.sync_cursor_from_offset(start);
-        start
-    }
-
-    fn apply_source(&mut self, source: String) {
-        self.lines = split_lines(&source);
-        self.doc_revision += 1;
-        self.content_revision = self.content_revision.wrapping_add(1);
-    }
-
-    pub fn set_wysiwyg_cursor(&mut self, offset: usize) {
-        self.selection = None;
-        self.close_selection_toolbar();
-        self.sync_cursor_from_offset(offset);
-    }
-
-    /// Move the WYSIWYG caret by characters.
-    pub fn move_wysiwyg_cursor_chars(&mut self, delta: i32) {
-        let extend = self.modifiers.shift;
-        if !extend && self.collapse_doc_selection(delta).is_some() {
-            return;
-        }
-        let source = self.source_text();
-        let mut offset = self.wysiwyg_cursor;
-        if delta >= 0 {
-            for _ in 0..delta {
-                match source[offset..].chars().next() {
-                    Some(character) => offset += character.len_utf8(),
-                    None => break,
-                }
-            }
-        } else {
-            for _ in 0..delta.abs() {
-                match source[..offset].char_indices().next_back() {
-                    Some((index, _)) => offset = index,
-                    None => break,
-                }
-            }
-        }
-        self.set_document_cursor(offset, extend);
-    }
-
-    pub fn set_wysiwyg_preedit(&mut self, text: String) {
-        self.wysiwyg_preedit = text;
-    }
-
-    pub fn commit_wysiwyg_preedit(&mut self, text: &str) {
-        self.insert_text_at_byte(self.wysiwyg_cursor, text);
-        self.wysiwyg_preedit.clear();
-    }
-
-    pub fn scroll_wysiwyg(&mut self, delta_lines: f32, max_scroll: i32) {
-        let pixels = (delta_lines * Self::WYSIWYG_LINE_HEIGHT as f32).round() as i32;
-        self.wysiwyg_scroll_y = (self.wysiwyg_scroll_y + pixels).clamp(0, max_scroll);
-    }
-
-    pub fn move_cursor_left(&mut self) {
-        let extend = self.modifiers.shift;
-        if !extend && self.collapse_doc_selection(-1).is_some() {
-            return;
-        }
-        let mut line = self.cursor_line;
-        let mut col = self.cursor_col;
-        if col > 0 {
-            col -= 1;
-        } else if line > 0 {
-            line -= 1;
-            col = self.line_char_len(line);
-        }
-        let offset = self.byte_from_line_col(line, col);
-        self.set_document_cursor(offset, extend);
-    }
-
-    pub fn move_cursor_right(&mut self) {
-        let extend = self.modifiers.shift;
-        if !extend && self.collapse_doc_selection(1).is_some() {
-            return;
-        }
-        let mut line = self.cursor_line;
-        let mut col = self.cursor_col;
-        if col < self.line_char_len(line) {
-            col += 1;
-        } else if line + 1 < self.lines.len() {
-            line += 1;
-            col = 0;
-        }
-        let offset = self.byte_from_line_col(line, col);
-        self.set_document_cursor(offset, extend);
-    }
-
-    pub fn move_cursor_vertical(&mut self, delta: i32) {
-        let extend = self.modifiers.shift;
-        if !extend && self.collapse_doc_selection(delta).is_some() {
-            return;
-        }
-        let target = (self.cursor_line as i32 + delta).max(0) as usize;
-        let line = target.min(self.lines.len().saturating_sub(1));
-        let col = self.cursor_col.min(self.line_char_len(line));
-        let offset = self.byte_from_line_col(line, col);
-        self.set_document_cursor(offset, extend);
-    }
-
-    pub fn move_cursor_home(&mut self) {
-        let extend = self.modifiers.shift;
-        if !extend && self.collapse_doc_selection(-1).is_some() {
-            return;
-        }
-        let offset = self.byte_from_line_col(self.cursor_line, 0);
-        self.set_document_cursor(offset, extend);
-    }
-
-    pub fn move_cursor_end(&mut self) {
-        let extend = self.modifiers.shift;
-        if !extend && self.collapse_doc_selection(1).is_some() {
-            return;
-        }
-        let offset = self.byte_from_line_col(self.cursor_line, usize::MAX);
-        self.set_document_cursor(offset, extend);
-    }
-
-    /// Ctrl+Home / Ctrl+End: jump to the start or end of the whole document.
-    pub fn move_cursor_document(&mut self, to_end: bool) {
-        let extend = self.modifiers.shift;
-        let offset = if to_end { self.source_text().len() } else { 0 };
-        self.set_document_cursor(offset, extend);
-    }
-
-    /// Ctrl+Left/Right: move the caret by word.
-    pub fn move_cursor_word(&mut self, delta: i32) {
-        let extend = self.modifiers.shift;
-        if !extend && self.collapse_doc_selection(delta).is_some() {
-            return;
-        }
-        let source = self.source_text();
-        let offset = self.document_offset();
-        let target = if delta < 0 {
-            prev_word_offset(&source, offset)
-        } else {
-            next_word_offset(&source, offset)
-        };
-        self.set_document_cursor(target, extend);
     }
 
     /// Ctrl+Backspace / Ctrl+Delete: delete one word before or after the caret.
@@ -3246,25 +3632,17 @@ impl AppState {
         ChatInputAdapter(self).delete_word(forward);
     }
 
-    pub fn scroll_doc(&mut self, delta_lines: f32, max_scroll: i32) {
-        let pixels = (delta_lines * Self::SOURCE_LINE_HEIGHT as f32).round() as i32;
-        self.doc_scroll_y = (self.doc_scroll_y + pixels).clamp(0, max_scroll.max(0));
-    }
-
     /// Replace a byte range in the chat input box and place the caret after the inserted text.
     fn replace_chat_range(&mut self, start: usize, end: usize, replacement: &str) {
         let start = clamp_char_boundary(&self.chat_input.text, start);
         let end = clamp_char_boundary(&self.chat_input.text, end.max(start));
-        let after = start + replacement.len();
-        let before = self.chat_input.cursor;
-        let kind = if replacement.is_empty() {
-            UndoKind::Delete
-        } else if start == end && replacement.chars().count() == 1 {
-            UndoKind::Insert
-        } else {
-            UndoKind::Other
-        };
-        self.record_edit(UndoGroup::Chat, kind, before, after);
+        let previous = self.chat_input.clone();
+        self.chat_undo_stack.push(previous);
+        if self.chat_undo_stack.len() > 100 {
+            self.chat_undo_stack.remove(0);
+        }
+        self.chat_redo_stack.clear();
+        self.last_undo_target = Some(UndoTarget::Chat);
         self.chat_input.replace_range(start, end, replacement);
     }
 
@@ -3306,109 +3684,6 @@ impl AppState {
 
     pub fn chat_select_all(&mut self) {
         self.chat_input.select_all();
-    }
-
-    /// Undo the most recent edit; return false when there is nothing to undo.
-    pub fn undo(&mut self) -> bool {
-        let Some(snapshot) = self.undo_stack.pop() else {
-            return false;
-        };
-        self.undo_bytes = self.undo_bytes.saturating_sub(snapshot.bytes);
-        let current = self.edit_snapshot();
-        self.push_redo(current);
-        self.restore_snapshot(snapshot);
-        true
-    }
-
-    /// Redo the most recent undo; return false when there is nothing to redo.
-    pub fn redo(&mut self) -> bool {
-        let Some(snapshot) = self.redo_stack.pop() else {
-            return false;
-        };
-        self.redo_bytes = self.redo_bytes.saturating_sub(snapshot.bytes);
-        let current = self.edit_snapshot();
-        self.push_undo(current);
-        self.restore_snapshot(snapshot);
-        true
-    }
-
-    /// Record a snapshot before editing; consecutive inputs of the same kind that are contiguous are merged into one undo step.
-    fn record_edit(&mut self, group: UndoGroup, kind: UndoKind, before: usize, after: usize) {
-        let marker = UndoMarker {
-            group,
-            kind,
-            end: after,
-        };
-        let coalesce = self
-            .last_edit
-            .is_some_and(|last| last.group == group && last.kind == kind && last.end == before);
-        if !coalesce {
-            let snapshot = self.edit_snapshot();
-            self.push_undo(snapshot);
-            self.clear_redo();
-        }
-        self.last_edit = Some(marker);
-    }
-
-    fn push_undo(&mut self, snapshot: EditSnapshot) {
-        self.undo_bytes += snapshot.bytes;
-        self.undo_stack.push(snapshot);
-        while self.undo_bytes > UNDO_MEMORY_BUDGET && self.undo_stack.len() > 1 {
-            let dropped = self.undo_stack.remove(0);
-            self.undo_bytes = self.undo_bytes.saturating_sub(dropped.bytes);
-        }
-    }
-
-    fn push_redo(&mut self, snapshot: EditSnapshot) {
-        self.redo_bytes += snapshot.bytes;
-        self.redo_stack.push(snapshot);
-        while self.redo_bytes > UNDO_MEMORY_BUDGET && self.redo_stack.len() > 1 {
-            let dropped = self.redo_stack.remove(0);
-            self.redo_bytes = self.redo_bytes.saturating_sub(dropped.bytes);
-        }
-    }
-
-    fn clear_undo(&mut self) {
-        self.undo_stack.clear();
-        self.undo_bytes = 0;
-    }
-
-    /// Clear the editor's undo/redo history, preventing edits from the previous day from mixing into the current source when switching journal dates.
-    pub fn clear_edit_history(&mut self) {
-        self.clear_undo();
-        self.clear_redo();
-        self.last_edit = None;
-    }
-
-    fn clear_redo(&mut self) {
-        self.redo_stack.clear();
-        self.redo_bytes = 0;
-    }
-
-    fn edit_snapshot(&self) -> EditSnapshot {
-        let bytes = self.lines.iter().map(|line| line.len() + 1).sum::<usize>()
-            + self.chat_input.text.len();
-        EditSnapshot {
-            lines: self.lines.clone(),
-            bytes,
-            cursor_line: self.cursor_line,
-            cursor_col: self.cursor_col,
-            wysiwyg_cursor: self.wysiwyg_cursor,
-            selection: self.selection,
-            chat_input: self.chat_input.clone(),
-        }
-    }
-
-    fn restore_snapshot(&mut self, snapshot: EditSnapshot) {
-        self.lines = snapshot.lines;
-        self.doc_revision += 1;
-        self.content_revision = self.content_revision.wrapping_add(1);
-        self.cursor_line = snapshot.cursor_line;
-        self.cursor_col = snapshot.cursor_col;
-        self.wysiwyg_cursor = snapshot.wysiwyg_cursor;
-        self.selection = snapshot.selection;
-        self.chat_input = snapshot.chat_input;
-        self.last_edit = None;
     }
 
     pub fn set_chat_preedit(&mut self, text: String) {
@@ -3951,7 +4226,7 @@ impl AppState {
         if !matches!(self.active_tab_target(), Some(TabTarget::Doc(_))) {
             return;
         }
-        let content = self.lines.join("\n");
+        let content = self.active_editor.lines.join("\n");
         let auto_save = self.settings.values.auto_save;
         if let Some(doc) = self.docs.get_mut(self.active_doc_index) {
             doc.content = content.clone();
@@ -3963,38 +4238,252 @@ impl AppState {
         }
     }
 
-    fn load_doc(&mut self, doc_index: usize) {
-        self.active_doc_index = doc_index;
-        let content = self.docs[doc_index].content.clone();
-        self.lines = split_lines(&content);
-        self.doc_revision += 1;
-        self.cursor_line = self.lines.len().saturating_sub(1);
-        self.cursor_col = self.line_char_len(self.cursor_line);
-        self.wysiwyg_cursor = content.len();
-        self.selection = None;
-        self.text_pointer.end_drag();
-        self.scroll_drag = None;
-        self.block_drag = None;
-        self.text_pointer.clear();
-        self.close_selection_toolbar();
-        self.close_block_menu();
-        self.close_code_language_menu();
-        self.close_slash_menu();
-        self.editor_preedit.clear();
-        self.wysiwyg_preedit.clear();
-        self.doc_scroll_y = 0;
-        self.wysiwyg_scroll_y = 0;
-        self.clear_undo();
-        self.clear_redo();
-        self.last_edit = None;
-        let recent_path = self.docs[doc_index]
-            .path
-            .as_deref()
-            .and_then(|path| path.strip_prefix(&self.vault_root).ok())
-            .map(Path::to_path_buf);
-        if let Some(path) = recent_path {
-            self.note_recent_path(&path);
+    /// Whether undoable/redoable operations exist, used to gray out context-menu entries.
+    pub fn can_undo(&self) -> bool {
+        self.active_editor.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.active_editor.can_redo()
+    }
+
+    /// Query whether the given `<details>` is collapsed.
+    pub fn is_details_collapsed(&self, offset: usize) -> bool {
+        self.active_editor.is_details_collapsed(offset)
+    }
+
+    /// Toggle the expanded state of a `<details>` and invalidate the layout cache.
+    pub fn toggle_details(&mut self, offset: usize) {
+        self.editor_mut().toggle_details(offset)
+    }
+
+    fn sync_cursors(&mut self, from: EditorPane, to: EditorPane) {
+        self.editor_mut().sync_cursors(from, to)
+    }
+
+    /// Full Markdown source of the current document.
+    pub fn source_text(&self) -> String {
+        self.active_editor.source_text()
+    }
+
+    /// Line and character column corresponding to a source byte offset.
+    pub fn line_col_from_byte(&self, offset: usize) -> (usize, usize) {
+        self.active_editor.line_col_from_byte(offset)
+    }
+
+    /// Source byte offset corresponding to a line and character column.
+    pub fn byte_from_line_col(&self, line: usize, col: usize) -> usize {
+        self.active_editor.byte_from_line_col(line, col)
+    }
+
+    pub fn line_char_len(&self, line: usize) -> usize {
+        self.active_editor.line_char_len(line)
+    }
+
+    /// Document-wide byte offset corresponding to the current source caret.
+    pub fn document_offset(&self) -> usize {
+        self.active_editor.document_offset()
+    }
+
+    /// Ordered byte range of the document selection.
+    pub fn selection_range(&self) -> Option<(usize, usize)> {
+        self.active_editor.selection_range()
+    }
+
+    /// Target of the currently in-progress text drag.
+    pub fn dragging_text(&self) -> Option<TextTarget> {
+        self.active_editor.dragging_text()
+    }
+
+    /// Start a text drag; the selection's fixed end is maintained from the current selection or caret.
+    pub fn begin_text_drag(&mut self, target: TextTarget) {
+        self.editor_mut().begin_text_drag(target)
+    }
+
+    /// End the text drag.
+    pub fn end_text_drag(&mut self) {
+        self.editor_mut().end_text_drag()
+    }
+
+    /// Record the click count; clicks in the same area within 6 pixels and 500 milliseconds count as a sequence.
+    pub fn register_text_click(&mut self, target: TextTarget, point: (i32, i32)) -> u8 {
+        self.editor_mut().register_text_click(target, point)
+    }
+
+    /// Place the caret by source line and column; when `extend` is true, expand the existing selection.
+    pub fn set_cursor_from_click(&mut self, line: usize, col: usize, extend: bool) {
+        self.editor_mut().set_cursor_from_click(line, col, extend)
+    }
+
+    /// Place the document caret at a byte offset, using `extend` to decide whether to keep the selection anchor.
+    pub fn set_document_cursor(&mut self, offset: usize, extend: bool) {
+        self.editor_mut().set_document_cursor(offset, extend)
+    }
+
+    /// Directly select a byte range in the document.
+    pub fn select_document_range(&mut self, start: usize, end: usize) {
+        self.editor_mut().select_document_range(start, end)
+    }
+
+    /// "Word" range containing the click position: alphanumerics, whitespace, and punctuation each form their own group.
+    pub fn word_range_at(&self, offset: usize) -> (usize, usize) {
+        self.active_editor.word_range_at(offset)
+    }
+
+    /// Range of the source line containing the click; blank lines include adjacent newlines to make whole-line selection and deletion easier.
+    pub fn line_range_at(&self, offset: usize) -> (usize, usize) {
+        self.active_editor.line_range_at(offset)
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        self.editor_mut().insert_text(text)
+    }
+
+    /// Replace a byte range in the document and place the caret after the inserted text.
+    fn replace_document_range(&mut self, start: usize, end: usize, replacement: &str) {
+        self.editor_mut()
+            .replace_document_range(start, end, replacement)
+    }
+
+    pub fn set_editor_preedit(&mut self, text: String) {
+        self.editor_mut().set_editor_preedit(text)
+    }
+
+    pub fn commit_editor_preedit(&mut self, text: &str) {
+        self.editor_mut().commit_editor_preedit(text)
+    }
+
+    pub fn backspace(&mut self) {
+        self.editor_mut().backspace()
+    }
+
+    /// Delete the character after the caret; delete the selection when one exists.
+    pub fn delete_forward(&mut self) {
+        self.editor_mut().delete_forward()
+    }
+
+    pub fn newline(&mut self) {
+        self.editor_mut().newline()
+    }
+
+    /// Insert text at a source byte offset and return the new byte offset.
+    pub fn insert_text_at_byte(&mut self, offset: usize, text: &str) -> usize {
+        self.editor_mut().insert_text_at_byte(offset, text)
+    }
+
+    /// Replace the given source byte range, ignoring the current selection.
+    pub fn replace_document_bytes(&mut self, start: usize, end: usize, replacement: &str) {
+        self.editor_mut()
+            .replace_document_bytes(start, end, replacement)
+    }
+
+    /// Delete a source byte range and return the byte offset after deletion.
+    pub fn delete_range(&mut self, start: usize, end: usize) -> usize {
+        self.editor_mut().delete_range(start, end)
+    }
+
+    pub fn set_wysiwyg_cursor(&mut self, offset: usize) {
+        self.editor_mut().set_wysiwyg_cursor(offset)
+    }
+
+    /// Move the WYSIWYG caret by characters.
+    pub fn move_wysiwyg_cursor_chars(&mut self, delta: i32) {
+        let extend = self.modifiers.shift;
+        self.editor_mut().move_wysiwyg_cursor_chars(delta, extend)
+    }
+
+    pub fn set_wysiwyg_preedit(&mut self, text: String) {
+        self.editor_mut().set_wysiwyg_preedit(text)
+    }
+
+    pub fn commit_wysiwyg_preedit(&mut self, text: &str) {
+        self.editor_mut().commit_wysiwyg_preedit(text)
+    }
+
+    pub fn scroll_wysiwyg(&mut self, delta_lines: f32, max_scroll: i32) {
+        self.editor_mut().scroll_wysiwyg(delta_lines, max_scroll)
+    }
+
+    pub fn move_cursor_left(&mut self) {
+        let extend = self.modifiers.shift;
+        self.editor_mut().move_cursor_left(extend)
+    }
+
+    pub fn move_cursor_right(&mut self) {
+        let extend = self.modifiers.shift;
+        self.editor_mut().move_cursor_right(extend)
+    }
+
+    pub fn move_cursor_vertical(&mut self, delta: i32) {
+        let extend = self.modifiers.shift;
+        self.editor_mut().move_cursor_vertical(delta, extend)
+    }
+
+    pub fn move_cursor_home(&mut self) {
+        let extend = self.modifiers.shift;
+        self.editor_mut().move_cursor_home(extend)
+    }
+
+    pub fn move_cursor_end(&mut self) {
+        let extend = self.modifiers.shift;
+        self.editor_mut().move_cursor_end(extend)
+    }
+
+    /// Ctrl+Home / Ctrl+End: jump to the start or end of the whole document.
+    pub fn move_cursor_document(&mut self, to_end: bool) {
+        let extend = self.modifiers.shift;
+        self.editor_mut().move_cursor_document(to_end, extend)
+    }
+
+    /// Ctrl+Left/Right: move the caret by word.
+    pub fn move_cursor_word(&mut self, delta: i32) {
+        let extend = self.modifiers.shift;
+        self.editor_mut().move_cursor_word(delta, extend)
+    }
+
+    pub fn scroll_doc(&mut self, delta_lines: f32, max_scroll: i32) {
+        self.editor_mut().scroll_doc(delta_lines, max_scroll)
+    }
+
+    /// Clear the editor's undo/redo history, preventing edits from the previous day from mixing into the current source when switching journal dates.
+    pub fn clear_edit_history(&mut self) {
+        self.editor_mut().clear_edit_history()
+    }
+
+    /// Undo the most recent edit across document editors and the chat input box.
+    pub fn undo(&mut self) -> bool {
+        if self.last_undo_target == Some(UndoTarget::Chat) {
+            let Some(previous) = self.chat_undo_stack.pop() else {
+                return false;
+            };
+            self.chat_redo_stack
+                .push(std::mem::replace(&mut self.chat_input, previous));
+            self.last_undo_target = Some(UndoTarget::Chat);
+            return true;
         }
+        if !self.active_editor.undo() {
+            return false;
+        }
+        self.last_undo_target = Some(UndoTarget::Document);
+        true
+    }
+
+    /// Redo the most recent undo across document editors and the chat input box.
+    pub fn redo(&mut self) -> bool {
+        if self.last_undo_target == Some(UndoTarget::Chat) {
+            let Some(next) = self.chat_redo_stack.pop() else {
+                return false;
+            };
+            self.chat_undo_stack
+                .push(std::mem::replace(&mut self.chat_input, next));
+            self.last_undo_target = Some(UndoTarget::Chat);
+            return true;
+        }
+        if !self.active_editor.redo() {
+            return false;
+        }
+        self.last_undo_target = Some(UndoTarget::Document);
+        true
     }
 }
 
@@ -4479,7 +4968,7 @@ mod tests {
     #[test]
     fn max_related_scroll_accounts_for_tasks_card() {
         let mut state = state_with_mock_docs();
-        state.lines = vec![
+        state.active_editor.lines = vec![
             "# Heading 1".to_owned(),
             "## Heading 2".to_owned(),
             "### Heading 3".to_owned(),
@@ -4506,7 +4995,7 @@ mod tests {
     #[test]
     fn current_doc_info_uses_only_the_active_note_and_its_links() {
         let mut state = state_with_mock_docs();
-        state.lines = vec![
+        state.active_editor.lines = vec![
             "# Plumark R".to_owned(),
             "## Features".to_owned(),
             "- [x] shipped".to_owned(),
@@ -4539,7 +5028,7 @@ mod tests {
     fn related_detail_target_points_to_source_lines() {
         let mut state = AppState::default();
         let content = "# Recent\n## headline2\n- [ ] todo\n";
-        state.lines = content.lines().map(str::to_owned).collect();
+        state.active_editor.lines = content.lines().map(str::to_owned).collect();
         assert_eq!(state.related_detail_target(0), Some(0));
         assert_eq!(
             state.related_detail_target(1),
@@ -4598,7 +5087,7 @@ mod tests {
             .position(|tab| *tab == TabTarget::Journals)
             .unwrap();
         state.journals = Some(loaded);
-        state.lines = body.lines().map(str::to_owned).collect();
+        state.active_editor.lines = body.lines().map(str::to_owned).collect();
 
         let info = state.current_doc_info();
         let texts: Vec<&str> = info.tasks.iter().map(|task| task.text.as_str()).collect();
@@ -4655,7 +5144,7 @@ mod tests {
         );
 
         state.active_tab = 0;
-        state.lines = vec!["- [ ] current doc task".to_owned()];
+        state.active_editor.lines = vec!["- [ ] current doc task".to_owned()];
         let info = state.current_doc_info();
         assert_eq!(info.tasks.len(), 1);
         assert_eq!(info.tasks[0].text, "current doc task");
@@ -4785,7 +5274,7 @@ mod tests {
             month: selected.month,
             day: selected.day,
         };
-        state.lines = vec!["# stale".to_owned(), "- [ ] stale task".to_owned()];
+        state.active_editor.lines = vec!["# stale".to_owned(), "- [ ] stale task".to_owned()];
         let info = state.current_doc_info();
         assert!(info.outline.is_empty());
         let texts: Vec<&str> = info.tasks.iter().map(|task| task.text.as_str()).collect();
@@ -4978,31 +5467,31 @@ mod tests {
     fn editor_insert_and_backspace_use_char_offsets() {
         let mut state = AppState::default();
         state.mode = ViewMode::Source;
-        state.lines = vec!["abc".to_owned()];
-        state.cursor_line = 0;
-        state.cursor_col = 1;
+        state.active_editor.lines = vec!["abc".to_owned()];
+        state.active_editor.cursor_line = 0;
+        state.active_editor.cursor_col = 1;
         state.insert_text("€");
-        assert_eq!(state.lines[0], "a€bc");
+        assert_eq!(state.active_editor.lines[0], "a€bc");
         state.backspace();
-        assert_eq!(state.lines[0], "abc");
+        assert_eq!(state.active_editor.lines[0], "abc");
     }
 
     #[test]
     fn content_revision_tracks_edits_but_not_cursor_moves() {
         let mut state = AppState::default();
         state.mode = ViewMode::Source;
-        state.lines = vec!["abc".to_owned()];
-        state.cursor_line = 0;
-        state.cursor_col = 0;
-        let start = state.content_revision;
+        state.active_editor.lines = vec!["abc".to_owned()];
+        state.active_editor.cursor_line = 0;
+        state.active_editor.cursor_col = 0;
+        let start = state.active_editor.content_revision;
 
         state.set_document_cursor(1, false);
-        assert_eq!(state.content_revision, start);
+        assert_eq!(state.active_editor.content_revision, start);
 
         state.insert_text("X");
-        assert_eq!(state.content_revision, start + 1);
+        assert_eq!(state.active_editor.content_revision, start + 1);
         state.backspace();
-        assert_eq!(state.content_revision, start + 2);
+        assert_eq!(state.active_editor.content_revision, start + 2);
     }
 
     #[test]
@@ -5020,17 +5509,17 @@ mod tests {
     #[test]
     fn source_edits_bump_revision_and_sync_back_to_wysiwyg_cursor() {
         let mut state = AppState::default();
-        state.lines = vec!["€€".to_owned()];
+        state.active_editor.lines = vec!["€€".to_owned()];
         state.set_wysiwyg_cursor(3);
         state.set_mode(ViewMode::Source);
-        let revision = state.doc_revision;
-        state.cursor_line = 0;
-        state.cursor_col = 0;
+        let revision = state.active_editor.doc_revision;
+        state.active_editor.cursor_line = 0;
+        state.active_editor.cursor_col = 0;
         state.insert_text("€");
-        assert_eq!(state.lines[0], "€€€");
-        assert_eq!(state.doc_revision, revision + 1);
+        assert_eq!(state.active_editor.lines[0], "€€€");
+        assert_eq!(state.active_editor.doc_revision, revision + 1);
         state.set_mode(ViewMode::Wysiwyg);
-        assert_eq!(state.wysiwyg_cursor, '€'.len_utf8());
+        assert_eq!(state.active_editor.wysiwyg_cursor, '€'.len_utf8());
     }
 
     #[test]
@@ -5093,6 +5582,118 @@ mod tests {
         state.close_tab(0);
         state.close_tab(0);
         assert_eq!(state.tabs.len(), 1);
+    }
+
+    #[test]
+    fn editor_from_source_starts_at_document_start() {
+        let editor = Editor::from_source("# Title\n\nBody", 7);
+        assert_eq!(editor.cursor_line, 0);
+        assert_eq!(editor.cursor_col, 0);
+        assert_eq!(editor.wysiwyg_cursor, 0);
+        assert_eq!(editor.doc_scroll_y, 0);
+        assert_eq!(editor.wysiwyg_scroll_y, 0);
+    }
+
+    #[test]
+    fn switching_tabs_preserves_each_editors_state() {
+        let mut state = state_with_mock_docs();
+        state.tabs.clear();
+        state.open_doc(0);
+        state.insert_text_at_byte(0, "Prefix ");
+        state.active_editor.doc_scroll_y = 42;
+        state.active_editor.wysiwyg_scroll_y = 33;
+        state.active_editor.cursor_col = 2;
+        state.active_editor.collapsed_details.insert(3);
+        state.active_editor.details_revision += 1;
+        let doc0_text = state.source_text();
+        let doc0_revision = state.active_editor.doc_revision;
+        let doc0_cursor = state.active_editor.wysiwyg_cursor;
+        let doc0_undo_len = state.active_editor.history_len(false);
+        assert!(doc0_undo_len > 0);
+
+        state.open_doc(1);
+        assert_eq!(state.active_doc_index, 1);
+        assert_eq!(state.active_editor.doc_scroll_y, 0);
+        assert_eq!(state.active_editor.wysiwyg_scroll_y, 0);
+        assert_eq!(state.active_editor.history_len(false), 0);
+        state.active_editor.doc_scroll_y = 77;
+
+        state.activate_tab(0);
+        assert_eq!(state.active_doc_index, 0);
+        assert_eq!(state.source_text(), doc0_text);
+        assert_eq!(state.active_editor.doc_revision, doc0_revision);
+        assert_eq!(state.active_editor.wysiwyg_cursor, doc0_cursor);
+        assert_eq!(state.active_editor.cursor_col, 2);
+        assert_eq!(state.active_editor.doc_scroll_y, 42);
+        assert_eq!(state.active_editor.wysiwyg_scroll_y, 33);
+        assert_eq!(state.active_editor.history_len(false), doc0_undo_len);
+        assert!(state.active_editor.collapsed_details.contains(&3));
+
+        state.activate_tab(1);
+        assert_eq!(state.active_doc_index, 1);
+        assert_eq!(state.active_editor.doc_scroll_y, 77);
+        assert_eq!(state.active_editor.history_len(false), 0);
+    }
+
+    #[test]
+    fn global_undo_budget_is_shared_across_editors() {
+        let mut state = state_with_mock_docs();
+        state.tabs.clear();
+        state.open_doc(0);
+        for _ in 0..20 {
+            let snapshot = EditSnapshot {
+                lines: vec!["x".repeat(512 * 1024)],
+                bytes: 512 * 1024,
+                cursor_line: 0,
+                cursor_col: 0,
+                wysiwyg_cursor: 0,
+                selection: None,
+            };
+            state.active_editor.undo_bytes += snapshot.bytes;
+            state.active_editor.undo_stack.push(snapshot);
+        }
+        let doc0_bytes = state.active_editor.history_bytes(false);
+        assert!(doc0_bytes > UNDO_MEMORY_BUDGET / 2);
+
+        state.open_doc(1);
+        for _ in 0..20 {
+            let snapshot = EditSnapshot {
+                lines: vec!["y".repeat(512 * 1024)],
+                bytes: 512 * 1024,
+                cursor_line: 0,
+                cursor_col: 0,
+                wysiwyg_cursor: 0,
+                selection: None,
+            };
+            state.active_editor.undo_bytes += snapshot.bytes;
+            state.active_editor.undo_stack.push(snapshot);
+        }
+        assert!(
+            state.active_editor.history_bytes(false)
+                + state
+                    .editors
+                    .values()
+                    .map(|editor| editor.history_bytes(false))
+                    .sum::<usize>()
+                > UNDO_MEMORY_BUDGET
+        );
+        state.enforce_undo_budget();
+        let total = state.active_editor.history_bytes(false)
+            + state
+                .editors
+                .values()
+                .map(|editor| editor.history_bytes(false))
+                .sum::<usize>();
+        assert!(
+            total <= UNDO_MEMORY_BUDGET,
+            "total {total} exceeds budget (active {}, stashed {})",
+            state.active_editor.history_bytes(false),
+            state
+                .editors
+                .values()
+                .map(|editor| editor.history_bytes(false))
+                .sum::<usize>()
+        );
     }
 
     #[test]
@@ -5309,13 +5910,13 @@ mod tests {
     #[test]
     fn drag_selection_keeps_anchor_and_moves_head() {
         let mut state = AppState::default();
-        state.lines = vec!["hello world".to_owned()];
+        state.active_editor.lines = vec!["hello world".to_owned()];
         state.set_document_cursor(0, false);
         state.begin_text_drag(TextTarget::Source);
         state.extend_selection_to(5);
         assert_eq!(state.selection_range(), Some((0, 5)));
         state.extend_selection_to(2);
-        assert_eq!(state.selection.unwrap().anchor, 0);
+        assert_eq!(state.active_editor.selection.unwrap().anchor, 0);
         assert_eq!(state.selection_range(), Some((0, 2)));
         state.end_text_drag();
         assert_eq!(state.dragging_text(), None);
@@ -5324,7 +5925,7 @@ mod tests {
     #[test]
     fn word_and_line_ranges_cover_clicked_text() {
         let mut state = AppState::default();
-        state.lines = vec!["hello world".to_owned(), "second line".to_owned()];
+        state.active_editor.lines = vec!["hello world".to_owned(), "second line".to_owned()];
         let offset = state.byte_from_line_col(0, 7);
         assert_eq!(state.word_range_at(offset), (6, 11));
         assert_eq!(state.line_range_at(offset), (0, 11));
@@ -5335,7 +5936,7 @@ mod tests {
     #[test]
     fn empty_line_range_includes_newline_and_can_be_deleted() {
         let mut state = AppState::default();
-        state.lines = vec!["first".to_owned(), String::new(), "last".to_owned()];
+        state.active_editor.lines = vec!["first".to_owned(), String::new(), "last".to_owned()];
         let blank = state.byte_from_line_col(1, 0);
         assert_eq!(state.line_range_at(blank), (blank, blank + 1));
         state.select_document_range(blank, blank + 1);
@@ -5346,7 +5947,7 @@ mod tests {
     #[test]
     fn trailing_empty_line_range_can_be_deleted() {
         let mut state = AppState::default();
-        state.lines = vec!["first".to_owned(), String::new()];
+        state.active_editor.lines = vec!["first".to_owned(), String::new()];
         let blank = state.byte_from_line_col(1, 0);
         assert_eq!(state.line_range_at(blank), (blank - 1, blank));
         state.select_document_range(blank - 1, blank);
@@ -5357,18 +5958,18 @@ mod tests {
     #[test]
     fn inserting_text_replaces_document_selection() {
         let mut state = AppState::default();
-        state.lines = vec!["hello world".to_owned()];
+        state.active_editor.lines = vec!["hello world".to_owned()];
         state.select_document_range(0, 5);
         state.insert_text("hi");
-        assert_eq!(state.lines[0], "hi world");
-        assert_eq!(state.selection, None);
-        assert_eq!(state.wysiwyg_cursor, 2);
+        assert_eq!(state.active_editor.lines[0], "hi world");
+        assert_eq!(state.active_editor.selection, None);
+        assert_eq!(state.active_editor.wysiwyg_cursor, 2);
     }
 
     #[test]
     fn shift_arrows_extend_and_collapse_selection() {
         let mut state = AppState::default();
-        state.lines = vec!["abc".to_owned()];
+        state.active_editor.lines = vec!["abc".to_owned()];
         state.set_document_cursor(1, false);
         state.modifiers.shift = true;
         state.move_cursor_right();
@@ -5377,7 +5978,7 @@ mod tests {
         assert_eq!(state.selection_range(), Some((1, 3)));
         state.modifiers.shift = false;
         state.move_cursor_left();
-        assert_eq!(state.selection, None);
+        assert_eq!(state.active_editor.selection, None);
         assert_eq!(state.document_offset(), 1);
     }
 
@@ -5444,15 +6045,15 @@ mod tests {
     #[test]
     fn undo_redo_restore_document_and_chat_edits() {
         let mut state = AppState::default();
-        state.lines = vec!["hello".to_owned()];
+        state.active_editor.lines = vec!["hello".to_owned()];
         state.set_document_cursor(5, false);
         state.insert_text(" a");
         state.insert_text(" b");
-        assert_eq!(state.lines[0], "hello a b");
+        assert_eq!(state.active_editor.lines[0], "hello a b");
         assert!(state.undo());
-        assert_eq!(state.lines[0], "hello");
+        assert_eq!(state.active_editor.lines[0], "hello");
         assert!(state.redo());
-        assert_eq!(state.lines[0], "hello a b");
+        assert_eq!(state.active_editor.lines[0], "hello a b");
         assert!(!state.redo());
 
         state.chat_input.set_text("abc");
@@ -5461,46 +6062,46 @@ mod tests {
         assert_eq!(state.chat_input.text, "abcd");
         assert!(state.undo());
         assert_eq!(state.chat_input.text, "abc");
-        assert_eq!(state.lines[0], "hello a b");
+        assert_eq!(state.active_editor.lines[0], "hello a b");
     }
 
     #[test]
     fn backspacing_successively_is_one_undo_step() {
         let mut state = AppState::default();
-        state.lines = vec!["abc".to_owned()];
+        state.active_editor.lines = vec!["abc".to_owned()];
         state.set_document_cursor(3, false);
         state.backspace();
         state.backspace();
-        assert_eq!(state.lines[0], "a");
+        assert_eq!(state.active_editor.lines[0], "a");
         assert!(state.undo());
-        assert_eq!(state.lines[0], "abc");
+        assert_eq!(state.active_editor.lines[0], "abc");
     }
 
     #[test]
     fn word_movement_and_deletion_work_on_source() {
         let mut state = AppState::default();
-        state.lines = vec!["hello world".to_owned()];
+        state.active_editor.lines = vec!["hello world".to_owned()];
         state.set_document_cursor(11, false);
         state.move_cursor_word(-1);
         assert_eq!(state.document_offset(), 6);
         state.delete_word(true);
-        assert_eq!(state.lines[0], "hello ");
+        assert_eq!(state.active_editor.lines[0], "hello ");
         assert!(state.undo());
-        assert_eq!(state.lines[0], "hello world");
+        assert_eq!(state.active_editor.lines[0], "hello world");
 
         state.set_document_cursor(0, false);
         state.delete_word(true);
-        assert_eq!(state.lines[0], "world");
+        assert_eq!(state.active_editor.lines[0], "world");
     }
 
     #[test]
     fn scrollbar_drag_maps_travel_to_scroll() {
         let mut state = AppState::default();
-        state.lines = (0..100).map(|index| format!("line {index}")).collect();
+        state.active_editor.lines = (0..100).map(|index| format!("line {index}")).collect();
         let max_scroll = 1000;
         state.begin_scroll_drag(ScrollTarget::Doc, 100, 100);
         state.update_scroll_drag(160, max_scroll);
-        assert_eq!(state.doc_scroll_y, 60 * max_scroll / 100);
+        assert_eq!(state.active_editor.doc_scroll_y, 60 * max_scroll / 100);
         assert_eq!(state.dragging_scroll(), Some(ScrollTarget::Doc));
         state.end_scroll_drag();
         assert_eq!(state.dragging_scroll(), None);

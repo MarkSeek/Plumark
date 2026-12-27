@@ -59,7 +59,7 @@ fn draw_block_handles(
     let menu_start = state.block_menu().map(|menu| menu.block_start);
     let drag_source = state.block_drag_source();
     for block in &layout.blocks {
-        let top = block.y - state.wysiwyg_scroll_y;
+        let top = block.y - state.active_editor.wysiwyg_scroll_y;
         let bottom = top + block.height;
         if bottom < pane.y || top > pane.bottom() {
             continue;
@@ -76,7 +76,11 @@ fn draw_block_handles(
             continue;
         }
         let (baseline, font_size) = block_first_line(layout, block);
-        let (icon, hit) = handle_geometry(text_rect, baseline - state.wysiwyg_scroll_y, font_size);
+        let (icon, hit) = handle_geometry(
+            text_rect,
+            baseline - state.active_editor.wysiwyg_scroll_y,
+            font_size,
+        );
         let color = if hovered || state.has_block_drag() {
             pl_theme::ACCENT
         } else {
@@ -102,7 +106,7 @@ fn draw_code_controls(
         if block.visual != wysiwyg::BlockVisual::Code {
             continue;
         }
-        let top = block.y - state.wysiwyg_scroll_y;
+        let top = block.y - state.active_editor.wysiwyg_scroll_y;
         let bottom = top + block.height;
         if bottom < pane.y || top > pane.bottom() {
             continue;
@@ -191,15 +195,15 @@ pub fn draw_document(
     let text_rect = crate::editor_text_rect(rect);
     let layout = layout_cache.get_or_layout_with_images_and_details(
         state.active_doc_index,
-        state.doc_revision,
+        state.active_editor.doc_revision,
         &source,
         text_rect,
         cache,
         measurer,
         &crate::image_dirs(state),
         state.settings.values.show_remote_images,
-        &state.collapsed_details,
-        state.details_revision,
+        &state.active_editor.collapsed_details,
+        state.active_editor.details_revision,
     );
 
     frame.push_clip(text_rect);
@@ -207,13 +211,13 @@ pub fn draw_document(
         frame,
         &layout,
         text_rect,
-        -state.wysiwyg_scroll_y,
+        -state.active_editor.wysiwyg_scroll_y,
         if focused {
-            Some(state.wysiwyg_cursor)
+            Some(state.active_editor.wysiwyg_cursor)
         } else {
             None
         },
-        &state.wysiwyg_preedit,
+        &state.active_editor.wysiwyg_preedit,
         state.selection_range(),
         &state.search_matches_in_active_doc(),
     );
@@ -229,7 +233,7 @@ pub fn draw_document(
                 frame,
                 rect,
                 text_rect,
-                state.wysiwyg_scroll_y,
+                state.active_editor.wysiwyg_scroll_y,
                 point,
                 &layout,
             );
@@ -240,7 +244,7 @@ pub fn draw_document(
     for checkbox in &layout.checkboxes {
         let rect = RectI::new(
             checkbox.rect.x,
-            checkbox.rect.y - state.wysiwyg_scroll_y,
+            checkbox.rect.y - state.active_editor.wysiwyg_scroll_y,
             checkbox.rect.width,
             checkbox.rect.height,
         );
@@ -251,7 +255,7 @@ pub fn draw_document(
     for footnote in &layout.footnote_hits {
         let rect = RectI::new(
             footnote.rect.x,
-            footnote.rect.y - state.wysiwyg_scroll_y,
+            footnote.rect.y - state.active_editor.wysiwyg_scroll_y,
             footnote.rect.width,
             footnote.rect.height,
         );
@@ -268,7 +272,7 @@ pub fn draw_document(
         };
         let rect = RectI::new(
             text_rect.x,
-            block.y - state.wysiwyg_scroll_y,
+            block.y - state.active_editor.wysiwyg_scroll_y,
             block.x - text_rect.x + block.width.max(1),
             block.height,
         );
@@ -276,7 +280,12 @@ pub fn draw_document(
     }
 
     let content_height = content_height(state, cache, layout_cache, text_rect, measurer);
-    let geometry = scrollbar_geometry(rect.y, rect.height, content_height, state.wysiwyg_scroll_y);
+    let geometry = scrollbar_geometry(
+        rect.y,
+        rect.height,
+        content_height,
+        state.active_editor.wysiwyg_scroll_y,
+    );
     if geometry.max_scroll <= 0 {
         return;
     }
@@ -304,15 +313,15 @@ pub fn content_height(
     layout_cache
         .get_or_layout_with_images_and_details(
             state.active_doc_index,
-            state.doc_revision,
+            state.active_editor.doc_revision,
             &source,
             rect,
             cache,
             measurer,
             &crate::image_dirs(state),
             state.settings.values.show_remote_images,
-            &state.collapsed_details,
-            state.details_revision,
+            &state.active_editor.collapsed_details,
+            state.active_editor.details_revision,
         )
         .height
 }
@@ -324,8 +333,8 @@ mod tests {
     #[test]
     fn task_checkbox_registers_hit_region() {
         let mut state = AppState::default();
-        state.lines = vec!["- [ ] task".to_owned()];
-        state.doc_revision += 1;
+        state.active_editor.lines = vec!["- [ ] task".to_owned()];
+        state.active_editor.doc_revision += 1;
         let rect = RectI::new(0, 0, 600, 400);
         let cache = MarkdownCache::new();
         let layout_cache = LayoutCache::new();
@@ -353,8 +362,8 @@ mod tests {
     fn code_block_controls_register_hits_only_when_hovered() {
         let source = "```rust\nfn main() {}\n```\n";
         let mut state = AppState::default();
-        state.lines = source.lines().map(str::to_owned).collect();
-        state.doc_revision += 1;
+        state.active_editor.lines = source.lines().map(str::to_owned).collect();
+        state.active_editor.doc_revision += 1;
         let rect = RectI::new(0, 0, 600, 400);
         let cache = MarkdownCache::new();
         let layout_cache = LayoutCache::new();
@@ -408,8 +417,8 @@ mod tests {
             "</details>\n",
         );
         let mut state = AppState::default();
-        state.lines = source.lines().map(str::to_owned).collect();
-        state.doc_revision += 1;
+        state.active_editor.lines = source.lines().map(str::to_owned).collect();
+        state.active_editor.doc_revision += 1;
         let rect = RectI::new(0, 0, 600, 400);
         let cache = MarkdownCache::new();
         let layout_cache = LayoutCache::new();
@@ -437,8 +446,8 @@ mod tests {
     #[test]
     fn star_task_checkbox_registers_hit_region() {
         let mut state = AppState::default();
-        state.lines = vec!["* [ ] task".to_owned()];
-        state.doc_revision += 1;
+        state.active_editor.lines = vec!["* [ ] task".to_owned()];
+        state.active_editor.doc_revision += 1;
         let rect = RectI::new(0, 0, 600, 400);
         let cache = MarkdownCache::new();
         let layout_cache = LayoutCache::new();
@@ -466,8 +475,8 @@ mod tests {
     fn footnote_references_and_labels_register_jump_hits() {
         let source = "A footnote[^1].\n\n[^1]: Footnote body.\n";
         let mut state = AppState::default();
-        state.lines = source.lines().map(str::to_owned).collect();
-        state.doc_revision += 1;
+        state.active_editor.lines = source.lines().map(str::to_owned).collect();
+        state.active_editor.doc_revision += 1;
         let rect = RectI::new(0, 0, 600, 400);
         let cache = MarkdownCache::new();
         let layout_cache = LayoutCache::new();
@@ -500,8 +509,8 @@ mod tests {
     fn block_handle_centers_on_first_line_text() {
         let source = "Bold, *italic*, and `code`.\nSecond line.\n";
         let mut state = AppState::default();
-        state.lines = source.lines().map(str::to_owned).collect();
-        state.doc_revision += 1;
+        state.active_editor.lines = source.lines().map(str::to_owned).collect();
+        state.active_editor.doc_revision += 1;
         state.pointer = (10, 40);
         let rect = RectI::new(0, 0, 600, 400);
         let cache = MarkdownCache::new();
@@ -510,15 +519,15 @@ mod tests {
         let text_rect = crate::editor_text_rect(rect);
         let layout = layout_cache.get_or_layout_with_images_and_details(
             state.active_doc_index,
-            state.doc_revision,
+            state.active_editor.doc_revision,
             &source,
             text_rect,
             &cache,
             &mut measurer,
             &crate::image_dirs(&state),
             state.settings.values.show_remote_images,
-            &state.collapsed_details,
-            state.details_revision,
+            &state.active_editor.collapsed_details,
+            state.active_editor.details_revision,
         );
         let block = &layout.blocks[0];
         let span = layout
@@ -552,7 +561,7 @@ mod tests {
         assert_eq!(handle.rect.y + handle.rect.height / 2, expected_center);
         assert!(expected_center > block.y + HANDLE_SIZE / 2 + 2);
 
-        state.wysiwyg_scroll_y = 10;
+        state.active_editor.wysiwyg_scroll_y = 10;
         state.pointer = (10, 30);
         let mut frame = Frame::new();
         draw_document(
@@ -580,8 +589,8 @@ mod tests {
     fn block_handle_follows_heading_font_size() {
         let source = "# Heading\n\nBody\n";
         let mut state = AppState::default();
-        state.lines = source.lines().map(str::to_owned).collect();
-        state.doc_revision += 1;
+        state.active_editor.lines = source.lines().map(str::to_owned).collect();
+        state.active_editor.doc_revision += 1;
         state.pointer = (10, 40);
         let rect = RectI::new(0, 0, 600, 400);
         let cache = MarkdownCache::new();
@@ -590,15 +599,15 @@ mod tests {
         let text_rect = crate::editor_text_rect(rect);
         let layout = layout_cache.get_or_layout_with_images_and_details(
             state.active_doc_index,
-            state.doc_revision,
+            state.active_editor.doc_revision,
             &source,
             text_rect,
             &cache,
             &mut measurer,
             &crate::image_dirs(&state),
             state.settings.values.show_remote_images,
-            &state.collapsed_details,
-            state.details_revision,
+            &state.active_editor.collapsed_details,
+            state.active_editor.details_revision,
         );
         let heading_block = &layout.blocks[0];
         let heading_span = layout

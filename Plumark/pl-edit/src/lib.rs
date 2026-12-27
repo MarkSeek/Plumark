@@ -1,7 +1,7 @@
 //! pl-edit — Editing transactions: block shortcut input and source-offset write-back
 //!
 //! The WYSIWYG side operates only on source byte offsets; all edits ultimately write
-//! back to `AppState::lines`.
+//! back to `Editor::lines`.
 
 pub mod document;
 

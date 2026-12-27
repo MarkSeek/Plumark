@@ -459,18 +459,21 @@ pub fn wysiwyg_caret_anchor(
     let source = state.source_text();
     let layout = layout_cache.get_or_layout_with_images_and_details(
         state.active_doc_index,
-        state.doc_revision,
+        state.active_editor.doc_revision,
         &source,
         text_rect,
         cache,
         measurer,
         &image_dirs(state),
         state.settings.values.show_remote_images,
-        &state.collapsed_details,
-        state.details_revision,
+        &state.active_editor.collapsed_details,
+        state.active_editor.details_revision,
     );
-    let point = wysiwyg::offset_to_point(&layout, state.wysiwyg_cursor)?;
-    Some((point.x, point.baseline - state.wysiwyg_scroll_y))
+    let point = wysiwyg::offset_to_point(&layout, state.active_editor.wysiwyg_cursor)?;
+    Some((
+        point.x,
+        point.baseline - state.active_editor.wysiwyg_scroll_y,
+    ))
 }
 
 /// Logical-pixel rectangle of the block-handle menu; flip near the right/bottom edge and clamp inside the canvas.
@@ -702,13 +705,13 @@ pub fn editor_position_to_cursor(
 
     let line_height = pl_theme::SOURCE_LINE_HEIGHT;
     let first_baseline = source.y + pl_theme::SOURCE_TOP_PADDING;
-    let offset = point.1 - first_baseline + state.doc_scroll_y;
+    let offset = point.1 - first_baseline + state.active_editor.doc_scroll_y;
     let text_rect = editor_text_rect(source);
     let text_x = text_rect.x + pl_theme::SOURCE_GUTTER_WIDTH;
     let layout = source_cache.get_or_layout(
         state.active_doc_index,
-        state.doc_revision,
-        &state.lines,
+        state.active_editor.doc_revision,
+        &state.active_editor.lines,
         text_rect,
         state.settings.values.word_wrap,
         measurer,
@@ -720,7 +723,7 @@ pub fn editor_position_to_cursor(
     let visual_index = visual_index.min(layout.visuals.len() - 1);
     let visual = &layout.visuals[visual_index];
     let byte_in_line = layout.offset_at_x(visual_index, point.0 as f32 - text_x as f32);
-    let prefix = &state.lines[visual.line][..byte_in_line];
+    let prefix = &state.active_editor.lines[visual.line][..byte_in_line];
     let col = prefix.chars().count().min(state.line_char_len(visual.line));
     Some((visual.line, col))
 }
@@ -758,7 +761,7 @@ pub fn wysiwyg_hit_offset(
     let source = state.source_text();
     let layout = layout_cache.get_or_layout_with_images(
         state.active_doc_index,
-        state.doc_revision,
+        state.active_editor.doc_revision,
         &source,
         editor_text_rect(pane),
         cache,
@@ -770,7 +773,7 @@ pub fn wysiwyg_hit_offset(
     wysiwyg::hit_to_offset(
         &layout,
         &source,
-        (point.0, point.1 + state.wysiwyg_scroll_y),
+        (point.0, point.1 + state.active_editor.wysiwyg_scroll_y),
     )
 }
 
@@ -922,19 +925,19 @@ pub fn scroll_wysiwyg_to_offset(
     let source = state.source_text();
     let layout = layout_cache.get_or_layout_with_images_and_details(
         state.active_doc_index,
-        state.doc_revision,
+        state.active_editor.doc_revision,
         &source,
         text_rect,
         cache,
         measurer,
         &image_dirs(state),
         state.settings.values.show_remote_images,
-        &state.collapsed_details,
-        state.details_revision,
+        &state.active_editor.collapsed_details,
+        state.active_editor.details_revision,
     );
     let target_y = layout_y_for_source_offset(&layout, offset) - text_rect.y;
     let preferred = (target_y - pane.height / 2).max(0);
-    state.wysiwyg_scroll_y = preferred.clamp(0, (layout.height - pane.height).max(0));
+    state.active_editor.wysiwyg_scroll_y = preferred.clamp(0, (layout.height - pane.height).max(0));
 }
 
 /// Keep the caret of the active editor pane visible after keyboard or IME movement and edits.
@@ -949,8 +952,11 @@ pub fn ensure_editor_cursor_visible(
     if state.is_journals_active() || state.is_calendar_active() {
         return false;
     }
-    let before = (state.doc_scroll_y, state.wysiwyg_scroll_y);
-    match state.active_pane {
+    let before = (
+        state.active_editor.doc_scroll_y,
+        state.active_editor.wysiwyg_scroll_y,
+    );
+    match state.active_editor.active_pane {
         EditorPane::Source => {
             source_editor::ensure_source_cursor_visible(state, source_cache, measurer);
         }
@@ -958,7 +964,10 @@ pub fn ensure_editor_cursor_visible(
             ensure_wysiwyg_cursor_visible(state, cache, layout_cache, measurer);
         }
     }
-    (state.doc_scroll_y, state.wysiwyg_scroll_y) != before
+    (
+        state.active_editor.doc_scroll_y,
+        state.active_editor.wysiwyg_scroll_y,
+    ) != before
 }
 
 /// Scroll the WYSIWYG pane just enough to bring the caret bounds inside the visible area.
@@ -976,17 +985,17 @@ fn ensure_wysiwyg_cursor_visible(
     let source = state.source_text();
     let layout = layout_cache.get_or_layout_with_images_and_details(
         state.active_doc_index,
-        state.doc_revision,
+        state.active_editor.doc_revision,
         &source,
         text_rect,
         cache,
         measurer,
         &image_dirs(state),
         state.settings.values.show_remote_images,
-        &state.collapsed_details,
-        state.details_revision,
+        &state.active_editor.collapsed_details,
+        state.active_editor.details_revision,
     );
-    let Some(point) = wysiwyg::offset_to_point(&layout, state.wysiwyg_cursor) else {
+    let Some(point) = wysiwyg::offset_to_point(&layout, state.active_editor.wysiwyg_cursor) else {
         return;
     };
     let (ascent, descent) = caret_bounds(point.font_size, 0.92, 0.16);
@@ -994,9 +1003,14 @@ fn ensure_wysiwyg_cursor_visible(
     let top = point.baseline - pane.y + ascent - margin;
     let bottom = point.baseline - pane.y + descent + margin;
     let max = wysiwyg_max_scroll(state, cache, layout_cache, measurer);
-    let next =
-        rr_core::ensure_visible(top, bottom, state.wysiwyg_scroll_y, pane.height).clamp(0, max);
-    state.wysiwyg_scroll_y = next;
+    let next = rr_core::ensure_visible(
+        top,
+        bottom,
+        state.active_editor.wysiwyg_scroll_y,
+        pane.height,
+    )
+    .clamp(0, max);
+    state.active_editor.wysiwyg_scroll_y = next;
 }
 
 /// In Split mode, synchronize scrolling from one pane to the other based on a source byte offset.
@@ -1030,7 +1044,7 @@ pub fn sync_split_scroll(
                 offset,
             );
             let max = wysiwyg_max_scroll(state, cache, layout_cache, measurer);
-            state.wysiwyg_scroll_y = target.clamp(0, max);
+            state.active_editor.wysiwyg_scroll_y = target.clamp(0, max);
         }
         ScrollTarget::Wysiwyg => {
             let offset = wysiwyg_offset_at_scroll(
@@ -1044,7 +1058,7 @@ pub fn sync_split_scroll(
             let target =
                 source_scroll_for_offset(state, source_pane, source_cache, measurer, offset);
             let max = source_editor::source_max_scroll(state, source_pane, source_cache, measurer);
-            state.doc_scroll_y = target.clamp(0, max);
+            state.active_editor.doc_scroll_y = target.clamp(0, max);
         }
         _ => {}
     }
@@ -1059,14 +1073,14 @@ fn source_offset_at_scroll(
 ) -> usize {
     let layout = cache.get_or_layout(
         state.active_doc_index,
-        state.doc_revision,
-        &state.lines,
+        state.active_editor.doc_revision,
+        &state.active_editor.lines,
         editor_text_rect(pane),
         state.settings.values.word_wrap,
         measurer,
     );
     let line_height = pl_theme::SOURCE_LINE_HEIGHT;
-    let index = (state.doc_scroll_y.max(0) / line_height) as usize;
+    let index = (state.active_editor.doc_scroll_y.max(0) / line_height) as usize;
     let Some(visual) = layout.visuals.get(index).or_else(|| layout.visuals.last()) else {
         return 0;
     };
@@ -1086,7 +1100,7 @@ fn wysiwyg_scroll_for_offset(
     let text_rect = editor_text_rect(pane);
     let layout = layout_cache.get_or_layout_with_images(
         state.active_doc_index,
-        state.doc_revision,
+        state.active_editor.doc_revision,
         source,
         text_rect,
         cache,
@@ -1160,7 +1174,7 @@ fn wysiwyg_offset_at_scroll(
     let text_rect = editor_text_rect(pane);
     let layout = layout_cache.get_or_layout_with_images(
         state.active_doc_index,
-        state.doc_revision,
+        state.active_editor.doc_revision,
         source,
         text_rect,
         cache,
@@ -1168,7 +1182,7 @@ fn wysiwyg_offset_at_scroll(
         &image_dirs(state),
         state.settings.values.show_remote_images,
     );
-    layout_source_offset_at_y(&layout, text_rect.y + state.wysiwyg_scroll_y)
+    layout_source_offset_at_y(&layout, text_rect.y + state.active_editor.wysiwyg_scroll_y)
 }
 
 /// Take the first span whose baseline lies below the viewport top; image-only blocks fall back to the block range.
@@ -1199,8 +1213,8 @@ fn source_scroll_for_offset(
 ) -> i32 {
     let layout = cache.get_or_layout(
         state.active_doc_index,
-        state.doc_revision,
-        &state.lines,
+        state.active_editor.doc_revision,
+        &state.active_editor.lines,
         editor_text_rect(pane),
         state.settings.values.word_wrap,
         measurer,
@@ -1226,7 +1240,7 @@ pub fn block_source_range(
     let source = state.source_text();
     let layout = layout_cache.get_or_layout_with_images(
         state.active_doc_index,
-        state.doc_revision,
+        state.active_editor.doc_revision,
         &source,
         editor_text_rect(pane),
         cache,
@@ -1256,7 +1270,7 @@ pub fn wysiwyg_drop_line(
     let source_text = state.source_text();
     let layout = layout_cache.get_or_layout_with_images(
         state.active_doc_index,
-        state.doc_revision,
+        state.active_editor.doc_revision,
         &source_text,
         editor_text_rect(pane),
         cache,
@@ -1264,9 +1278,9 @@ pub fn wysiwyg_drop_line(
         &image_dirs(state),
         state.settings.values.show_remote_images,
     );
-    let mut target = state.lines.len();
+    let mut target = state.active_editor.lines.len();
     for block in &layout.blocks {
-        let top = block.y - state.wysiwyg_scroll_y;
+        let top = block.y - state.active_editor.wysiwyg_scroll_y;
         let bottom = top + block.height;
         let (first, _) = state.line_col_from_byte(block.source.start);
         let mut last_byte = block.source.end.saturating_sub(1).max(block.source.start);
@@ -1288,7 +1302,7 @@ pub fn wysiwyg_drop_line(
             break;
         }
     }
-    Some(target.min(state.lines.len()))
+    Some(target.min(state.active_editor.lines.len()))
 }
 
 /// Vertical divider and grab handle in the center column in Split mode.
@@ -1742,8 +1756,8 @@ mod tests {
     fn split_scroll_syncs_by_source_content() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.lines = (0..60).map(|index| format!("## Heading {index}")).collect();
-        state.doc_revision += 1;
+        state.active_editor.lines = (0..60).map(|index| format!("## Heading {index}")).collect();
+        state.active_editor.doc_revision += 1;
         state.set_mode(ViewMode::Split);
         let cache = MarkdownCache::new();
         let layout_cache = wysiwyg::LayoutCache::new();
@@ -1751,7 +1765,7 @@ mod tests {
         let mut measurer = rr_text::ApproxMeasurer;
 
         let expected = pl_theme::SOURCE_LINE_HEIGHT * 20;
-        state.doc_scroll_y = expected;
+        state.active_editor.doc_scroll_y = expected;
         sync_split_scroll(
             &mut state,
             ScrollTarget::Doc,
@@ -1760,9 +1774,9 @@ mod tests {
             &source_cache,
             &mut measurer,
         );
-        assert!(state.wysiwyg_scroll_y > 0);
+        assert!(state.active_editor.wysiwyg_scroll_y > 0);
 
-        state.doc_scroll_y = 0;
+        state.active_editor.doc_scroll_y = 0;
         sync_split_scroll(
             &mut state,
             ScrollTarget::Wysiwyg,
@@ -1772,9 +1786,9 @@ mod tests {
             &mut measurer,
         );
         assert!(
-            (state.doc_scroll_y - expected).abs() <= pl_theme::SOURCE_LINE_HEIGHT,
+            (state.active_editor.doc_scroll_y - expected).abs() <= pl_theme::SOURCE_LINE_HEIGHT,
             "source scroll {} expected {}",
-            state.doc_scroll_y,
+            state.active_editor.doc_scroll_y,
             expected
         );
     }
@@ -1788,8 +1802,8 @@ mod tests {
             lines.push(format!("## Heading {index}"));
             lines.push(String::new());
         }
-        state.lines = lines;
-        state.doc_revision += 1;
+        state.active_editor.lines = lines;
+        state.active_editor.doc_revision += 1;
         state.set_mode(ViewMode::Split);
         let cache = MarkdownCache::new();
         let layout_cache = wysiwyg::LayoutCache::new();
@@ -1797,7 +1811,7 @@ mod tests {
         let mut measurer = rr_text::ApproxMeasurer;
 
         // The fifth visual line is blank; the old mapping could not match the zero-width anchor and incorrectly fell back to the start of the document.
-        state.doc_scroll_y = pl_theme::SOURCE_LINE_HEIGHT * 5;
+        state.active_editor.doc_scroll_y = pl_theme::SOURCE_LINE_HEIGHT * 5;
         sync_split_scroll(
             &mut state,
             ScrollTarget::Doc,
@@ -1807,7 +1821,7 @@ mod tests {
             &mut measurer,
         );
         assert!(
-            state.wysiwyg_scroll_y > 0,
+            state.active_editor.wysiwyg_scroll_y > 0,
             "blank line sync reset visual scroll to top"
         );
     }
@@ -2302,8 +2316,8 @@ mod tests {
     fn source_first_baseline_matches_wysiwyg() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.lines = vec!["hello".to_owned()];
-        state.doc_revision += 1;
+        state.active_editor.lines = vec!["hello".to_owned()];
+        state.active_editor.doc_revision += 1;
         state.set_mode(ViewMode::Source);
         let source_baseline = panes(&state).0.y + pl_theme::SOURCE_TOP_PADDING;
 
@@ -2311,7 +2325,11 @@ mod tests {
         let (_, rendered) = panes(&state);
         let source_text = state.source_text();
         let cache = MarkdownCache::new();
-        let doc = cache.doc(state.active_doc_index, state.doc_revision, &source_text);
+        let doc = cache.doc(
+            state.active_doc_index,
+            state.active_editor.doc_revision,
+            &source_text,
+        );
         let mut measurer = rr_text::ApproxMeasurer;
         let layout = wysiwyg::layout(
             &doc,
@@ -2334,7 +2352,7 @@ mod tests {
         use pl_ui::primitives::approx_text_width;
 
         let mut state = AppState::default();
-        state.lines = vec!["a b".to_owned()];
+        state.active_editor.lines = vec!["a b".to_owned()];
         state.set_mode(ViewMode::Source);
         let (source, _) = panes(&state);
         let text_x = editor_text_rect(source).x + pl_theme::SOURCE_GUTTER_WIDTH;
@@ -2549,7 +2567,7 @@ mod tests {
         let mut state = AppState::default();
         state.resize(1112, 647);
         state.set_mode(ViewMode::Source);
-        state.lines = vec!["short".to_owned()];
+        state.active_editor.lines = vec!["short".to_owned()];
 
         let cache = MarkdownCache::new();
         let layout_cache = wysiwyg::LayoutCache::new();
@@ -2577,8 +2595,8 @@ mod tests {
             .iter()
             .any(|region| region.id == ids::DOC_SCROLL));
 
-        state.lines = (0..200).map(|index| format!("line {index}")).collect();
-        state.doc_revision += 1;
+        state.active_editor.lines = (0..200).map(|index| format!("line {index}")).collect();
+        state.active_editor.doc_revision += 1;
         let mut frame = Frame::new();
         let mut scratch = Frame::new();
         frame.begin();
@@ -2605,7 +2623,7 @@ mod tests {
         let mut state = AppState::default();
         state.resize(1112, 647);
         state.set_mode(ViewMode::Wysiwyg);
-        state.lines = vec!["[document](https://example.com/a)".to_owned()];
+        state.active_editor.lines = vec!["[document](https://example.com/a)".to_owned()];
 
         let cache = MarkdownCache::new();
         let layout_cache = wysiwyg::LayoutCache::new();
@@ -2615,7 +2633,7 @@ mod tests {
         let source = state.source_text();
         let layout = layout_cache.get_or_layout_with_images(
             state.active_doc_index,
-            state.doc_revision,
+            state.active_editor.doc_revision,
             &source,
             text_rect,
             &cache,
@@ -2670,8 +2688,8 @@ mod tests {
         let mut state = AppState::default();
         state.resize(1112, 647);
         state.set_mode(ViewMode::Wysiwyg);
-        state.lines = vec!["hello".to_owned(), "world".to_owned()];
-        state.doc_revision += 1;
+        state.active_editor.lines = vec!["hello".to_owned(), "world".to_owned()];
+        state.active_editor.doc_revision += 1;
         let (_, pane) = panes(&state);
         state.pointer = (pane.x + 120, pane.y + 40);
 
@@ -2688,8 +2706,8 @@ mod tests {
         let mut state = AppState::default();
         state.resize(1112, 647);
         state.set_mode(ViewMode::Wysiwyg);
-        state.lines = vec!["first".to_owned(), "second".to_owned()];
-        state.doc_revision += 1;
+        state.active_editor.lines = vec!["first".to_owned(), "second".to_owned()];
+        state.active_editor.doc_revision += 1;
         let cache = MarkdownCache::new();
         let layout_cache = wysiwyg::LayoutCache::new();
         let mut measurer = rr_text::ApproxMeasurer;
@@ -2706,6 +2724,6 @@ mod tests {
             (pane.x + 120, pane.y + 200),
         )
         .expect("there should be a drop point within the page");
-        assert_eq!(below, state.lines.len());
+        assert_eq!(below, state.active_editor.lines.len());
     }
 }

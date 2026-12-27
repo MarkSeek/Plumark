@@ -1,15 +1,15 @@
 //! Source-offset editing and Typora-style block shortcut input.
 
-use pl_core::AppState;
+use pl_core::Editor;
 
 /// Inserts text at the WYSIWYG cursor.
-pub fn insert_at_cursor(state: &mut AppState, text: &str) {
+pub fn insert_at_cursor(state: &mut Editor, text: &str) {
     let offset = state.wysiwyg_cursor;
     state.insert_text_at_byte(offset, text);
 }
 
 /// Deletes the character before the WYSIWYG cursor; deletes the whole selection if one exists.
-pub fn backspace_at_cursor(state: &mut AppState) {
+pub fn backspace_at_cursor(state: &mut Editor) {
     if let Some((start, end)) = state.selection_range() {
         state.delete_range(start, end);
         return;
@@ -41,7 +41,7 @@ pub fn backspace_at_cursor(state: &mut AppState) {
 }
 
 /// Deletes the character after the WYSIWYG cursor; deletes the whole selection if one exists.
-pub fn delete_forward_at_cursor(state: &mut AppState) {
+pub fn delete_forward_at_cursor(state: &mut Editor) {
     if let Some((start, end)) = state.selection_range() {
         state.delete_range(start, end);
         return;
@@ -58,7 +58,7 @@ pub fn delete_forward_at_cursor(state: &mut AppState) {
 
 /// On Enter, continues list, task-list, or quote markers according to the current block;
 /// an empty marker line ends the block.
-pub fn newline_at_cursor(state: &mut AppState) {
+pub fn newline_at_cursor(state: &mut Editor) {
     let source = state.source_text();
     let offset = state.wysiwyg_cursor.min(source.len());
     let (line, _) = state.line_col_from_byte(offset);
@@ -80,7 +80,7 @@ pub fn newline_at_cursor(state: &mut AppState) {
 /// list/task/quote lines continue their markers.
 /// Pressing Enter again when the current line has only a marker and no content clears the
 /// marker, ends the block, and moves the cursor to the new paragraph.
-pub fn paragraph_break_at_cursor(state: &mut AppState) {
+pub fn paragraph_break_at_cursor(state: &mut Editor) {
     let source = state.source_text();
     let offset = state.wysiwyg_cursor.min(source.len());
     let (line, _) = state.line_col_from_byte(offset);
@@ -107,12 +107,12 @@ pub fn paragraph_break_at_cursor(state: &mut AppState) {
 
 /// Shift+Enter inserts a Markdown hard line break (two spaces plus a newline) within
 /// the same paragraph.
-pub fn hard_break_at_cursor(state: &mut AppState) {
+pub fn hard_break_at_cursor(state: &mut Editor) {
     state.insert_text_at_byte(state.wysiwyg_cursor, "  \n");
 }
 
 /// Toggles the task-list checkbox state of the current line.
-pub fn toggle_task_at_cursor(state: &mut AppState) {
+pub fn toggle_task_at_cursor(state: &mut Editor) {
     let source = state.source_text();
     let (line, _) = state.line_col_from_byte(state.wysiwyg_cursor);
     let line_start = state.byte_from_line_col(line, 0);
@@ -211,7 +211,7 @@ fn quote_marker_len(trimmed: &str) -> Option<usize> {
 ///
 /// Enter on an empty marker line means ending the current block and should not be
 /// rewritten into a hard line break by the Shift state.
-pub fn is_empty_block_at_cursor(state: &AppState) -> bool {
+pub fn is_empty_block_at_cursor(state: &Editor) -> bool {
     let source = state.source_text();
     let offset = state.wysiwyg_cursor.min(source.len());
     let (line, _) = state.line_col_from_byte(offset);
@@ -267,13 +267,13 @@ mod tests {
 
     #[test]
     fn newline_continues_task_and_quoted_lines() {
-        let mut state = AppState::default();
+        let mut state = Editor::empty(1);
         state.lines = vec!["- [ ] Item".to_owned()];
         state.set_wysiwyg_cursor(state.source_text().len());
         newline_at_cursor(&mut state);
         assert_eq!(state.lines, vec!["- [ ] Item", "- [ ] "]);
 
-        let mut state = AppState::default();
+        let mut state = Editor::empty(1);
         state.lines = vec!["> Quote".to_owned()];
         state.set_wysiwyg_cursor(state.source_text().len());
         newline_at_cursor(&mut state);
@@ -282,25 +282,25 @@ mod tests {
 
     #[test]
     fn newline_keeps_nested_marker_indent() {
-        let mut state = AppState::default();
+        let mut state = Editor::empty(1);
         state.lines = vec!["- Orange".to_owned(), "  - Tangerine".to_owned()];
         state.set_wysiwyg_cursor(state.source_text().len());
         newline_at_cursor(&mut state);
         assert_eq!(state.lines, vec!["- Orange", "  - Tangerine", "  - "]);
 
-        let mut state = AppState::default();
+        let mut state = Editor::empty(1);
         state.lines = vec!["  - [x] Task".to_owned()];
         state.set_wysiwyg_cursor(state.source_text().len());
         newline_at_cursor(&mut state);
         assert_eq!(state.lines, vec!["  - [x] Task", "  - [ ] "]);
 
-        let mut state = AppState::default();
+        let mut state = Editor::empty(1);
         state.lines = vec!["  > Quote".to_owned()];
         state.set_wysiwyg_cursor(state.source_text().len());
         newline_at_cursor(&mut state);
         assert_eq!(state.lines, vec!["  > Quote", "  > "]);
 
-        let mut state = AppState::default();
+        let mut state = Editor::empty(1);
         state.lines = vec!["  3. Item".to_owned()];
         state.set_wysiwyg_cursor(state.source_text().len());
         newline_at_cursor(&mut state);
@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn paragraph_break_exits_empty_list_item_into_a_new_paragraph() {
-        let mut state = AppState::default();
+        let mut state = Editor::empty(1);
         state.lines = vec!["First item".to_owned(), "- ".to_owned()];
         state.set_wysiwyg_cursor(state.source_text().len());
         paragraph_break_at_cursor(&mut state);
@@ -341,7 +341,7 @@ mod tests {
             ),
         ];
         for (lines, expected_lines, expected_line) in cases {
-            let mut state = AppState::default();
+            let mut state = Editor::empty(1);
             state.lines = lines.into_iter().map(str::to_owned).collect();
             let cursor = state.byte_from_line_col(1, usize::MAX);
             state.set_wysiwyg_cursor(cursor);
@@ -371,7 +371,7 @@ mod tests {
             (">>> Compact", ">>> "),
             ("  > > Indented", "  > > "),
         ] {
-            let mut state = AppState::default();
+            let mut state = Editor::empty(1);
             state.lines = vec![source.to_owned()];
             state.set_wysiwyg_cursor(state.source_text().len());
             paragraph_break_at_cursor(&mut state);
@@ -386,7 +386,7 @@ mod tests {
     #[test]
     fn paragraph_break_exits_empty_nested_quote() {
         for marker in ["> ", "> > ", "> > > ", ">>> "] {
-            let mut state = AppState::default();
+            let mut state = Editor::empty(1);
             state.lines = vec!["Quote".to_owned(), marker.to_owned()];
             state.set_wysiwyg_cursor(state.source_text().len());
             paragraph_break_at_cursor(&mut state);
@@ -403,7 +403,7 @@ mod tests {
         for source in [
             "- [ ] ", "* ", "+   ", "3. ", "> ", "  - ", "  - [x] ", "  4. ", "  > ",
         ] {
-            let mut state = AppState::default();
+            let mut state = Editor::empty(1);
             state.lines = vec!["Existing content".to_owned(), source.to_owned()];
             state.set_wysiwyg_cursor(state.source_text().len());
             paragraph_break_at_cursor(&mut state);
@@ -418,7 +418,7 @@ mod tests {
 
     #[test]
     fn paragraph_break_keeps_list_with_content() {
-        let mut state = AppState::default();
+        let mut state = Editor::empty(1);
         state.lines = vec!["Last item".to_owned(), "- Has content".to_owned()];
         state.set_wysiwyg_cursor(state.source_text().len());
         paragraph_break_at_cursor(&mut state);
@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn paragraph_break_separates_plain_paragraphs_with_a_blank_line() {
-        let mut state = AppState::default();
+        let mut state = Editor::empty(1);
         state.lines = vec!["Body text".to_owned()];
         state.set_wysiwyg_cursor(state.source_text().len());
         paragraph_break_at_cursor(&mut state);
@@ -448,7 +448,7 @@ mod tests {
 
     #[test]
     fn paragraph_break_still_continues_list_markers() {
-        let mut state = AppState::default();
+        let mut state = Editor::empty(1);
         state.lines = vec!["1. first".to_owned(), "- Item".to_owned()];
         state.set_wysiwyg_cursor(state.source_text().len());
         paragraph_break_at_cursor(&mut state);
@@ -457,7 +457,7 @@ mod tests {
             vec!["1. first".to_owned(), "- Item".to_owned(), "- ".to_owned()]
         );
 
-        let mut state = AppState::default();
+        let mut state = Editor::empty(1);
         state.lines = vec!["> Quote".to_owned()];
         state.set_wysiwyg_cursor(state.source_text().len());
         paragraph_break_at_cursor(&mut state);
@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn hard_break_writes_two_spaces_and_newline() {
-        let mut state = AppState::default();
+        let mut state = Editor::empty(1);
         state.lines = vec!["Linebreak".to_owned()];
         state.set_wysiwyg_cursor("Line".len());
         hard_break_at_cursor(&mut state);
@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn toggle_task_switches_marker() {
-        let mut state = AppState::default();
+        let mut state = Editor::empty(1);
         state.lines = vec!["- [ ] Item".to_owned()];
         state.set_wysiwyg_cursor(3);
         toggle_task_at_cursor(&mut state);
@@ -494,7 +494,7 @@ mod tests {
             ("+ [X] Item", "+ [ ] Item"),
             ("  * [ ] Item", "  * [x] Item"),
         ] {
-            let mut state = AppState::default();
+            let mut state = Editor::empty(1);
             state.lines = vec![source.to_owned()];
             state.set_wysiwyg_cursor(0);
             toggle_task_at_cursor(&mut state);
@@ -504,7 +504,7 @@ mod tests {
 
     #[test]
     fn both_panes_edit_the_same_source() {
-        let mut state = AppState::default();
+        let mut state = Editor::empty(1);
         state.lines = vec!["éà".to_owned()];
         state.set_wysiwyg_cursor(2);
         insert_at_cursor(&mut state, "ê");
@@ -525,7 +525,7 @@ mod tests {
 
     #[test]
     fn insert_and_backspace_use_source_offsets() {
-        let mut state = AppState::default();
+        let mut state = Editor::empty(1);
         state.lines = vec!["éà".to_owned()];
         state.set_wysiwyg_cursor(2);
         insert_at_cursor(&mut state, "ê");
@@ -540,7 +540,7 @@ mod tests {
             ("- Apple", "- Banana", "- Apple", "- Banana"),
             ("1. Apple", "2. Banana", "1. Apple", "2. Banana"),
         ] {
-            let mut state = AppState::default();
+            let mut state = Editor::empty(1);
             state.lines = vec![first.to_owned(), second.to_owned()];
             let end = state.byte_from_line_col(0, usize::MAX);
             state.set_wysiwyg_cursor(end);

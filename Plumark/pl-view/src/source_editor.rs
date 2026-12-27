@@ -278,8 +278,8 @@ pub fn source_content_height(
     cache
         .get_or_layout(
             state.active_doc_index,
-            state.doc_revision,
-            &state.lines,
+            state.active_editor.doc_revision,
+            &state.active_editor.lines,
             crate::editor_text_rect(rect),
             state.settings.values.word_wrap,
             measurer,
@@ -311,26 +311,34 @@ pub fn ensure_source_cursor_visible(
     let text_rect = crate::editor_text_rect(source);
     let layout = cache.get_or_layout(
         state.active_doc_index,
-        state.doc_revision,
-        &state.lines,
+        state.active_editor.doc_revision,
+        &state.active_editor.lines,
         text_rect,
         state.settings.values.word_wrap,
         measurer,
     );
-    let cursor_byte = state.byte_from_line_col(state.cursor_line, state.cursor_col);
-    let line_start = state.byte_from_line_col(state.cursor_line, 0);
-    let visual = cursor_visual_index(&layout.visuals, state.cursor_line, cursor_byte - line_start);
+    let cursor_byte = state.byte_from_line_col(
+        state.active_editor.cursor_line,
+        state.active_editor.cursor_col,
+    );
+    let line_start = state.byte_from_line_col(state.active_editor.cursor_line, 0);
+    let visual = cursor_visual_index(
+        &layout.visuals,
+        state.active_editor.cursor_line,
+        cursor_byte - line_start,
+    );
     let baseline = pl_theme::SOURCE_TOP_PADDING + visual as i32 * pl_theme::SOURCE_LINE_HEIGHT;
     let margin = 4;
     let top = baseline - SOURCE_ASCENT - margin;
     let bottom = baseline + SOURCE_DESCENT + margin;
     let max_scroll = source_max_scroll(state, source, cache, measurer);
-    let next = rr_core::ensure_visible(top, bottom, state.doc_scroll_y, source.height)
-        .clamp(0, max_scroll);
-    if next == state.doc_scroll_y {
+    let next =
+        rr_core::ensure_visible(top, bottom, state.active_editor.doc_scroll_y, source.height)
+            .clamp(0, max_scroll);
+    if next == state.active_editor.doc_scroll_y {
         return false;
     }
-    state.doc_scroll_y = next;
+    state.active_editor.doc_scroll_y = next;
     true
 }
 
@@ -347,8 +355,8 @@ pub fn draw_source(
     let text_rect = crate::editor_text_rect(rect);
     let layout = cache.get_or_layout(
         state.active_doc_index,
-        state.doc_revision,
-        &state.lines,
+        state.active_editor.doc_revision,
+        &state.active_editor.lines,
         text_rect,
         state.settings.values.word_wrap,
         measurer,
@@ -359,7 +367,7 @@ pub fn draw_source(
     let gutter_x = text_rect.x;
     let line_height = pl_theme::SOURCE_LINE_HEIGHT;
     let visuals = &layout.visuals;
-    let first_visual = (state.doc_scroll_y.max(0) / line_height) as usize;
+    let first_visual = (state.active_editor.doc_scroll_y.max(0) / line_height) as usize;
     let visible_lines = text_rect.height / line_height + 2;
     let last_visual = (first_visual + visible_lines as usize).min(visuals.len());
     let selection = state.selection_range();
@@ -368,14 +376,20 @@ pub fn draw_source(
         .measure(" ", pl_theme::body_font_size(), None)
         .max(1.0);
 
-    let cursor_byte = state.byte_from_line_col(state.cursor_line, state.cursor_col);
-    let cursor_in_line = cursor_byte.saturating_sub(state.byte_from_line_col(state.cursor_line, 0));
-    let cursor_visual = cursor_visual_index(&visuals, state.cursor_line, cursor_in_line);
+    let cursor_byte = state.byte_from_line_col(
+        state.active_editor.cursor_line,
+        state.active_editor.cursor_col,
+    );
+    let cursor_in_line =
+        cursor_byte.saturating_sub(state.byte_from_line_col(state.active_editor.cursor_line, 0));
+    let cursor_visual =
+        cursor_visual_index(&visuals, state.active_editor.cursor_line, cursor_in_line);
 
     for visual_index in first_visual..last_visual {
         let visual = &visuals[visual_index];
-        let baseline = content_top + visual_index as i32 * line_height - state.doc_scroll_y;
-        let line = &state.lines[visual.line];
+        let baseline =
+            content_top + visual_index as i32 * line_height - state.active_editor.doc_scroll_y;
+        let line = &state.active_editor.lines[visual.line];
         let segment = &line[visual.start..visual.end];
         let line_offset = state.byte_from_line_col(visual.line, 0);
         let style = line_style(line);
@@ -387,7 +401,7 @@ pub fn draw_source(
                 baseline,
                 (visual.line + 1).to_string(),
                 pl_theme::FONT_META,
-                if visual.line == state.cursor_line {
+                if visual.line == state.active_editor.cursor_line {
                     pl_theme::ACCENT
                 } else {
                     pl_theme::TEXT_FAINT
@@ -415,7 +429,7 @@ pub fn draw_source(
         }
         let (hl_start, hl_end) = if segment.is_empty() {
             // Empty lines have no glyph width, but a visible selection block must still be drawn for the adjacent newline bytes.
-            if visual.line + 1 < state.lines.len() {
+            if visual.line + 1 < state.active_editor.lines.len() {
                 (line_offset, line_offset + 1)
             } else if line_offset > 0 {
                 (line_offset - 1, line_offset)
@@ -479,12 +493,12 @@ pub fn draw_source(
         if visual_index == cursor_visual {
             let before_end = cursor_in_line.min(visual.end);
             let advance = layout.prefix_width(cursor_visual, before_end);
-            if !state.editor_preedit.is_empty() {
+            if !state.active_editor.editor_preedit.is_empty() {
                 text(
                     frame,
                     text_x + advance as i32,
                     baseline,
-                    &state.editor_preedit,
+                    &state.active_editor.editor_preedit,
                     pl_theme::body_font_size(),
                     pl_theme::ACCENT,
                 );
@@ -507,7 +521,12 @@ pub fn draw_source(
     frame.pop_clip();
 
     let content_height = visuals.len() as i32 * line_height + pl_theme::SOURCE_TOP_PADDING;
-    let geometry = scrollbar_geometry(rect.y, rect.height, content_height, state.doc_scroll_y);
+    let geometry = scrollbar_geometry(
+        rect.y,
+        rect.height,
+        content_height,
+        state.active_editor.doc_scroll_y,
+    );
     if geometry.max_scroll <= 0 {
         return;
     }
@@ -667,7 +686,7 @@ mod tests {
     fn selection_rect_uses_line_relative_advances() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.lines = vec!["first".to_owned(), "0123456789".to_owned()];
+        state.active_editor.lines = vec!["first".to_owned(), "0123456789".to_owned()];
         state.set_mode(pl_core::ViewMode::Source);
         let start = state.byte_from_line_col(1, 2);
         let end = state.byte_from_line_col(1, 5);
@@ -713,7 +732,7 @@ mod tests {
     fn empty_line_selection_draws_visible_rect() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.lines = vec!["first".to_owned(), String::new(), "last".to_owned()];
+        state.active_editor.lines = vec!["first".to_owned(), String::new(), "last".to_owned()];
         state.set_mode(pl_core::ViewMode::Source);
         let blank = state.byte_from_line_col(1, 0);
         state.select_document_range(blank, blank + 1);
@@ -752,7 +771,7 @@ mod tests {
     fn trailing_empty_line_selection_draws_visible_rect() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.lines = vec!["first".to_owned(), String::new()];
+        state.active_editor.lines = vec!["first".to_owned(), String::new()];
         state.set_mode(pl_core::ViewMode::Source);
         let blank = state.byte_from_line_col(1, 0);
         state.select_document_range(blank - 1, blank);
@@ -787,7 +806,7 @@ mod tests {
     fn thematic_break_stays_literal_text_in_source() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.lines = vec!["---".to_owned()];
+        state.active_editor.lines = vec!["---".to_owned()];
         state.set_mode(pl_core::ViewMode::Source);
         let (source, _) = crate::panes(&state);
         let cache = SourceLayoutCache::new();
@@ -811,7 +830,7 @@ mod tests {
     fn fenced_code_is_colored_in_source_mode() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.lines = vec![
+        state.active_editor.lines = vec![
             "```rust".to_owned(),
             "fn main() {}".to_owned(),
             "```".to_owned(),
