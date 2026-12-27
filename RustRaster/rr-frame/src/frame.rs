@@ -1,7 +1,7 @@
 //! Immediate-style Frame API.
 
 use crate::{
-    commands::DrawCommand,
+    commands::{DrawCommand, BOLD_WEIGHT},
     hit::{HitMap, HitRegion},
 };
 use rr_core::{Color, FontId, RectI, WidgetId};
@@ -83,7 +83,7 @@ impl Frame {
         self.text_bold(x, baseline_y, text, font_size, color, font_id, false);
     }
 
-    /// Same as `text`, but glyphs are rasterized as synthetic bold.
+    /// Same as `text`, but glyphs are rasterized as synthetic bold when `bold` is true.
     pub fn text_bold(
         &mut self,
         x: i32,
@@ -94,10 +94,19 @@ impl Frame {
         font_id: Option<FontId>,
         bold: bool,
     ) {
-        self.text_styled(x, baseline_y, text, font_size, color, font_id, bold, false);
+        self.text_styled(
+            x,
+            baseline_y,
+            text,
+            font_size,
+            color,
+            font_id,
+            if bold { BOLD_WEIGHT } else { 0 },
+            false,
+        );
     }
 
-    /// Same as `text`, but glyphs may be drawn as synthetic bold and synthetic italic.
+    /// Same as `text`, but glyphs may be drawn with a synthetic weight (0..=9) and synthetic italic.
     pub fn text_styled(
         &mut self,
         x: i32,
@@ -106,7 +115,7 @@ impl Frame {
         font_size: f32,
         color: Color,
         font_id: Option<FontId>,
-        bold: bool,
+        weight: u8,
         italic: bool,
     ) {
         self.commands.push(DrawCommand::Text {
@@ -116,7 +125,7 @@ impl Frame {
             font_size,
             color,
             font_id,
-            bold,
+            weight: weight.min(crate::commands::MAX_TEXT_WEIGHT),
             italic,
             math: false,
         });
@@ -159,7 +168,7 @@ impl Frame {
             font_size,
             color,
             font_id: None,
-            bold: false,
+            weight: 0,
             italic,
             math: true,
         });

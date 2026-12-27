@@ -8,7 +8,7 @@ pub mod hit;
 pub mod render;
 pub mod scale;
 
-pub use commands::DrawCommand;
+pub use commands::{DrawCommand, BOLD_WEIGHT, MAX_TEXT_WEIGHT};
 pub use frame::Frame;
 pub use hit::{HitMap, HitRegion};
 pub use render::render_commands;

@@ -37,6 +37,8 @@ pub enum FootnoteRole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SpanStyle {
     pub bold: bool,
+    /// Synthetic bold weight (0 = regular, 1..=9 = progressively thicker); headings use 9..=4 by level.
+    pub weight: u8,
     pub italic: bool,
     pub strike: bool,
     pub code: bool,
@@ -61,6 +63,7 @@ impl SpanStyle {
     /// Plain text with no additional styling.
     pub const PLAIN: Self = Self {
         bold: false,
+        weight: 0,
         italic: false,
         strike: false,
         code: false,
@@ -73,6 +76,32 @@ impl SpanStyle {
         footnote: None,
         footnote_target: None,
     };
+}
+
+/// Synthetic bold weight of a level 1..=6 heading, decreasing from 9 (H1) to 4 (H6).
+/// Weight 0 is regular body text, and 6 matches ordinary `**bold**` emphasis.
+pub fn heading_weight(level: u8) -> u8 {
+    match level {
+        1 => 9,
+        2 => 8,
+        3 => 7,
+        4 => 6,
+        5 => 5,
+        6 => 4,
+        _ => 0,
+    }
+}
+
+/// Apply the level's synthetic weight to every inline span of a heading block.
+pub fn apply_heading_style(spans: &mut [InlineSpan], level: u8) {
+    let weight = heading_weight(level);
+    if weight == 0 {
+        return;
+    }
+    for span in spans {
+        span.style.bold = true;
+        span.style.weight = weight;
+    }
 }
 
 /// A piece of drawable inline text, carrying its byte range in the source.

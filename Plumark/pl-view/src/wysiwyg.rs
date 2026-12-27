@@ -14,7 +14,7 @@ use pl_markdown::{
 };
 use pl_math::MathLayout;
 use rr_core::{Color, RectI};
-use rr_frame::Frame;
+use rr_frame::{Frame, BOLD_WEIGHT};
 use rr_image::RgbaImage;
 use rr_text::TextMeasurer;
 use rr_widget::{
@@ -1809,7 +1809,7 @@ fn effective_font_size(base: f32, style: SpanStyle) -> f32 {
     } else {
         base
     };
-    if style.bold {
+    if style.bold && style.weight == 0 {
         size += 0.5;
     }
     size
@@ -2025,7 +2025,7 @@ pub fn draw(
                 pl_theme::body_font_size(),
                 pl_theme::TEXT_MUTED,
                 None,
-                false,
+                0,
                 false,
             );
         }
@@ -2221,7 +2221,13 @@ pub fn draw(
             span.font_size,
             color,
             None,
-            span.style.bold,
+            if span.style.weight > 0 {
+                span.style.weight
+            } else if span.style.bold {
+                BOLD_WEIGHT
+            } else {
+                0
+            },
             span.style.italic,
         );
         if span.style.strike {
@@ -3329,17 +3335,45 @@ mod tests {
         let has_bold = frame.commands.iter().any(|command| {
             matches!(
                 command,
-                DrawCommand::Text { text, bold: true, .. } if text.contains("bold")
+                DrawCommand::Text { text, weight, .. } if text.contains("bold") && *weight == BOLD_WEIGHT
             )
         });
         let has_regular = frame.commands.iter().any(|command| {
             matches!(
                 command,
-                DrawCommand::Text { text, bold: false, .. } if text.contains("plain")
+                DrawCommand::Text { text, weight, .. } if text.contains("plain") && *weight == 0
             )
         });
         assert!(has_bold, "bold span should emit a bold text command");
         assert!(has_regular, "plain span should not be marked bold");
+    }
+
+    #[test]
+    fn headings_have_decreasing_synthetic_weights() {
+        let source = "# One\n## Two\n### Three\n#### Four\n##### Five\n###### Six\n";
+        let doc = pl_markdown::parse(source);
+        let rect = RectI::new(0, 0, 600, 400);
+        let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
+        let mut frame = Frame::new();
+        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+
+        let mut weights = Vec::new();
+        for title in ["One", "Two", "Three", "Four", "Five", "Six"] {
+            let weight = frame
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    DrawCommand::Text { text, weight, .. } if text == title => Some(*weight),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("heading {title} should emit a text command"));
+            weights.push(weight);
+        }
+        assert_eq!(weights, vec![9, 8, 7, 6, 5, 4]);
+        assert!(
+            weights.windows(2).all(|pair| pair[0] > pair[1]),
+            "heading weight should decrease as level increases: {weights:?}"
+        );
     }
 
     #[test]

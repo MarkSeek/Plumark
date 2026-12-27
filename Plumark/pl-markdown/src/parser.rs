@@ -6,8 +6,8 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 
 use crate::html::{inline_tag, parse_blocks, InlineTag};
 use crate::model::{
-    BlockContent, BlockKind, Footnote, FootnoteDefinitionMarker, FootnoteRole, InlineSpan,
-    RenderBlock, RenderDoc, SpanStyle,
+    apply_heading_style, BlockContent, BlockKind, Footnote, FootnoteDefinitionMarker, FootnoteRole,
+    InlineSpan, RenderBlock, RenderDoc, SpanStyle,
 };
 use crate::offset::clamp_boundary;
 use pl_core::LinkInfo;
@@ -443,6 +443,11 @@ impl Builder {
                 if !self.code_text.is_empty() {
                     lines.push(std::mem::take(&mut self.code_text));
                 }
+            }
+            if let (BlockKind::Heading(level), BlockContent::Inlines(spans)) =
+                (block.kind, &mut block.content)
+            {
+                apply_heading_style(spans, level);
             }
         }
         if let Some(block) = self.current.take() {

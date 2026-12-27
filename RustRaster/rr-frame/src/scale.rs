@@ -91,7 +91,7 @@ pub fn scale_commands(commands: &[DrawCommand], scale: f32) -> Vec<DrawCommand> 
                 font_size,
                 color,
                 font_id,
-                bold,
+                weight,
                 italic,
                 math,
             } => DrawCommand::Text {
@@ -101,7 +101,7 @@ pub fn scale_commands(commands: &[DrawCommand], scale: f32) -> Vec<DrawCommand> 
                 font_size: font_size * scale,
                 color: *color,
                 font_id: *font_id,
-                bold: *bold,
+                weight: *weight,
                 italic: *italic,
                 math: *math,
             },
@@ -142,7 +142,7 @@ mod tests {
             font_size: 13.0,
             color: Color::WHITE,
             font_id: None,
-            bold: true,
+            weight: 6,
             italic: true,
             math: false,
         }];
@@ -152,14 +152,14 @@ mod tests {
                 x,
                 baseline_y,
                 font_size,
-                bold,
+                weight,
                 italic,
                 ..
             } => {
                 assert_eq!(*x, 16);
                 assert_eq!(*baseline_y, 32);
                 assert_eq!(*font_size, 26.0);
-                assert!(*bold, "scaling should preserve the bold flag");
+                assert_eq!(*weight, 6, "scaling should preserve the synthetic weight");
                 assert!(*italic, "scaling should preserve the italic flag");
             }
             _ => panic!("expected text"),

@@ -69,7 +69,7 @@ pub fn draw_shaped(
     origin_x: i32,
     baseline_y: i32,
     color: Color,
-    bold: bool,
+    weight: u8,
     italic: ItalicMode,
     manager: &FontManager,
     atlas: &mut GlyphAtlas,
@@ -81,7 +81,7 @@ pub fn draw_shaped(
             font_id: glyph.font_id,
             glyph_id: glyph.glyph_id,
             size_px,
-            bold,
+            weight,
             oblique: glyph_oblique(italic, glyph.font_id),
         };
         let bitmap = atlas.get_or_render(manager, key)?;

@@ -11,7 +11,8 @@ pub mod parser;
 pub use cache::MarkdownCache;
 pub use html::{inline_tag, InlineTag};
 pub use model::{
-    BlockContent, BlockKind, Footnote, FootnoteDefinitionMarker, FootnoteRole, HtmlColor,
-    InlineSpan, RenderBlock, RenderDoc, SpanStyle,
+    apply_heading_style, heading_weight, BlockContent, BlockKind, Footnote,
+    FootnoteDefinitionMarker, FootnoteRole, HtmlColor, InlineSpan, RenderBlock, RenderDoc,
+    SpanStyle,
 };
 pub use parser::{link_at, parse};

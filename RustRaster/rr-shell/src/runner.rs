@@ -785,7 +785,7 @@ mod tests {
                 font_size: 13.0,
                 color: Color::WHITE,
                 font_id: None,
-                bold: false,
+                weight: 0,
                 italic: false,
                 math: false,
             },

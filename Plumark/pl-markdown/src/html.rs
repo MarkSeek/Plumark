@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use crate::model::{HtmlColor, InlineSpan, RenderBlock, SpanStyle};
+use crate::model::{apply_heading_style, HtmlColor, InlineSpan, RenderBlock, SpanStyle};
 
 use crate::model::{BlockContent, BlockKind};
 
@@ -449,10 +449,13 @@ impl BlockParser {
     fn push_block(
         &mut self,
         kind: BlockKind,
-        content: BlockContent,
+        mut content: BlockContent,
         source: Range<usize>,
         summary: bool,
     ) {
+        if let (BlockKind::Heading(level), BlockContent::Inlines(spans)) = (kind, &mut content) {
+            apply_heading_style(spans, level);
+        }
         self.blocks.push(RenderBlock {
             kind,
             content,

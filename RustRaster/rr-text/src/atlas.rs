@@ -2,7 +2,7 @@
 
 use rr_core::{FontId, Result, RrError};
 use rr_font::{FontFace, FontManager};
-use rr_image::{AlphaImage, GlyphMask, RgbaImage};
+use rr_image::{AlphaImage, GlyphMask, LcdImage, RgbaImage};
 use rr_render::ClearTypeBlend;
 use std::collections::HashMap;
 use swash::scale::image::Content;
@@ -16,8 +16,10 @@ use crate::directwrite::DwContext;
 const ATLAS_CACHE_LIMIT: usize = 4096;
 /// Slight emboldening of regular glyphs to avoid looking too thin at small sizes.
 const GLYPH_EMBOLDEN_RATIO: f32 = 0.006;
-/// Bold glyphs expand their outlines proportionally to the physical font size; the range balances visibility at small sizes against not being too thick at large sizes.
-const BOLD_EMBOLDEN_RATIO: f32 = 0.013;
+/// Each synthetic weight step expands the outline proportionally to the physical font size;
+/// weight 6 (standard bold) matches the 0.013 ratio, while heavier heading weights grow further.
+const WEIGHT_EMBOLDEN_STEP: f32 = 0.00117;
+pub(crate) const STANDARD_BOLD_WEIGHT: u8 = 6;
 const BOLD_EMBOLDEN_MIN: f32 = 0.2;
 const BOLD_EMBOLDEN_MAX: f32 = 0.5;
 /// DPI scaling at or above this value is treated as high DPI: all platforms use swash grayscale rendering,
@@ -27,21 +29,26 @@ pub const HIGH_DPI_THRESHOLD: f32 = 1.5;
 /// so the mask retains its original antialiasing and does not develop stair-step edges from per-scanline shifting.
 pub const ITALIC_SHEAR: f32 = 0.2;
 
-fn embolden_strength(size_px: u32, bold: bool) -> f32 {
-    if bold {
-        (size_px as f32 * BOLD_EMBOLDEN_RATIO).clamp(BOLD_EMBOLDEN_MIN, BOLD_EMBOLDEN_MAX)
+fn embolden_strength(size_px: u32, weight: u8) -> f32 {
+    let size = size_px as f32;
+    if weight == 0 {
+        return size * GLYPH_EMBOLDEN_RATIO;
+    }
+    let strength = size * (GLYPH_EMBOLDEN_RATIO + WEIGHT_EMBOLDEN_STEP * weight as f32);
+    if weight >= STANDARD_BOLD_WEIGHT {
+        strength.clamp(BOLD_EMBOLDEN_MIN, BOLD_EMBOLDEN_MAX)
     } else {
-        size_px as f32 * GLYPH_EMBOLDEN_RATIO
+        strength.min(BOLD_EMBOLDEN_MAX)
     }
 }
 
-/// Glyph cache key: font, glyph id, physical pixel font size, whether bold, and whether synthetic italics are needed.
+/// Glyph cache key: font, glyph id, physical pixel font size, synthetic weight (0..=9), and whether synthetic italics are needed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphKey {
     pub font_id: FontId,
     pub glyph_id: u16,
     pub size_px: u32,
-    pub bold: bool,
+    pub weight: u8,
     pub oblique: bool,
 }
 
@@ -51,6 +58,65 @@ pub struct GlyphBitmap {
     pub left: i32,
     pub top: i32,
     pub mask: GlyphMask,
+}
+
+/// Spread glyph coverage into neighboring pixels to synthesize intermediate weights on the
+/// DirectWrite path, where bold simulation only offers an on/off switch.
+#[cfg(windows)]
+fn embolden_bitmap(bitmap: &mut GlyphBitmap, weight: u8) {
+    let spread = match weight {
+        0 => return,
+        1..=5 => 0.08 * weight as f32,
+        _ => 0.15 * (weight - STANDARD_BOLD_WEIGHT) as f32,
+    };
+    if spread <= 0.0 {
+        return;
+    }
+    let (width, height, channels, src) = match &bitmap.mask {
+        GlyphMask::Alpha(image) => (image.width, image.height, 1usize, image.mask.as_slice()),
+        GlyphMask::Lcd(image) => (image.width, image.height, 3usize, image.mask.as_slice()),
+        GlyphMask::Color(_) => return,
+    };
+    if width == 0 || height == 0 {
+        return;
+    }
+    let padded_w = width + 2;
+    let padded_h = height + 2;
+    let mut padded = vec![0u8; padded_w as usize * padded_h as usize * channels];
+    for y in 0..height {
+        for x in 0..width {
+            let from = (y as usize * width as usize + x as usize) * channels;
+            let to = ((y + 1) as usize * padded_w as usize + (x + 1) as usize) * channels;
+            padded[to..to + channels].copy_from_slice(&src[from..from + channels]);
+        }
+    }
+    let mut out = vec![0u8; padded.len()];
+    for y in 0..padded_h {
+        for x in 0..padded_w {
+            for c in 0..channels {
+                let idx = (y as usize * padded_w as usize + x as usize) * channels + c;
+                let mut best = padded[idx] as f32;
+                for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    if nx >= 0 && nx < padded_w as i32 && ny >= 0 && ny < padded_h as i32 {
+                        let neighbor = padded
+                            [(ny as usize * padded_w as usize + nx as usize) * channels + c]
+                            as f32
+                            * spread;
+                        best = best.max(neighbor);
+                    }
+                }
+                out[idx] = best.round() as u8;
+            }
+        }
+    }
+    bitmap.mask = if channels == 1 {
+        GlyphMask::Alpha(AlphaImage::from_mask(padded_w, padded_h, out).expect("mask size matches"))
+    } else {
+        GlyphMask::Lcd(LcdImage::from_mask(padded_w, padded_h, out).expect("mask size matches"))
+    };
+    bitmap.left -= 1;
+    bitmap.top += 1;
 }
 
 /// Cache masks by font/size/glyph; on a hit, text drawing only needs a blit.
@@ -175,7 +241,8 @@ impl GlyphAtlas {
             self.ensure_directwrite();
             if let Some(directwrite) = self.directwrite.as_mut() {
                 if let Some(face) = manager.face(key.font_id) {
-                    if let Ok(bitmap) = directwrite.rasterize(face, key) {
+                    if let Ok(mut bitmap) = directwrite.rasterize(face, key) {
+                        embolden_bitmap(&mut bitmap, key.weight);
                         return Ok(bitmap);
                     }
                 }
@@ -234,7 +301,7 @@ impl GlyphAtlas {
             .hint(true)
             .build();
         let mut render = Render::new(&[Source::Outline]);
-        render.embolden(embolden_strength(key.size_px, key.bold));
+        render.embolden(embolden_strength(key.size_px, key.weight));
         if key.oblique {
             // x' = x + slant * y: the baseline (y=0) stays in place and the upper part slants right.
             render.transform(Some(Transform::new(1.0, 0.0, ITALIC_SHEAR, 1.0, 0.0, 0.0)));
@@ -287,7 +354,7 @@ mod tests {
             font_id,
             glyph_id,
             size_px: 16,
-            bold: false,
+            weight: 0,
             oblique: false,
         };
         let mut atlas = GlyphAtlas::new();
@@ -299,35 +366,58 @@ mod tests {
     }
 
     #[test]
-    fn bold_glyph_has_more_coverage_than_regular() {
+    fn embolden_strength_grows_with_weight() {
+        let regular = super::embolden_strength(20, 0);
+        let mut previous = regular;
+        for weight in 1..=9 {
+            let current = super::embolden_strength(20, weight);
+            assert!(
+                current > previous,
+                "weight {weight} should embolden more than weight {}: {current} vs {previous}",
+                weight - 1
+            );
+            previous = current;
+        }
+        assert!(
+            (super::embolden_strength(20, 6) - 20.0 * 0.013).abs() < 0.001,
+            "standard bold weight should match the original bold strength"
+        );
+    }
+
+    #[test]
+    fn heading_weights_increase_glyph_coverage() {
         let Ok(manager) = FontManager::new() else {
             return;
         };
         let font_id = manager.default_font().unwrap();
         let glyph_id = manager.face(font_id).unwrap().swash().charmap().map('H');
         let mut atlas = GlyphAtlas::new();
-        let mut coverage = |bold| {
+        let mut coverage = |weight| {
             let bitmap = atlas
                 .get_or_render(
                     &manager,
                     GlyphKey {
                         font_id,
                         glyph_id,
-                        size_px: 16,
-                        bold,
+                        size_px: 20,
+                        weight,
                         oblique: false,
                     },
                 )
                 .unwrap();
             bitmap.mask.coverage_sum()
         };
-        let regular = coverage(false);
-        let bold = coverage(true);
+        let regular = coverage(0);
         assert!(regular > 0, "regular glyph should have visible strokes");
-        assert!(
-            bold > regular,
-            "bold glyph should cover more pixels than the regular glyph: {bold} vs {regular}"
-        );
+        let mut previous = regular;
+        for weight in 4..=9 {
+            let current = coverage(weight);
+            assert!(
+                current > previous,
+                "weight {weight} should cover more pixels than the previous weight: {current} vs {previous}"
+            );
+            previous = current;
+        }
     }
 
     #[test]
@@ -346,7 +436,7 @@ mod tests {
                         font_id,
                         glyph_id,
                         size_px: 24,
-                        bold: false,
+                        weight: 0,
                         oblique,
                     },
                 )
@@ -457,7 +547,7 @@ mod tests {
                         font_id,
                         glyph_id,
                         size_px: 32,
-                        bold: false,
+                        weight: 0,
                         oblique: false,
                     },
                 )
@@ -491,7 +581,7 @@ mod tests {
                     font_id,
                     glyph_id,
                     size_px: 24,
-                    bold: false,
+                    weight: 0,
                     oblique: false,
                 },
             )
@@ -523,7 +613,7 @@ mod tests {
             font_id,
             glyph_id,
             size_px: 16,
-            bold: false,
+            weight: 0,
             oblique: false,
         };
         let mut atlas = GlyphAtlas::new();
@@ -558,7 +648,7 @@ mod tests {
                     font_id,
                     glyph_id,
                     size_px: 16,
-                    bold: false,
+                    weight: 0,
                     oblique: false,
                 },
             )
@@ -596,7 +686,7 @@ mod tests {
                     font_id,
                     glyph_id,
                     size_px: 16,
-                    bold: false,
+                    weight: 0,
                     oblique: false,
                 },
             )

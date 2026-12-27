@@ -22,7 +22,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PIXEL_GEOMETRY_BGR, DWRITE_RENDERING_MODE_CLEARTYPE_NATURAL,
 };
 
-use crate::atlas::{GlyphBitmap, GlyphKey};
+use crate::atlas::{GlyphBitmap, GlyphKey, STANDARD_BOLD_WEIGHT};
 
 /// Number of bytes per pixel in a ClearType mask: the three subpixel channels R, G, B.
 const BYTES_PER_PIXEL: usize = 3;
@@ -83,7 +83,7 @@ impl DwContext {
 
     /// Rasterize a single glyph into a ClearType mask.
     pub(crate) fn rasterize(&mut self, face: &FontFace, key: GlyphKey) -> Result<GlyphBitmap> {
-        let dwrite_face = self.font_face(face, key.bold, key.oblique)?;
+        let dwrite_face = self.font_face(face, key.weight >= STANDARD_BOLD_WEIGHT, key.oblique)?;
         let glyph_id = key.glyph_id;
         let advance = 0.0f32;
         let offset = DWRITE_GLYPH_OFFSET::default();

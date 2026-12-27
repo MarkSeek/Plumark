@@ -4,6 +4,11 @@ use rr_core::{Color, FontId, RectI};
 use rr_image::RgbaImage;
 use std::sync::Arc;
 
+/// Synthetic bold weight used by `Frame::text_bold` and ordinary Markdown bold spans.
+pub const BOLD_WEIGHT: u8 = 6;
+/// Heaviest supported synthetic weight, used by level-one headings.
+pub const MAX_TEXT_WEIGHT: u8 = 9;
+
 /// Draw command emitted by the UI description within a frame.
 #[derive(Debug, Clone)]
 pub enum DrawCommand {
@@ -47,8 +52,9 @@ pub enum DrawCommand {
         font_size: f32,
         color: Color,
         font_id: Option<FontId>,
-        /// Synthetic bold: thickens the outline during rasterization without changing the advance or measured width.
-        bold: bool,
+        /// Synthetic font weight (0 = regular, 1..=9 = progressively thicker) applied during rasterization
+        /// without changing the advance or measured width.
+        weight: u8,
         /// Synthetic italic: horizontally shears the glyph relative to the baseline without changing the advance or measured width.
         italic: bool,
         /// Math formula glyph: uses a serif math font (italic variables / upright symbols) rather than the body UI font.

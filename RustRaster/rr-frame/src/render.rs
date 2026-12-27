@@ -101,7 +101,7 @@ pub fn render_commands(
                 font_size,
                 color,
                 font_id,
-                bold,
+                weight,
                 italic,
                 math,
             } => {
@@ -117,7 +117,7 @@ pub fn render_commands(
                     *x,
                     *baseline_y,
                     *color,
-                    *bold,
+                    *weight,
                     italic_mode,
                     fonts,
                     atlas,
