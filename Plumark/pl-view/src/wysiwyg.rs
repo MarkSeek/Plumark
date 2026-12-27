@@ -684,12 +684,14 @@ fn layout_with_images(
                     pl_theme::body_font_size(),
                     measurer,
                 );
+                let line_height = pl_theme::wysiwyg_line_height();
+                let paragraph_line_height = pl_theme::wysiwyg_paragraph_line_height();
+                let first_baseline = block_y + line_height - TEXT_BASELINE_INSET;
                 for (index, line) in lines.iter().enumerate() {
                     push_pieces(
                         &mut result,
                         block_x,
-                        y + (index as i32 + 1) * pl_theme::wysiwyg_line_height()
-                            - TEXT_BASELINE_INSET,
+                        first_baseline + index as i32 * paragraph_line_height,
                         line,
                         pl_theme::body_font_size(),
                     );
@@ -699,13 +701,15 @@ fn layout_with_images(
                     push_caret_anchor(
                         &mut result,
                         block_x,
-                        block_y + (lines.len() + trailing) as i32 * pl_theme::wysiwyg_line_height()
-                            - TEXT_BASELINE_INSET,
+                        first_baseline
+                            + (lines.len() + trailing).saturating_sub(1) as i32
+                                * paragraph_line_height,
                         pl_theme::body_font_size(),
                         block.source.end,
                     );
                 }
-                y += lines.len() as i32 * pl_theme::wysiwyg_line_height() + 6;
+                // Keep the same gap from the last line to the following block as the block grid.
+                y += line_height + lines.len().saturating_sub(1) as i32 * paragraph_line_height + 6;
             }
             BlockKind::ListItem {
                 ordered,
@@ -1173,15 +1177,21 @@ fn layout_with_images(
 
     // Footnote references and definition labels act as jump links between the two.
     let line_height = pl_theme::wysiwyg_line_height();
+    let paragraph_line_height = pl_theme::wysiwyg_paragraph_line_height();
     for span in &result.spans {
         let (Some(role), Some(target)) = (span.style.footnote, span.style.footnote_target) else {
             continue;
         };
+        let step = if span.font_size <= pl_theme::body_font_size() + 1.0 {
+            paragraph_line_height
+        } else {
+            line_height
+        };
         let rect = RectI::new(
             span.x,
-            span.baseline - line_height + TEXT_BASELINE_INSET,
+            span.baseline - step + TEXT_BASELINE_INSET,
             span.width.max(4.0).ceil() as i32,
-            line_height,
+            step,
         );
         result
             .footnote_hits
@@ -3770,6 +3780,28 @@ mod tests {
         let first = caret_baseline(source, 0);
         let second = caret_baseline(source, source.find("second line").unwrap());
         assert!(second > first);
+    }
+
+    #[test]
+    fn lines_within_one_paragraph_are_tighter_than_paragraph_gap() {
+        let source = "first line  \nsecond line\n\nnext paragraph";
+        let laid = laid(source);
+        let baseline = |text: &str| {
+            laid.spans
+                .iter()
+                .find(|span| span.text.contains(text))
+                .unwrap_or_else(|| panic!("missing span: {text}"))
+                .baseline
+        };
+        let inside = baseline("second line") - baseline("first line");
+        let between = baseline("next paragraph") - baseline("second line");
+        assert_eq!(inside, pl_theme::wysiwyg_paragraph_line_height());
+        assert_eq!(
+            between,
+            pl_theme::wysiwyg_line_height() + 6,
+            "paragraph separation should stay on the block grid"
+        );
+        assert!(inside < between);
     }
 
     #[test]

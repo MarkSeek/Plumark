@@ -181,6 +181,14 @@ pub fn wysiwyg_line_height() -> i32 {
     (WYSIWYG_LINE_HEIGHT as f32 * font_scale()).round().max(1.0) as i32
 }
 
+/// The current line height between wrapped or hard-broken lines inside one paragraph,
+/// tighter than the block grid so separate paragraphs remain visually distinct.
+pub fn wysiwyg_paragraph_line_height() -> i32 {
+    (WYSIWYG_PARAGRAPH_LINE_HEIGHT as f32 * font_scale())
+        .round()
+        .max(1.0) as i32
+}
+
 /// Layout dimensions.
 pub const SIDEBAR_WIDTH: i32 = 220;
 pub const CHAT_WIDTH: i32 = 270;
@@ -208,6 +216,8 @@ pub const EDITOR_PADDING: i32 = 48;
 pub const SCROLLBAR_WIDTH: i32 = 14;
 /// WYSIWYG body line height and the gap between the two columns.
 pub const WYSIWYG_LINE_HEIGHT: i32 = 30;
+/// Line height between consecutive lines of the same WYSIWYG paragraph.
+pub const WYSIWYG_PARAGRAPH_LINE_HEIGHT: i32 = 24;
 pub const SPLIT_DIVIDER_WIDTH: i32 = 10;
 /// Rendered block backgrounds and grid lines.
 pub const CODE_BLOCK_BG: Color = Color::rgb(24, 27, 34);
@@ -428,11 +438,24 @@ mod tests {
     fn scoped_font_scale_only_affects_nested_draw() {
         let base = body_font_size();
         let base_line = wysiwyg_line_height();
-        let scaled = with_font_scale(0.8, || (body_font_size(), wysiwyg_line_height()));
+        let base_paragraph_line = wysiwyg_paragraph_line_height();
+        let scaled = with_font_scale(0.8, || {
+            (
+                body_font_size(),
+                wysiwyg_line_height(),
+                wysiwyg_paragraph_line_height(),
+            )
+        });
         assert!((scaled.0 - base * 0.8).abs() < 0.001);
         assert_eq!(scaled.1, (base_line as f32 * 0.8).round().max(1.0) as i32);
+        assert_eq!(
+            scaled.2,
+            (base_paragraph_line as f32 * 0.8).round().max(1.0) as i32
+        );
+        assert!(base_paragraph_line < base_line);
         assert_eq!(body_font_size(), base);
         assert_eq!(wysiwyg_line_height(), base_line);
+        assert_eq!(wysiwyg_paragraph_line_height(), base_paragraph_line);
     }
 
     #[test]
