@@ -11,7 +11,7 @@ use rr_widget::MenuStyle;
 
 pub use rr_widget::{
     approx_text_width, approx_wrap_text as wrap_text, dot, ellipsize_text, ellipsize_text_measured,
-    hline, ink_baseline, outlined_panel, panel, rich_text, text, vline,
+    hline, ink_baseline, outlined_panel, panel, rich_text_measured, text, vline,
 };
 
 /// Shared style of the application's standard popup menus, parameterized by row geometry.

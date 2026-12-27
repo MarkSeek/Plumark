@@ -2,7 +2,9 @@
 //!
 //! Like the context menu, it is drawn in logical pixel coordinates, with hit regions registered last to keep it above all panels.
 
-use crate::primitives::{approx_text_width, file_icon, hline, rich_text, search_icon, text};
+use crate::primitives::{
+    approx_text_width, file_icon, hline, rich_text_measured, search_icon, text,
+};
 use pl_core::{ids, scrollbar_geometry, AppState, SearchHitKind, SearchResult, SearchSnippet};
 use rr_core::{Color, RectI};
 use rr_frame::Frame;
@@ -415,12 +417,13 @@ pub fn draw_search_dialog(
                 .iter()
                 .map(|(value, color)| (value.as_str(), *color))
                 .collect();
-            rich_text(
+            rich_text_measured(
                 frame,
                 row.x + 10,
                 row.y + 19,
                 &title_parts,
                 pl_theme::FONT_HINT,
+                measurer,
             );
             let label = if hit.kind == SearchHitKind::Filename {
                 pl_i18n::tr("Filename")
@@ -441,12 +444,13 @@ pub fn draw_search_dialog(
                 .iter()
                 .map(|(value, color)| (value.as_str(), *color))
                 .collect();
-            rich_text(
+            rich_text_measured(
                 frame,
                 row.x + 10,
                 row.y + 38,
                 &segments,
                 pl_theme::FONT_META,
+                measurer,
             );
             frame.hit_rect(id, row);
         }

@@ -23,8 +23,8 @@ pub use menu::{
 pub use primitives::{
     caret, caret_bounds, centered_baseline, centered_text_x, dot, ellipsize_text,
     ellipsize_text_measured, hline, ink_baseline, outlined_panel, paint_highlight_spans,
-    paint_line_highlights, panel, rich_text, scrollbar, text, text_band_for_baseline,
-    thin_scrollbar, vline, HighlightRange, HighlightSpan,
+    paint_line_highlights, panel, rich_text, rich_text_measured, scrollbar, text,
+    text_band_for_baseline, thin_scrollbar, vline, HighlightRange, HighlightSpan,
 };
 pub use rr_core::text::{
     TextBuffer, TextInput, TextInputLayout, TextInputLayoutCache, TextPointerState,

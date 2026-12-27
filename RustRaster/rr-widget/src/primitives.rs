@@ -22,7 +22,7 @@ pub fn text(
     frame.text(x, baseline_y, value, font_size, color, None);
 }
 
-/// Color a line of text segment by segment, returning the cumulative width.
+/// Color a line of text segment by segment using approximate widths, returning the cumulative width.
 pub fn rich_text(
     frame: &mut Frame,
     x: i32,
@@ -30,19 +30,47 @@ pub fn rich_text(
     segments: &[(&str, Color)],
     font_size: f32,
 ) -> i32 {
-    let mut advance = 0.0;
+    rich_text_with(frame, x, baseline_y, segments, font_size, |value| {
+        approx_text_width(value, font_size)
+    })
+}
+
+/// Color a line of text segment by segment using a real [`TextMeasurer`] for advances,
+/// so adjacent highlighted and plain segments neither overlap nor leave gaps.
+pub fn rich_text_measured(
+    frame: &mut Frame,
+    x: i32,
+    baseline_y: i32,
+    segments: &[(&str, Color)],
+    font_size: f32,
+    measurer: &mut dyn TextMeasurer,
+) -> i32 {
+    rich_text_with(frame, x, baseline_y, segments, font_size, |value| {
+        measurer.measure(value, font_size, None)
+    })
+}
+
+fn rich_text_with(
+    frame: &mut Frame,
+    x: i32,
+    baseline_y: i32,
+    segments: &[(&str, Color)],
+    font_size: f32,
+    mut measure: impl FnMut(&str) -> f32,
+) -> i32 {
+    let mut advance: f32 = 0.0;
     for (value, color) in segments {
         text(
             frame,
-            x + advance as i32,
+            x + advance.round() as i32,
             baseline_y,
             *value,
             font_size,
             *color,
         );
-        advance += approx_text_width(value, font_size);
+        advance += measure(value);
     }
-    advance as i32
+    advance.round() as i32
 }
 
 pub fn hline(frame: &mut Frame, x: i32, y: i32, width: i32, color: Color) {
@@ -307,6 +335,36 @@ mod tests {
             ellipsize_text_measured("abcd", 40.0, 14.0, &mut Wide),
             "abcd"
         );
+    }
+
+    #[test]
+    fn rich_text_measured_positions_segments_by_real_advances() {
+        struct Wide;
+        impl TextMeasurer for Wide {
+            fn measure(&mut self, text: &str, _: f32, _: Option<rr_core::FontId>) -> f32 {
+                text.chars().count() as f32 * 10.0
+            }
+        }
+        let mut frame = Frame::new();
+        frame.begin();
+        let width = rich_text_measured(
+            &mut frame,
+            10,
+            20,
+            &[("Markdow", Color::rgb(0, 0, 255)), ("n", Color::WHITE)],
+            14.0,
+            &mut Wide,
+        );
+        assert_eq!(width, 80);
+        let positions: Vec<i32> = frame
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                rr_frame::DrawCommand::Text { x, .. } => Some(*x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(positions, vec![10, 80]);
     }
 
     #[test]
