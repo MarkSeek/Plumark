@@ -717,7 +717,10 @@ fn layout_with_images(
                 index,
                 checked,
             } => {
-                let marker_baseline = y + pl_theme::wysiwyg_line_height() - TEXT_BASELINE_INSET;
+                let line_height = pl_theme::wysiwyg_line_height();
+                let item_line_height = pl_theme::wysiwyg_paragraph_line_height();
+                let first_baseline = block_y + line_height - TEXT_BASELINE_INSET;
+                let marker_baseline = first_baseline;
                 if let Some(checked) = checked {
                     result.checkboxes.push(LaidCheckbox {
                         rect: RectI::new(
@@ -766,8 +769,7 @@ fn layout_with_images(
                     push_pieces(
                         &mut result,
                         block_x + LIST_INDENT,
-                        y + (line_index as i32 + 1) * pl_theme::wysiwyg_line_height()
-                            - TEXT_BASELINE_INSET,
+                        first_baseline + line_index as i32 * item_line_height,
                         line,
                         pl_theme::body_font_size(),
                     );
@@ -791,18 +793,20 @@ fn layout_with_images(
                 } else {
                     0
                 };
-                let trailing_gap = if followed_by_list { 2 } else { 6 };
+                // Consecutive list items use the same line spacing as lines inside one paragraph;
+                // leaving a list restores the normal block gap to the following block.
+                let y_advance = if followed_by_list {
+                    lines.len() as i32 * item_line_height + blank_lines as i32 * line_height
+                } else {
+                    line_height + lines.len().saturating_sub(1) as i32 * item_line_height + 6
+                };
                 // A list block also counts paragraph separators in its source range. If the end-of-block anchor is placed using all trailing newlines,
                 // it would land below the new paragraph, becoming a ghost caret position "after the previous list".
                 let anchor_baseline = if !followed_by_list && trailing >= 2 {
-                    block_y
-                        + (lines.len() + blank_lines) as i32 * pl_theme::wysiwyg_line_height()
-                        + trailing_gap
-                        + pl_theme::wysiwyg_line_height()
-                        - TEXT_BASELINE_INSET
+                    block_y + y_advance + line_height - TEXT_BASELINE_INSET
                 } else {
-                    block_y + (lines.len() + trailing) as i32 * pl_theme::wysiwyg_line_height()
-                        - TEXT_BASELINE_INSET
+                    first_baseline
+                        + (lines.len() + trailing).saturating_sub(1) as i32 * item_line_height
                 };
                 if trailing > 0 || ends_with_empty_line(&lines) {
                     push_caret_anchor(
@@ -839,8 +843,7 @@ fn layout_with_images(
                         }
                     }
                 }
-                y += (lines.len() + blank_lines) as i32 * pl_theme::wysiwyg_line_height()
-                    + trailing_gap;
+                y += y_advance;
             }
             BlockKind::Quote => {
                 visual = BlockVisual::Quote;
@@ -3815,6 +3818,47 @@ mod tests {
             .map(|span| span.text.as_str())
             .collect::<Vec<_>>();
         assert_eq!(markers, ["• ", "◦ ", "▪ ", "• "]);
+    }
+
+    #[test]
+    fn list_item_gaps_match_paragraph_line_spacing() {
+        let paragraph = "first line  \nsecond line";
+        let paragraph_layout = laid(paragraph);
+        let paragraph_baseline = |text: &str| {
+            paragraph_layout
+                .spans
+                .iter()
+                .find(|span| span.text.contains(text))
+                .unwrap_or_else(|| panic!("missing span: {text}"))
+                .baseline
+        };
+        let expected = paragraph_baseline("second line") - paragraph_baseline("first line");
+
+        for source in [
+            "- one\n- two\n- three",
+            "1. one\n2. two\n3. three",
+            "- [ ] one\n- [x] two\n- [ ] three",
+        ] {
+            let list_layout = laid(source);
+            let baseline = |text: &str| {
+                list_layout
+                    .spans
+                    .iter()
+                    .find(|span| span.text == text)
+                    .unwrap_or_else(|| panic!("missing span: {text}"))
+                    .baseline
+            };
+            assert_eq!(
+                baseline("two") - baseline("one"),
+                expected,
+                "list item spacing should match paragraph line spacing for {source:?}"
+            );
+            assert_eq!(
+                baseline("three") - baseline("two"),
+                expected,
+                "list item spacing should match paragraph line spacing for {source:?}"
+            );
+        }
     }
 
     #[test]
