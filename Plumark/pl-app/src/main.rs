@@ -3364,6 +3364,14 @@ impl PlumarkApp {
             self.state.toggle_details(start);
             return;
         }
+        if let Some(target) = ids::footnote_jump_offset(id) {
+            if self.state.modifiers.control {
+                self.handle_text_pointer_down(TextTarget::Wysiwyg, measurer);
+            } else {
+                self.jump_to_footnote(target, focus, measurer);
+            }
+            return;
+        }
         if let Some(offset) = ids::task_checkbox_offset(id) {
             let offset = offset.min(self.state.source_text().len());
             self.state.set_active_pane(EditorPane::Wysiwyg);
@@ -4165,6 +4173,26 @@ impl PlumarkApp {
     fn open_search_recent(&mut self, index: usize, focus: &mut FocusState) {
         self.state.open_recent_file(index);
         self.state.close_search();
+        focus.focus(pane_id(self.state.active_pane));
+    }
+
+    /// Jump between a footnote reference and its definition (or back to the first reference).
+    fn jump_to_footnote(
+        &mut self,
+        target: usize,
+        focus: &mut FocusState,
+        measurer: &mut dyn TextMeasurer,
+    ) {
+        self.state.set_active_pane(EditorPane::Wysiwyg);
+        self.state.set_document_cursor(target, false);
+        pl_view::scroll_wysiwyg_to_offset(
+            &mut self.state,
+            &self.cache,
+            &self.layout_cache,
+            measurer,
+            target,
+        );
+        self.sync_split_scroll(ScrollTarget::Wysiwyg, measurer);
         focus.focus(pane_id(self.state.active_pane));
     }
 
@@ -5517,6 +5545,99 @@ mod tests {
             source.find("## headline2").unwrap()
         );
         assert_eq!(app.state.cursor_line, 1);
+    }
+
+    #[test]
+    fn clicking_footnote_jump_moves_editor_cursor_to_target() {
+        let mut app = test_app();
+        let source = "A footnote[^1].\n\n[^1]: Footnote body.\n";
+        app.state.lines = source.lines().map(str::to_owned).collect();
+        app.state.doc_revision += 1;
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+
+        let definition = source.find("[^1]:").unwrap();
+        let reference = source.find("[^1]").unwrap();
+        app.handle_click(
+            Some(ids::footnote_jump(definition)),
+            &mut focus,
+            &mut measurer,
+        );
+        assert_eq!(app.state.wysiwyg_cursor, definition);
+        assert_eq!(app.state.cursor_line, 2);
+        assert!(focus.is_focused(ids::WYSIWYG_PANE));
+
+        app.handle_click(
+            Some(ids::footnote_jump(reference)),
+            &mut focus,
+            &mut measurer,
+        );
+        assert_eq!(app.state.wysiwyg_cursor, reference);
+        assert_eq!(app.state.cursor_line, 0);
+    }
+
+    #[test]
+    fn clicking_footnote_jump_keeps_target_in_view_without_blank_page() {
+        let mut app = test_app();
+        let mut body = String::new();
+        for i in 0..20 {
+            body.push_str(&format!("Line {i} with some text.\n\n"));
+        }
+        body.push_str("A footnote[^1].\n\n[^1]: Footnote body.\n");
+        app.state.lines = body.lines().map(str::to_owned).collect();
+        app.state.doc_revision += 1;
+        let source = app.state.source_text();
+        let definition = source.find("[^1]:").unwrap();
+        let reference = source.find("[^1]").unwrap();
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+        let (_, pane) = pl_view::panes(&app.state);
+        let text_rect = pl_view::editor_text_rect(pane);
+
+        app.handle_click(
+            Some(ids::footnote_jump(definition)),
+            &mut focus,
+            &mut measurer,
+        );
+        let max_scroll =
+            pl_view::wysiwyg_max_scroll(&app.state, &app.cache, &app.layout_cache, &mut measurer);
+        assert!(max_scroll > 0);
+        assert!(app.state.wysiwyg_scroll_y <= max_scroll);
+        let layout = app.layout_cache.get_or_layout_with_images_and_details(
+            app.state.active_doc_index,
+            app.state.doc_revision,
+            &source,
+            text_rect,
+            &app.cache,
+            &mut measurer,
+            &[],
+            app.state.settings.values.show_remote_images,
+            &app.state.collapsed_details,
+            app.state.details_revision,
+        );
+        let caret = pl_view::wysiwyg::offset_to_point(&layout, definition).expect("caret");
+        let y = caret.baseline - app.state.wysiwyg_scroll_y;
+        assert!(
+            y >= pane.y && y <= pane.bottom(),
+            "definition caret {y} outside pane {}..{}",
+            pane.y,
+            pane.bottom()
+        );
+
+        app.handle_click(
+            Some(ids::footnote_jump(reference)),
+            &mut focus,
+            &mut measurer,
+        );
+        assert!(app.state.wysiwyg_scroll_y <= max_scroll);
+        let caret = pl_view::wysiwyg::offset_to_point(&layout, reference).expect("caret");
+        let y = caret.baseline - app.state.wysiwyg_scroll_y;
+        assert!(
+            y >= pane.y && y <= pane.bottom(),
+            "reference caret {y} outside pane {}..{}",
+            pane.y,
+            pane.bottom()
+        );
     }
 
     #[test]

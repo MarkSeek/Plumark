@@ -461,6 +461,7 @@ impl BlockParser {
             quote_groups: self.quote_groups.clone(),
             details_start: self.details_stack.last().copied(),
             details_summary: summary,
+            footnote_definition: None,
         });
     }
 
@@ -798,6 +799,7 @@ impl BlockParser {
             style: self.style(),
             source: offset..offset + text.len(),
             emoji: false,
+            footnote_label: None,
         });
     }
 

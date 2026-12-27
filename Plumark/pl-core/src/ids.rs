@@ -322,6 +322,9 @@ const CODE_LANGUAGE_MENU_END: u64 = 810_000;
 /// Id range for hovering the body of a code block; clicks still edit the WYSIWYG document.
 const CODE_BLOCK_HOVER_BASE: u64 = 900_000;
 const CODE_BLOCK_HOVER_END: u64 = 1_000_000;
+/// Id range for footnote jumps, with the offset being the target byte position in the source.
+const FOOTNOTE_JUMP_BASE: u64 = 1_000_000;
+const FOOTNOTE_JUMP_END: u64 = 1_100_000;
 /// Slash-command menu: popup body, item list scrollbar, and selectable block rows.
 pub const SLASH_MENU: WidgetId = WidgetId::new(3400);
 pub const SLASH_MENU_SCROLL: WidgetId = WidgetId::new(3401);
@@ -460,6 +463,18 @@ pub fn code_language_menu(index: usize) -> WidgetId {
 /// Generate a stable hover Id from a code block's starting source offset.
 pub fn code_block_hover(source: usize) -> WidgetId {
     WidgetId::new(CODE_BLOCK_HOVER_BASE + source as u64)
+}
+
+/// Generate a footnote jump Id from the target byte offset in the source.
+pub fn footnote_jump(target: usize) -> WidgetId {
+    let offset = target as u64;
+    WidgetId::new(FOOTNOTE_JUMP_BASE + offset.min(FOOTNOTE_JUMP_END - FOOTNOTE_JUMP_BASE - 1))
+}
+
+/// Parse the target byte offset from a footnote jump Id.
+pub fn footnote_jump_offset(id: WidgetId) -> Option<usize> {
+    (id.0 >= FOOTNOTE_JUMP_BASE && id.0 < FOOTNOTE_JUMP_END)
+        .then(|| (id.0 - FOOTNOTE_JUMP_BASE) as usize)
 }
 
 fn parse_index(id: WidgetId, base: u64, end: u64) -> Option<usize> {
@@ -715,6 +730,8 @@ mod tests {
         assert_eq!(code_language_menu_index(code_language_menu(4)), Some(4));
         assert_eq!(code_block_hover_offset(code_block_hover(120)), Some(120));
         assert_eq!(code_block_hover_offset(code_language_toggle(120)), None);
+        assert_eq!(footnote_jump_offset(footnote_jump(120)), Some(120));
+        assert_eq!(footnote_jump_offset(code_block_hover(120)), None);
         assert_eq!(code_language_toggle_offset(block_handle(120)), None);
         assert_eq!(block_handle_offset(code_language_toggle(120)), None);
         assert_eq!(code_copy_offset(code_language_toggle(120)), None);

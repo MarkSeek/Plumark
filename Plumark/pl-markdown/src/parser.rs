@@ -1,9 +1,14 @@
 //! CommonMark parsing based on pulldown-cmark, producing a render model with source offsets.
 
+use std::collections::HashMap;
+
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::html::{inline_tag, parse_blocks, InlineTag};
-use crate::model::{BlockContent, BlockKind, InlineSpan, RenderBlock, RenderDoc, SpanStyle};
+use crate::model::{
+    BlockContent, BlockKind, Footnote, FootnoteDefinitionMarker, FootnoteRole, InlineSpan,
+    RenderBlock, RenderDoc, SpanStyle,
+};
 use crate::offset::clamp_boundary;
 use pl_core::LinkInfo;
 use pl_emoji::expand_shortcodes;
@@ -137,17 +142,102 @@ fn restore_bare_list_markers(text: &str, source: &str, offset: usize) -> String 
 
 /// Parses Markdown source into a render model.
 pub fn parse(source: &str) -> RenderDoc {
-    let mut builder = Builder::default();
     let parse_source = defer_bare_list_markers(source);
+    let footnotes = collect_footnotes(&parse_source, source);
+    let mut builder = Builder {
+        footnotes: footnotes.clone(),
+        ..Builder::default()
+    };
+    builder.doc.footnotes = footnotes;
     for (event, range) in Parser::new_ext(&parse_source, parser_options()).into_offset_iter() {
         builder.handle(event, range, source);
     }
     builder.finish(source)
 }
 
+/// Source range of the `[^label]:` marker at the start of a footnote definition.
+fn footnote_marker_range(
+    range: std::ops::Range<usize>,
+    label: &str,
+    source: &str,
+) -> std::ops::Range<usize> {
+    let start = range.start.min(source.len());
+    let rest = source.get(start..).unwrap_or("");
+    let marker = format!("[^{label}]:");
+    let end = if rest
+        .get(..marker.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&marker))
+    {
+        start + marker.len()
+    } else {
+        // pulldown-cmark normalizes labels (for example lowercasing), so fall back to
+        // the `]:` delimiter on the opening line when the original casing differs.
+        let line_end = rest.find('\n').unwrap_or(rest.len());
+        rest[..line_end]
+            .find("]:")
+            .map_or(range.end.min(source.len()), |offset| start + offset + 2)
+    };
+    boundary_range(source, start..end)
+}
+
+/// Collects footnote definitions and references, numbering them in first-reference
+/// order as specified by GFM; unreferenced definitions follow in source order.
+fn collect_footnotes(parse_source: &str, source: &str) -> Vec<Footnote> {
+    let mut reference_order: Vec<String> = Vec::new();
+    let mut references: HashMap<String, Vec<std::ops::Range<usize>>> = HashMap::new();
+    let mut definitions: Vec<(String, std::ops::Range<usize>)> = Vec::new();
+    for (event, range) in Parser::new_ext(parse_source, parser_options()).into_offset_iter() {
+        match event {
+            Event::FootnoteReference(label) => {
+                let label = label.into_string();
+                let range = boundary_range(source, range);
+                if !references.contains_key(&label) {
+                    reference_order.push(label.clone());
+                }
+                references.entry(label).or_default().push(range);
+            }
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                let label = label.into_string();
+                let marker = footnote_marker_range(range, &label, source);
+                definitions.push((label, marker));
+            }
+            _ => {}
+        }
+    }
+    let mut footnotes: Vec<Footnote> = reference_order
+        .into_iter()
+        .map(|label| Footnote {
+            number: 0,
+            references: references.remove(&label).unwrap_or_default(),
+            definition: None,
+            label,
+        })
+        .collect();
+    for (label, marker) in definitions {
+        if let Some(footnote) = footnotes
+            .iter_mut()
+            .find(|footnote| footnote.label == label)
+        {
+            footnote.definition = Some(marker);
+        } else {
+            footnotes.push(Footnote {
+                label,
+                number: 0,
+                definition: Some(marker),
+                references: Vec::new(),
+            });
+        }
+    }
+    for (index, footnote) in footnotes.iter_mut().enumerate() {
+        footnote.number = index + 1;
+    }
+    footnotes
+}
+
 #[derive(Debug, Default)]
 struct Builder {
     doc: RenderDoc,
+    footnotes: Vec<Footnote>,
     current: Option<RenderBlock>,
     styles: Vec<SpanStyle>,
     inline_depth: usize,
@@ -155,6 +245,9 @@ struct Builder {
     quote_depth: usize,
     quote_groups: Vec<usize>,
     next_quote_group: usize,
+    footnote_depth: usize,
+    footnote_body_started: bool,
+    footnote_content_end: usize,
     table: Option<TableState>,
     /// Code block text not yet split at a newline; accumulated across Text events
     /// before being split into lines.
@@ -203,6 +296,7 @@ impl Builder {
                         style: piece_style,
                         source,
                         emoji,
+                        footnote_label: None,
                     });
                 }
             }
@@ -213,6 +307,7 @@ impl Builder {
             style,
             source: range,
             emoji: false,
+            footnote_label: None,
         });
     }
 
@@ -264,6 +359,39 @@ impl Builder {
             style,
             source: range,
             emoji: false,
+            footnote_label: None,
+        });
+    }
+
+    /// Inserts a synthesized superscript `[n]` for a `[^label]` reference, spanning the
+    /// full source marker so caret and selection mapping stay aligned.
+    fn push_footnote_reference(
+        &mut self,
+        label: &str,
+        range: std::ops::Range<usize>,
+        source: &str,
+    ) {
+        let number = self
+            .footnotes
+            .iter()
+            .find(|footnote| footnote.label == label)
+            .map(|footnote| footnote.number)
+            .unwrap_or(1);
+        let text = format!("[{number}]");
+        if self.skipping_image {
+            self.image_alt.push_str(&text);
+            return;
+        }
+        let mut style = self.style();
+        style.sup = true;
+        style.link = true;
+        style.footnote = Some(FootnoteRole::Reference);
+        self.append_span(InlineSpan {
+            text,
+            style,
+            source: boundary_range(source, range),
+            emoji: false,
+            footnote_label: Some(label.to_owned()),
         });
     }
 
@@ -332,7 +460,16 @@ impl Builder {
             quote_groups: self.quote_groups.clone(),
             details_start: self.html_details_stack.last().copied(),
             details_summary: false,
+            footnote_definition: None,
         });
+    }
+
+    fn in_footnote_definition(&self) -> bool {
+        self.footnote_depth > 0
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|block| block.footnote_definition.is_some())
     }
 
     fn current_is_container(&self) -> bool {
@@ -469,7 +606,7 @@ impl Builder {
                 self.handle_inline_html(&owned, range, source);
             }
             Event::FootnoteReference(text) => {
-                self.push_inline(&format!("[{}]", text), range, self.style(), source);
+                self.push_footnote_reference(&text.into_string(), range, source);
             }
             Event::SoftBreak | Event::HardBreak => {
                 self.push_inline("\n", range, self.style(), source);
@@ -484,6 +621,7 @@ impl Builder {
                     quote_groups: self.quote_groups.clone(),
                     details_start: self.html_details_stack.last().copied(),
                     details_summary: false,
+                    footnote_definition: None,
                 });
             }
             Event::TaskListMarker(checked) => {
@@ -508,6 +646,7 @@ impl Builder {
                     quote_groups: self.quote_groups.clone(),
                     details_start: self.html_details_stack.last().copied(),
                     details_summary: false,
+                    footnote_definition: None,
                 });
             }
         }
@@ -515,7 +654,18 @@ impl Builder {
 
     fn start_tag(&mut self, tag: Tag<'_>, range: std::ops::Range<usize>, source: &str) {
         match tag {
-            Tag::Paragraph => self.start_container_paragraph(BlockKind::Paragraph, range, source),
+            Tag::Paragraph => {
+                if self.in_footnote_definition() {
+                    // Paragraphs inside a `[^label]:` definition share the block that
+                    // carries the definition marker, separated by a visual newline.
+                    if self.footnote_body_started {
+                        self.push_inline("\n", range, SpanStyle::PLAIN, source);
+                    }
+                    self.footnote_body_started = true;
+                    return;
+                }
+                self.start_container_paragraph(BlockKind::Paragraph, range, source)
+            }
             Tag::Heading { level, .. } => {
                 let level = match level {
                     HeadingLevel::H1 => 1,
@@ -540,7 +690,37 @@ impl Builder {
                 self.flush_block();
                 self.html_block = Some(range);
             }
-            Tag::FootnoteDefinition(_) => self.start_block(BlockKind::Paragraph, range),
+            Tag::FootnoteDefinition(label) => {
+                let label = label.into_string();
+                let marker = footnote_marker_range(range.clone(), &label, source);
+                let number = self
+                    .footnotes
+                    .iter()
+                    .find(|footnote| footnote.label == label)
+                    .map(|footnote| footnote.number)
+                    .unwrap_or(1);
+                self.footnote_depth += 1;
+                self.footnote_body_started = false;
+                self.footnote_content_end = marker.end;
+                self.flush_block();
+                self.start_block(BlockKind::Paragraph, range);
+                if let Some(block) = self.current.as_mut() {
+                    block.footnote_definition = Some(FootnoteDefinitionMarker {
+                        label: label.clone(),
+                        marker: marker.clone(),
+                    });
+                }
+                let mut style = SpanStyle::PLAIN;
+                style.link = true;
+                style.footnote = Some(FootnoteRole::Label);
+                self.append_span(InlineSpan {
+                    text: format!("{number}. "),
+                    style,
+                    source: marker,
+                    emoji: false,
+                    footnote_label: Some(label),
+                });
+            }
             Tag::List(start) => {
                 self.flush_block();
                 let depth = self.lists.len();
@@ -588,6 +768,7 @@ impl Builder {
                     quote_groups: self.quote_groups.clone(),
                     details_start: self.html_details_stack.last().copied(),
                     details_summary: false,
+                    footnote_definition: None,
                 });
             }
             Tag::Table(_) => {
@@ -644,11 +825,24 @@ impl Builder {
     fn end_tag(&mut self, tag: TagEnd, range: std::ops::Range<usize>, source: &str) {
         match tag {
             TagEnd::Paragraph => {
-                if !self.current_is_container() {
+                if self.in_footnote_definition() {
+                    self.footnote_content_end = range.end.min(source.len());
+                }
+                if !self.in_footnote_definition() && !self.current_is_container() {
                     self.flush_block();
                 }
             }
-            TagEnd::Heading(_) | TagEnd::FootnoteDefinition => self.flush_block(),
+            TagEnd::Heading(_) => self.flush_block(),
+            TagEnd::FootnoteDefinition => {
+                self.footnote_depth = self.footnote_depth.saturating_sub(1);
+                let content_end = self.footnote_content_end;
+                if let Some(block) = self.current.as_mut() {
+                    if block.footnote_definition.is_some() {
+                        block.source.end = content_end.max(block.source.start);
+                    }
+                }
+                self.flush_block();
+            }
             TagEnd::HtmlBlock => self.finish_html_block(source),
             TagEnd::BlockQuote(_) => {
                 self.flush_block();
@@ -676,6 +870,7 @@ impl Builder {
                         quote_groups: self.quote_groups.clone(),
                         details_start: self.html_details_stack.last().copied(),
                         details_summary: false,
+                        footnote_definition: None,
                     });
                 }
             }
@@ -717,6 +912,7 @@ impl Builder {
                     quote_groups: self.quote_groups.clone(),
                     details_start: self.html_details_stack.last().copied(),
                     details_summary: false,
+                    footnote_definition: None,
                 });
             }
             _ => {}
@@ -726,7 +922,55 @@ impl Builder {
     fn finish(mut self, source: &str) -> RenderDoc {
         self.finish_html_block(source);
         self.flush_block();
+        self.doc.footnotes = self.footnotes;
+        resolve_footnote_targets(&mut self.doc);
         self.doc
+    }
+}
+
+/// Resolves the jump target of each synthesized footnote span once all definitions
+/// and references have been collected: references jump to their definition, and
+/// definition labels jump back to the first reference.
+fn resolve_footnote_targets(doc: &mut RenderDoc) {
+    let targets: HashMap<String, (Option<usize>, Option<usize>)> = doc
+        .footnotes
+        .iter()
+        .map(|footnote| {
+            (
+                footnote.label.clone(),
+                (
+                    footnote.definition.as_ref().map(|range| range.start),
+                    footnote.references.first().map(|range| range.start),
+                ),
+            )
+        })
+        .collect();
+    for block in &mut doc.blocks {
+        let mut groups: Vec<&mut Vec<InlineSpan>> = match &mut block.content {
+            BlockContent::Inlines(spans) => vec![spans],
+            BlockContent::Table { header, rows, .. } => header
+                .iter_mut()
+                .flatten()
+                .chain(rows.iter_mut().flatten())
+                .collect(),
+            _ => Vec::new(),
+        };
+        for spans in &mut groups {
+            for span in spans.iter_mut() {
+                let (Some(role), Some(label)) =
+                    (span.style.footnote, span.footnote_label.as_deref())
+                else {
+                    continue;
+                };
+                let Some(&(definition, reference)) = targets.get(label) else {
+                    continue;
+                };
+                span.style.footnote_target = match role {
+                    FootnoteRole::Reference => definition,
+                    FootnoteRole::Label => reference,
+                };
+            }
+        }
     }
 }
 
@@ -1787,5 +2031,141 @@ mod tests {
         for span in &colors {
             assert!(&source[span.source.clone()] == span.text, "{span:?}");
         }
+    }
+
+    #[test]
+    fn renders_footnote_references_and_definitions() {
+        let source = concat!(
+            "Here is a footnote[^1] and another[^note].\n",
+            "\n",
+            "[^1]: First *footnote*.\n",
+            "\n",
+            "[^note]: Second footnote.\n",
+        );
+        let doc = parse(source);
+        assert_eq!(doc.blocks.len(), 3);
+        assert_eq!(doc.footnotes.len(), 2);
+        assert_eq!(doc.footnotes[0].label, "1");
+        assert_eq!(doc.footnotes[0].number, 1);
+        assert_eq!(doc.footnotes[1].label, "note");
+        assert_eq!(doc.footnotes[1].number, 2);
+
+        let first_ref = &doc.blocks[0];
+        let BlockContent::Inlines(spans) = &first_ref.content else {
+            panic!("inline content expected");
+        };
+        let reference = spans
+            .iter()
+            .find(|span| span.style.footnote == Some(FootnoteRole::Reference))
+            .expect("footnote reference span");
+        assert_eq!(reference.text, "[1]");
+        assert!(reference.style.sup && reference.style.link);
+        assert_eq!(&source[reference.source.clone()], "[^1]");
+        assert_eq!(
+            reference.style.footnote_target,
+            Some(source.find("[^1]:").unwrap())
+        );
+        assert_eq!(reference.footnote_label.as_deref(), Some("1"));
+
+        let second_ref = spans
+            .iter()
+            .filter(|span| span.style.footnote == Some(FootnoteRole::Reference))
+            .nth(1)
+            .expect("second footnote reference span");
+        assert_eq!(second_ref.text, "[2]");
+        assert_eq!(&source[second_ref.source.clone()], "[^note]");
+        assert_eq!(
+            second_ref.style.footnote_target,
+            Some(source.find("[^note]:").unwrap())
+        );
+
+        let first_def = &doc.blocks[1];
+        let marker = first_def
+            .footnote_definition
+            .as_ref()
+            .expect("footnote definition marker");
+        assert_eq!(marker.label, "1");
+        assert_eq!(&source[marker.marker.clone()], "[^1]:");
+        let BlockContent::Inlines(spans) = &first_def.content else {
+            panic!("inline content expected");
+        };
+        let label = spans
+            .iter()
+            .find(|span| span.style.footnote == Some(FootnoteRole::Label))
+            .expect("footnote label span");
+        assert_eq!(label.text, "1. ");
+        assert_eq!(&source[label.source.clone()], "[^1]:");
+        assert_eq!(
+            label.style.footnote_target,
+            Some(source.find("[^1]").unwrap())
+        );
+        assert!(!spans.iter().any(|span| span.text == "\n"));
+        assert_eq!(inline_text(first_def), "1. First footnote.");
+        assert!(spans.iter().any(|span| span.style.italic));
+    }
+
+    #[test]
+    fn numbers_footnotes_by_first_reference_and_reuses_references() {
+        let source = concat!(
+            "Text[^b] and[^a] and[^b].\n",
+            "\n",
+            "[^a]: Alpha.\n",
+            "\n",
+            "[^b]: Beta.\n",
+            "\n",
+            "[^unused]: Unused.\n",
+        );
+        let doc = parse(source);
+        let labels: Vec<_> = doc
+            .footnotes
+            .iter()
+            .map(|footnote| {
+                (
+                    footnote.label.as_str(),
+                    footnote.number,
+                    footnote.references.len(),
+                )
+            })
+            .collect();
+        assert_eq!(labels, vec![("b", 1, 2), ("a", 2, 1), ("unused", 3, 0)]);
+        let all_spans: Vec<_> = doc
+            .blocks
+            .iter()
+            .flat_map(|block| match &block.content {
+                BlockContent::Inlines(spans) => spans.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
+        let references: Vec<_> = all_spans
+            .iter()
+            .filter(|span| span.style.footnote == Some(FootnoteRole::Reference))
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(references, vec!["[1]", "[2]", "[1]"]);
+    }
+
+    #[test]
+    fn normalized_footnote_labels_keep_marker_offsets() {
+        let source = "Note[^Ref].\n\n[^Ref]: Body.\n";
+        let doc = parse(source);
+        assert_eq!(doc.footnotes.len(), 1);
+        assert_eq!(doc.blocks.len(), 2);
+        let marker = doc.blocks[1]
+            .footnote_definition
+            .as_ref()
+            .expect("footnote definition marker");
+        assert_eq!(&source[marker.marker.clone()], "[^Ref]:");
+        assert_eq!(inline_text(&doc.blocks[1]), "1. Body.");
+    }
+
+    #[test]
+    fn footnotes_inside_code_are_not_parsed() {
+        let source = "`[^1]`\n\n```md\n[^1]: not a footnote\n```\n";
+        let doc = parse(source);
+        assert!(doc.footnotes.is_empty());
+        assert!(doc
+            .blocks
+            .iter()
+            .all(|block| block.footnote_definition.is_none()));
     }
 }

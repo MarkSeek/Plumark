@@ -905,6 +905,38 @@ pub fn wysiwyg_max_scroll(
     (document::content_height(state, cache, layout_cache, text_rect, measurer) - pane.height).max(0)
 }
 
+/// Scrolls the WYSIWYG pane so a source byte offset is visible, clamped to the laid-out
+/// content height; source line counts do not reflect rendered wrapping and block gaps.
+pub fn scroll_wysiwyg_to_offset(
+    state: &mut AppState,
+    cache: &MarkdownCache,
+    layout_cache: &wysiwyg::LayoutCache,
+    measurer: &mut dyn TextMeasurer,
+    offset: usize,
+) {
+    let (_, pane) = panes(state);
+    if pane.height <= 0 {
+        return;
+    }
+    let text_rect = editor_text_rect(pane);
+    let source = state.source_text();
+    let layout = layout_cache.get_or_layout_with_images_and_details(
+        state.active_doc_index,
+        state.doc_revision,
+        &source,
+        text_rect,
+        cache,
+        measurer,
+        &image_dirs(state),
+        state.settings.values.show_remote_images,
+        &state.collapsed_details,
+        state.details_revision,
+    );
+    let target_y = layout_y_for_source_offset(&layout, offset) - text_rect.y;
+    let preferred = (target_y - pane.height / 2).max(0);
+    state.wysiwyg_scroll_y = preferred.clamp(0, (layout.height - pane.height).max(0));
+}
+
 /// In Split mode, synchronize scrolling from one pane to the other based on a source byte offset.
 /// The two panes differ in content height and wrapping, so copying a pixel offset directly would misalign the corresponding content.
 pub fn sync_split_scroll(

@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use pl_highlight::{colors_for_line, highlight};
 use pl_markdown::{
-    offset::locate_text, BlockContent, BlockKind, InlineSpan, MarkdownCache, RenderDoc, SpanStyle,
+    offset::locate_text, BlockContent, BlockKind, FootnoteRole, InlineSpan, MarkdownCache,
+    RenderDoc, SpanStyle,
 };
 use pl_math::MathLayout;
 use rr_core::{Color, RectI};
@@ -141,6 +142,14 @@ pub struct EmptyLineHit {
     pub offset: usize,
 }
 
+/// Clickable region of a footnote reference or definition label, with its jump target.
+#[derive(Debug, Clone, Copy)]
+pub struct FootnoteHit {
+    pub rect: RectI,
+    pub target: usize,
+    pub role: FootnoteRole,
+}
+
 /// Result of one layout pass, reused by drawing and hit testing.
 #[derive(Debug, Clone, Default)]
 pub struct DocLayout {
@@ -148,6 +157,7 @@ pub struct DocLayout {
     pub checkboxes: Vec<LaidCheckbox>,
     pub blocks: Vec<LaidBlock>,
     pub empty_line_hits: Vec<EmptyLineHit>,
+    pub footnote_hits: Vec<FootnoteHit>,
     pub height: i32,
 }
 
@@ -1161,6 +1171,23 @@ fn layout_with_images(
         blank_index += 1;
     }
 
+    // Footnote references and definition labels act as jump links between the two.
+    let line_height = pl_theme::wysiwyg_line_height();
+    for span in &result.spans {
+        let (Some(role), Some(target)) = (span.style.footnote, span.style.footnote_target) else {
+            continue;
+        };
+        let rect = RectI::new(
+            span.x,
+            span.baseline - line_height + TEXT_BASELINE_INSET,
+            span.width.max(4.0).ceil() as i32,
+            line_height,
+        );
+        result
+            .footnote_hits
+            .push(FootnoteHit { rect, target, role });
+    }
+
     result.height = (y - rect.y + 40).max(0);
     result
 }
@@ -1417,6 +1444,7 @@ fn inlines(
                 },
                 source: block.source.clone(),
                 emoji: false,
+                footnote_label: None,
             };
             wrap_spans(&[span], source, max_width, font, measurer)
         }

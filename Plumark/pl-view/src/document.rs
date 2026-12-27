@@ -227,6 +227,17 @@ pub fn draw_document(
         frame.hit_rect(ids::task_checkbox(checkbox.source), rect);
     }
 
+    // Footnote reference/label jumps take precedence over placing the caret in the WYSIWYG pane.
+    for footnote in &layout.footnote_hits {
+        let rect = RectI::new(
+            footnote.rect.x,
+            footnote.rect.y - state.wysiwyg_scroll_y,
+            footnote.rect.width,
+            footnote.rect.height,
+        );
+        frame.hit_rect(ids::footnote_jump(footnote.target), rect);
+    }
+
     // The fold toggle for a `<details>` summary line is registered after the body text, so clicks take precedence over placing the caret in the whole block.
     for block in &layout.blocks {
         if !block.details_summary {
@@ -429,5 +440,39 @@ mod tests {
             .regions()
             .iter()
             .any(|region| ids::task_checkbox_offset(region.id) == Some(0)));
+    }
+
+    #[test]
+    fn footnote_references_and_labels_register_jump_hits() {
+        let source = "A footnote[^1].\n\n[^1]: Footnote body.\n";
+        let mut state = AppState::default();
+        state.lines = source.lines().map(str::to_owned).collect();
+        state.doc_revision += 1;
+        let rect = RectI::new(0, 0, 600, 400);
+        let cache = MarkdownCache::new();
+        let layout_cache = LayoutCache::new();
+        let mut measurer = rr_text::ApproxMeasurer;
+        let mut frame = Frame::new();
+
+        draw_document(
+            &mut frame,
+            rect,
+            &state,
+            &cache,
+            &layout_cache,
+            false,
+            &mut measurer,
+        );
+
+        let definition = source.find("[^1]:").unwrap();
+        let reference = source.find("[^1]").unwrap();
+        let targets: Vec<usize> = frame
+            .hits
+            .regions()
+            .iter()
+            .filter_map(|region| ids::footnote_jump_offset(region.id))
+            .collect();
+        assert!(targets.contains(&definition));
+        assert!(targets.contains(&reference));
     }
 }
