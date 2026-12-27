@@ -533,6 +533,21 @@ fn bare_heading_prefix(block: &pl_markdown::RenderBlock, source: &str) -> Option
     }
 }
 
+/// Byte offset where a heading's content begins, right after the ATX marker and its whitespace.
+fn heading_content_start(block: &pl_markdown::RenderBlock, source: &str) -> Option<usize> {
+    let start = block.source.start;
+    let text = source.get(start..block.source.end.min(source.len()))?;
+    let hashes = text.bytes().take_while(|byte| *byte == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let whitespace = text[hashes..]
+        .bytes()
+        .take_while(|byte| *byte == b' ' || *byte == b'\t')
+        .count();
+    Some(start + hashes + whitespace)
+}
+
 /// Lay out the document using the given image-search directory; the directory affects only image loading and height.
 fn layout_with_images(
     doc: &RenderDoc,
@@ -653,11 +668,14 @@ fn layout_with_images(
                     } * pl_theme::font_scale();
                     let lines = inlines(block, source, block_width, font, measurer);
                     let line_height = (font + 10.0).round() as i32;
+                    // An empty heading (for example right after typing `# `) still occupies one line so the caret has a landing spot.
+                    let line_count = lines.len().max(1);
+                    let first_baseline = block_y + line_height - TEXT_BASELINE_INSET;
                     for (index, line) in lines.iter().enumerate() {
                         push_pieces(
                             &mut result,
                             block_x,
-                            y + (index as i32 + 1) * line_height - TEXT_BASELINE_INSET,
+                            first_baseline + index as i32 * line_height,
                             line,
                             font,
                         );
@@ -667,13 +685,32 @@ fn layout_with_images(
                         push_caret_anchor(
                             &mut result,
                             block_x,
-                            block_y + (lines.len() + trailing) as i32 * line_height
+                            block_y + (line_count + trailing) as i32 * line_height
                                 - TEXT_BASELINE_INSET,
                             font,
                             block.source.end,
                         );
                     }
-                    y += lines.len() as i32 * line_height + 12;
+                    // Anchor the heading's content start on its first line: once the trailing space activates the heading,
+                    // the caret must take the heading's height and sit where the heading text will be typed, even if the
+                    // block also swallows a following newline or blank line.
+                    if let Some(content_start) = heading_content_start(block, source) {
+                        push_caret_anchor(
+                            &mut result,
+                            block_x,
+                            first_baseline,
+                            font,
+                            content_start,
+                        );
+                        if lines.iter().all(|line| line.is_empty()) {
+                            result.empty_line_hits.push(EmptyLineHit {
+                                y: block_y,
+                                height: line_height,
+                                offset: content_start,
+                            });
+                        }
+                    }
+                    y += line_count as i32 * line_height + 12;
                 }
             }
             BlockKind::Paragraph | BlockKind::Html => {
@@ -4474,5 +4511,54 @@ mod tests {
             .map(|block| hit_to_offset(&laid, source, (block.x + 5, block.y + block.height / 2)))
             .collect();
         assert_eq!(offsets, expected.into_iter().map(Some).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn heading_marker_space_places_caret_at_heading_text_origin() {
+        for (source, content_start, expected_font) in [
+            ("# ", 2, HEADING_1_FONT_SIZE),
+            ("## ", 3, 26.0),
+            ("# \n", 2, HEADING_1_FONT_SIZE),
+            ("# \nBody", 2, HEADING_1_FONT_SIZE),
+            ("# \n\nBody", 2, HEADING_1_FONT_SIZE),
+            ("#   \nBody", 4, HEADING_1_FONT_SIZE),
+            ("##  \nBody", 4, 26.0),
+            ("> # \nBody", 4, HEADING_1_FONT_SIZE),
+        ] {
+            let doc = pl_markdown::parse(source);
+            let mut measurer = rr_text::ApproxMeasurer;
+            let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+            let caret = offset_to_point(&laid, content_start)
+                .unwrap_or_else(|| panic!("caret anchor at content start for {source:?}"));
+            let heading_block = laid
+                .blocks
+                .iter()
+                .find(
+                    |block| matches!(block.source.start, start if source[start..].starts_with('#')),
+                )
+                .unwrap_or_else(|| panic!("heading block for {source:?}"));
+            assert_eq!(
+                caret.font_size, expected_font,
+                "caret height for {source:?}"
+            );
+            assert_eq!(
+                caret.x, heading_block.x,
+                "caret should sit at the heading text start for {source:?}"
+            );
+            assert_eq!(
+                caret.baseline,
+                heading_block.y + ((expected_font + 10.0).round() as i32) - TEXT_BASELINE_INSET,
+                "caret should sit on the heading's first line for {source:?}"
+            );
+            assert!(
+                heading_block.height >= (expected_font + 10.0).round() as i32,
+                "empty heading should reserve one line for {source:?}"
+            );
+            assert_eq!(
+                hit_to_offset(&laid, source, (heading_block.x + 1, heading_block.y + 8)),
+                Some(content_start),
+                "clicking an empty heading should land after its marker for {source:?}"
+            );
+        }
     }
 }

@@ -7895,6 +7895,69 @@ mod tests {
     }
 
     #[test]
+    fn wysiwyg_hash_space_places_caret_at_heading_text_start() {
+        let mut app = test_app();
+        app.state.mode = pl_core::ViewMode::Wysiwyg;
+        app.state.active_editor.lines = vec![String::new(), "Body".to_owned()];
+        app.state.active_editor.doc_revision += 1;
+        app.state.set_wysiwyg_cursor(0);
+        let mut focus = FocusState::default();
+        focus.focus(ids::WYSIWYG_PANE);
+        let mut measurer = rr_shell::ApproxMeasurer;
+        for text in ["#", " "] {
+            app.event(
+                Event::KeyDown {
+                    key: text.to_owned(),
+                    text: Some(text.to_owned()),
+                },
+                &mut focus,
+                None,
+                &mut measurer,
+            );
+        }
+
+        let rect = pl_view::editor_text_rect(pl_view::panes(&app.state).1);
+        let layout = app.layout_cache.get_or_layout(
+            app.state.active_doc_index,
+            app.state.active_editor.doc_revision,
+            &app.state.source_text(),
+            rect,
+            &app.cache,
+            &mut measurer,
+        );
+        let caret =
+            pl_view::wysiwyg::offset_to_point(&layout, app.state.active_editor.wysiwyg_cursor)
+                .expect("caret after `# `");
+        assert_eq!(caret.font_size, 30.0, "caret should use the heading height");
+        assert_eq!(
+            caret.x, rect.x,
+            "caret should sit at the heading text start"
+        );
+
+        app.event(
+            Event::KeyDown {
+                key: "T".to_owned(),
+                text: Some("T".to_owned()),
+            },
+            &mut focus,
+            None,
+            &mut measurer,
+        );
+        let layout = app.layout_cache.get_or_layout(
+            app.state.active_doc_index,
+            app.state.active_editor.doc_revision,
+            &app.state.source_text(),
+            rect,
+            &app.cache,
+            &mut measurer,
+        );
+        let text_start = pl_view::wysiwyg::offset_to_point(&layout, 2).expect("heading text start");
+        assert_eq!(caret.x, text_start.x);
+        assert_eq!(caret.baseline, text_start.baseline);
+        assert_eq!(caret.font_size, text_start.font_size);
+    }
+
+    #[test]
     fn wysiwyg_shift_enter_inserts_hard_break() {
         let mut app = test_app();
         app.state.active_editor.lines = vec!["bodyend".to_owned()];
