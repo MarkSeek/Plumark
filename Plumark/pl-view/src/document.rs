@@ -47,7 +47,7 @@ fn handle_geometry(text_rect: RectI, first_baseline: i32, font_size: f32) -> (Re
     (icon, hit)
 }
 
-/// Draw the six-dot drag handle to the left of the body text and register its hit region; it is shown only for the hovered block or the block targeted by a menu.
+/// Draw the six-dot drag handle to the left of the body text and register its hit region; it is shown only for the hovered block or the block targeted by a menu, and only inside the visible editing area.
 fn draw_block_handles(
     frame: &mut Frame,
     pane: RectI,
@@ -58,16 +58,21 @@ fn draw_block_handles(
     let point = state.pointer;
     let menu_start = state.block_menu().map(|menu| menu.block_start);
     let drag_source = state.block_drag_source();
+    frame.push_clip(pane);
     for block in &layout.blocks {
         let top = block.y - state.active_editor.wysiwyg_scroll_y;
         let bottom = top + block.height;
-        if bottom < pane.y || top > pane.bottom() {
+        if bottom <= pane.y || top >= pane.bottom() {
             continue;
         }
+        let visible_top = top.max(pane.y);
+        let visible_bottom = bottom.min(pane.bottom());
         let id = ids::block_handle(block.source.start);
         let hovered = state.is_hovered(id);
-        let over_block =
-            point.0 >= pane.x && point.0 < pane.right() && point.1 >= top && point.1 < bottom;
+        let over_block = point.0 >= pane.x
+            && point.0 < pane.right()
+            && point.1 >= visible_top
+            && point.1 < visible_bottom;
         let active = over_block
             || hovered
             || menu_start == Some(block.source.start)
@@ -81,6 +86,17 @@ fn draw_block_handles(
             baseline - state.active_editor.wysiwyg_scroll_y,
             font_size,
         );
+        // Never draw a partial handle or register a hit region outside the visible editor pane (e.g. over the tab bar).
+        if icon.x < pane.x
+            || icon.y < pane.y
+            || icon.right() > pane.right()
+            || icon.bottom() > pane.bottom()
+        {
+            continue;
+        }
+        let Some(hit) = hit.intersection(pane) else {
+            continue;
+        };
         let color = if hovered || state.has_block_drag() {
             pl_theme::ACCENT
         } else {
@@ -89,6 +105,7 @@ fn draw_block_handles(
         icons::draw(frame, Icon::GripVertical, icon.x, icon.y, icon.width, color);
         frame.hit_rect(id, hit);
     }
+    frame.pop_clip();
 }
 
 /// Draw the language selector and hover-only copy button of each visible code block.
@@ -225,7 +242,7 @@ pub fn draw_document(
 
     draw_code_controls(frame, text_rect, state, &layout);
 
-    // The handle is drawn outside the body's clip region, and its hit region is registered after WYSIWYG_PANE so it takes precedence over whole-block clicks.
+    // The handle is clipped to the visible editor pane, and its hit region is registered after WYSIWYG_PANE so it takes precedence over whole-block clicks.
     draw_block_handles(frame, rect, text_rect, state, &layout);
     if state.has_block_drag() {
         if let Some(point) = state.block_drag_point() {
@@ -653,5 +670,83 @@ mod tests {
             .expect("heading handle hit region");
         assert_eq!(handle.rect.y + handle.rect.height / 2, heading_center);
         assert!(heading_center != body_center);
+    }
+
+    #[test]
+    fn block_handle_stays_inside_visible_editor_pane() {
+        let source = "# Heading\n\nBody paragraph\n";
+        let mut state = AppState::default();
+        state.active_editor.lines = source.lines().map(str::to_owned).collect();
+        state.active_editor.doc_revision += 1;
+        let pane = RectI::new(0, pl_theme::TAB_BAR_HEIGHT, 600, 400);
+        let cache = MarkdownCache::new();
+        let layout_cache = LayoutCache::new();
+        let mut measurer = rr_text::ApproxMeasurer;
+        let text_rect = crate::editor_text_rect(pane);
+        let layout = layout_cache.get_or_layout_with_images_and_details(
+            state.active_doc_index,
+            state.active_editor.doc_revision,
+            &source,
+            text_rect,
+            &cache,
+            &mut measurer,
+            &crate::image_dirs(&state),
+            state.settings.values.show_remote_images,
+            &state.active_editor.collapsed_details,
+            state.active_editor.details_revision,
+        );
+        let (baseline, font_size) = block_first_line(&layout, &layout.blocks[0]);
+        let first_center = baseline - (font_size * 0.36).round() as i32;
+
+        // The first block is still partly visible, but its handle would land above the pane, in the tab bar.
+        state.active_editor.wysiwyg_scroll_y = first_center - pane.y + 8;
+        state.pointer = (text_rect.x, pane.y - 6);
+        let mut frame = Frame::new();
+        draw_document(
+            &mut frame,
+            pane,
+            &state,
+            &cache,
+            &layout_cache,
+            false,
+            &mut measurer,
+        );
+        assert!(frame
+            .hits
+            .regions()
+            .iter()
+            .all(|region| ids::block_handle_offset(region.id).is_none()));
+        assert!(!frame.commands.iter().any(|command| matches!(
+            command,
+            rr_frame::DrawCommand::Image { x, y, width, height, .. }
+                if *x + *width <= text_rect.x && (*y < pane.y || *y + *height > pane.bottom())
+        )));
+
+        // Once the handle belongs to the visible pane, its hit region must stay clipped inside it.
+        for scroll_delta in 0..HANDLE_SIZE + HANDLE_HIT_PADDING * 2 {
+            state.active_editor.wysiwyg_scroll_y =
+                first_center - pane.y + HANDLE_SIZE / 2 + scroll_delta;
+            state.pointer = (text_rect.x, pane.y + 4);
+            let mut frame = Frame::new();
+            draw_document(
+                &mut frame,
+                pane,
+                &state,
+                &cache,
+                &layout_cache,
+                false,
+                &mut measurer,
+            );
+            for region in frame.hits.regions() {
+                if ids::block_handle_offset(region.id).is_some() {
+                    assert!(
+                        region.rect.x >= pane.x
+                            && region.rect.y >= pane.y
+                            && region.rect.right() <= pane.right()
+                            && region.rect.bottom() <= pane.bottom()
+                    );
+                }
+            }
+        }
     }
 }
