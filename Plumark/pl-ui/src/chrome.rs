@@ -5,8 +5,9 @@ use rr_core::{Color, RectI};
 use rr_frame::Frame;
 
 use rr_widget::{
-    draw_button, draw_menu, ellipsize_text, menu_height as widget_menu_height,
-    paint_hover_background, place_popup, ButtonStyle, MenuItem, MenuItemTrailing, PopupPlacement,
+    centered_text_x, draw_button, draw_menu, ellipsize_text, ink_baseline,
+    menu_height as widget_menu_height, paint_hover_background, place_popup, ButtonStyle, MenuItem,
+    MenuItemTrailing, PopupPlacement,
 };
 
 use crate::icons::{self, Icon};
@@ -19,8 +20,6 @@ use crate::primitives::{
 const TAB_HEIGHT: i32 = pl_theme::TAB_PILL_HEIGHT;
 const TAB_GAP: i32 = 2;
 const TAB_MIN_WIDTH: i32 = 72;
-/// The visible center of FONT_META glyphs is about 5px above the baseline; mode button text is compensated accordingly.
-const MODE_TEXT_CENTER_OFFSET: i32 = 5;
 /// Fixed space reserved on both sides of the icon, close button, and title inside a tab pill.
 const TAB_LABEL_LEFT: i32 = 27;
 const TAB_CLOSE_WIDTH: i32 = 18;
@@ -593,11 +592,20 @@ pub fn draw_tab_bar(frame: &mut Frame, rect: RectI, state: &AppState, window_con
         pl_theme::RADIUS,
         pl_theme::HOVER,
     );
+    let mode_label = state.mode.label();
     text(
         frame,
-        mode_toggle_rect.x + 7,
-        mode_toggle_rect.y + TAB_HEIGHT / 2 + MODE_TEXT_CENTER_OFFSET,
-        state.mode.label(),
+        centered_text_x(
+            mode_toggle_rect.x,
+            mode_toggle_rect.width,
+            mode_label,
+            pl_theme::FONT_META,
+        ),
+        ink_baseline(
+            mode_toggle_rect.y + mode_toggle_rect.height / 2,
+            pl_theme::FONT_META,
+        ),
+        mode_label,
         pl_theme::FONT_META,
         pl_theme::ACCENT,
     );
@@ -1006,5 +1014,56 @@ mod tests {
             command,
             DrawCommand::FillRect { rect, color } if *rect == indicator && *color == pl_theme::ACCENT
         )));
+    }
+
+    #[test]
+    fn mode_toggle_label_is_centered_in_button() {
+        let bar = RectI::new(0, 0, 700, pl_theme::TAB_BAR_HEIGHT);
+        for mode in [
+            pl_core::ViewMode::Source,
+            pl_core::ViewMode::Split,
+            pl_core::ViewMode::Wysiwyg,
+        ] {
+            let mut state = state_with_mock_docs();
+            state.set_mode(mode);
+            let mut frame = Frame::new();
+            draw_tab_bar(&mut frame, bar, &state, false);
+            let button = frame
+                .hits
+                .regions()
+                .iter()
+                .find(|region| region.id == ids::MODE_TOGGLE)
+                .expect("mode toggle hit region")
+                .rect;
+            let label = state.mode.label();
+            let (x, baseline_y) = frame
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    DrawCommand::Text {
+                        x,
+                        baseline_y,
+                        text,
+                        font_size,
+                        ..
+                    } if text == label && *font_size == pl_theme::FONT_META => {
+                        Some((*x, *baseline_y))
+                    }
+                    _ => None,
+                })
+                .expect("mode toggle label");
+            assert_eq!(
+                x,
+                centered_text_x(button.x, button.width, label, pl_theme::FONT_META)
+            );
+            assert_eq!(
+                x + approx_text_width(label, pl_theme::FONT_META) as i32 / 2,
+                button.x + button.width / 2
+            );
+            assert_eq!(
+                baseline_y,
+                ink_baseline(button.y + button.height / 2, pl_theme::FONT_META)
+            );
+        }
     }
 }

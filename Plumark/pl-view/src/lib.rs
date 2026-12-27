@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pl_core::calendar::CalendarDate;
-use pl_core::{ids, AppState, ScrollTarget, ViewMode, PANEL_INSET};
+use pl_core::{ids, AppState, EditorPane, ScrollTarget, ViewMode, PANEL_INSET};
 use pl_markdown::MarkdownCache;
 use pl_ui::primitives::{approx_text_width, dot, outlined_panel};
 use pl_ui::{draw_chat_panel_with_markdown, draw_sidebar, draw_tab_bar};
@@ -25,7 +25,7 @@ use rr_frame::{scale_commands, DrawCommand, Frame};
 use rr_image::RgbaImage;
 use rr_input::FocusState;
 use rr_text::TextMeasurer;
-use rr_widget::{place_popup, PopupPlacement};
+use rr_widget::{caret_bounds, place_popup, PopupPlacement};
 
 /// Width of the splitter hit region used for dragging. It sits inside the center panel so it does not consume the left column or the gap between columns.
 const SPLITTER_HIT_WIDTH: i32 = 4;
@@ -935,6 +935,68 @@ pub fn scroll_wysiwyg_to_offset(
     let target_y = layout_y_for_source_offset(&layout, offset) - text_rect.y;
     let preferred = (target_y - pane.height / 2).max(0);
     state.wysiwyg_scroll_y = preferred.clamp(0, (layout.height - pane.height).max(0));
+}
+
+/// Keep the caret of the active editor pane visible after keyboard or IME movement and edits.
+/// Returns whether either pane's scroll offset changed.
+pub fn ensure_editor_cursor_visible(
+    state: &mut AppState,
+    cache: &MarkdownCache,
+    layout_cache: &wysiwyg::LayoutCache,
+    source_cache: &source_editor::SourceLayoutCache,
+    measurer: &mut dyn TextMeasurer,
+) -> bool {
+    if state.is_journals_active() || state.is_calendar_active() {
+        return false;
+    }
+    let before = (state.doc_scroll_y, state.wysiwyg_scroll_y);
+    match state.active_pane {
+        EditorPane::Source => {
+            source_editor::ensure_source_cursor_visible(state, source_cache, measurer);
+        }
+        EditorPane::Wysiwyg => {
+            ensure_wysiwyg_cursor_visible(state, cache, layout_cache, measurer);
+        }
+    }
+    (state.doc_scroll_y, state.wysiwyg_scroll_y) != before
+}
+
+/// Scroll the WYSIWYG pane just enough to bring the caret bounds inside the visible area.
+fn ensure_wysiwyg_cursor_visible(
+    state: &mut AppState,
+    cache: &MarkdownCache,
+    layout_cache: &wysiwyg::LayoutCache,
+    measurer: &mut dyn TextMeasurer,
+) {
+    let (_, pane) = panes(state);
+    if pane.height <= 0 {
+        return;
+    }
+    let text_rect = editor_text_rect(pane);
+    let source = state.source_text();
+    let layout = layout_cache.get_or_layout_with_images_and_details(
+        state.active_doc_index,
+        state.doc_revision,
+        &source,
+        text_rect,
+        cache,
+        measurer,
+        &image_dirs(state),
+        state.settings.values.show_remote_images,
+        &state.collapsed_details,
+        state.details_revision,
+    );
+    let Some(point) = wysiwyg::offset_to_point(&layout, state.wysiwyg_cursor) else {
+        return;
+    };
+    let (ascent, descent) = caret_bounds(point.font_size, 0.92, 0.16);
+    let margin = 4;
+    let top = point.baseline - pane.y + ascent - margin;
+    let bottom = point.baseline - pane.y + descent + margin;
+    let max = wysiwyg_max_scroll(state, cache, layout_cache, measurer);
+    let next =
+        rr_core::ensure_visible(top, bottom, state.wysiwyg_scroll_y, pane.height).clamp(0, max);
+    state.wysiwyg_scroll_y = next;
 }
 
 /// In Split mode, synchronize scrolling from one pane to the other based on a source byte offset.

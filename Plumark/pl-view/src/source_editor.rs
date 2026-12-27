@@ -297,6 +297,43 @@ pub fn source_max_scroll(
     (source_content_height(state, rect, cache, measurer) - rect.height).max(0)
 }
 
+/// Ensure the source caret stays inside the visible pane, accounting for soft-wrapped visual lines.
+/// Returns whether the scroll offset changed.
+pub fn ensure_source_cursor_visible(
+    state: &mut AppState,
+    cache: &SourceLayoutCache,
+    measurer: &mut dyn TextMeasurer,
+) -> bool {
+    let (source, _) = crate::panes(state);
+    if source.height <= 0 {
+        return false;
+    }
+    let text_rect = crate::editor_text_rect(source);
+    let layout = cache.get_or_layout(
+        state.active_doc_index,
+        state.doc_revision,
+        &state.lines,
+        text_rect,
+        state.settings.values.word_wrap,
+        measurer,
+    );
+    let cursor_byte = state.byte_from_line_col(state.cursor_line, state.cursor_col);
+    let line_start = state.byte_from_line_col(state.cursor_line, 0);
+    let visual = cursor_visual_index(&layout.visuals, state.cursor_line, cursor_byte - line_start);
+    let baseline = pl_theme::SOURCE_TOP_PADDING + visual as i32 * pl_theme::SOURCE_LINE_HEIGHT;
+    let margin = 4;
+    let top = baseline - SOURCE_ASCENT - margin;
+    let bottom = baseline + SOURCE_DESCENT + margin;
+    let max_scroll = source_max_scroll(state, source, cache, measurer);
+    let next = rr_core::ensure_visible(top, bottom, state.doc_scroll_y, source.height)
+        .clamp(0, max_scroll);
+    if next == state.doc_scroll_y {
+        return false;
+    }
+    state.doc_scroll_y = next;
+    true
+}
+
 /// Draw the source editing area; `rect` is the content region below the tab bar.
 pub fn draw_source(
     frame: &mut Frame,

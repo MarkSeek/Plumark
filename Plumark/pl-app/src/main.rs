@@ -666,12 +666,51 @@ impl App for PlumarkApp {
             || self.state.dragging_chat_input_resize()
             || self.state.settings.dragging_input.is_some();
         let pointer_move = matches!(event, Event::PointerMove { .. });
+        let is_wheel = matches!(event, Event::Wheel { .. });
         let hovered = self.state.hovered();
+        let editor_cursor_before = (
+            self.state.active_pane,
+            self.state.cursor_line,
+            self.state.cursor_col,
+            self.state.wysiwyg_cursor,
+            self.state.doc_revision,
+            self.state.active_doc_index,
+        );
         // Pure hovering does not change the journal body; skipping the projection avoids copying the whole source on every move.
         if !pointer_move || dragging {
             self.sync_journal_day();
         }
         self.dispatch_event(event, focus, hit, measurer);
+        let editor_cursor_after = (
+            self.state.active_pane,
+            self.state.cursor_line,
+            self.state.cursor_col,
+            self.state.wysiwyg_cursor,
+            self.state.doc_revision,
+            self.state.active_doc_index,
+        );
+        if editor_cursor_before != editor_cursor_after
+            && !is_wheel
+            && self.state.dragging_text().is_none()
+            && self.state.dragging_scroll().is_none()
+        {
+            let scroll_before = (self.state.doc_scroll_y, self.state.wysiwyg_scroll_y);
+            if pl_view::ensure_editor_cursor_visible(
+                &mut self.state,
+                &self.cache,
+                &self.layout_cache,
+                &self.source_cache,
+                measurer,
+            ) && self.state.mode == ViewMode::Split
+            {
+                let changed = if self.state.doc_scroll_y != scroll_before.0 {
+                    ScrollTarget::Doc
+                } else {
+                    ScrollTarget::Wysiwyg
+                };
+                self.sync_split_scroll(changed, measurer);
+            }
+        }
         if !pointer_move || dragging {
             self.sync_journal_day();
         }
@@ -5932,6 +5971,107 @@ mod tests {
             &mut measurer,
         );
         assert_eq!(app.state.chat_scroll_y, 84);
+    }
+
+    #[test]
+    fn repeated_enter_keeps_source_caret_visible() {
+        let mut app = test_app();
+        app.state.resize(1112, 647);
+        app.state.lines = vec!["start".to_owned()];
+        app.state.doc_revision += 1;
+        app.state.set_mode(ViewMode::Source);
+        app.state.cursor_line = 0;
+        app.state.cursor_col = 5;
+        let mut focus = FocusState::default();
+        focus.focus(ids::EDITOR);
+        let mut measurer = rr_shell::ApproxMeasurer;
+        let (source, _) = pl_view::panes(&app.state);
+
+        for _ in 0..60 {
+            app.event(
+                Event::KeyDown {
+                    key: "Enter".to_owned(),
+                    text: None,
+                },
+                &mut focus,
+                None,
+                &mut measurer,
+            );
+            let layout = app.source_cache.get_or_layout(
+                app.state.active_doc_index,
+                app.state.doc_revision,
+                &app.state.lines,
+                pl_view::editor_text_rect(source),
+                app.state.settings.values.word_wrap,
+                &mut measurer,
+            );
+            let byte = app
+                .state
+                .byte_from_line_col(app.state.cursor_line, app.state.cursor_col)
+                - app.state.byte_from_line_col(app.state.cursor_line, 0);
+            let visual = pl_view::source_editor::cursor_visual_index(
+                &layout.visuals,
+                app.state.cursor_line,
+                byte,
+            );
+            let y = source.y
+                + pl_theme::SOURCE_TOP_PADDING
+                + visual as i32 * pl_theme::SOURCE_LINE_HEIGHT
+                - app.state.doc_scroll_y;
+            assert!(
+                (source.y..source.bottom()).contains(&y),
+                "source caret left the pane at y={y}, scroll={}",
+                app.state.doc_scroll_y
+            );
+        }
+        assert!(app.state.doc_scroll_y > 0);
+    }
+
+    #[test]
+    fn repeated_enter_keeps_wysiwyg_caret_visible() {
+        let mut app = test_app();
+        app.state.resize(1112, 647);
+        app.state.lines = vec!["start".to_owned()];
+        app.state.doc_revision += 1;
+        app.state.set_mode(ViewMode::Wysiwyg);
+        let mut focus = FocusState::default();
+        focus.focus(ids::WYSIWYG_PANE);
+        let mut measurer = rr_shell::ApproxMeasurer;
+        let (_, pane) = pl_view::panes(&app.state);
+
+        for _ in 0..60 {
+            app.event(
+                Event::KeyDown {
+                    key: "Enter".to_owned(),
+                    text: None,
+                },
+                &mut focus,
+                None,
+                &mut measurer,
+            );
+            let source = app.state.source_text();
+            let layout = app.layout_cache.get_or_layout_with_images_and_details(
+                app.state.active_doc_index,
+                app.state.doc_revision,
+                &source,
+                pl_view::editor_text_rect(pane),
+                &app.cache,
+                &mut measurer,
+                &[],
+                app.state.settings.values.show_remote_images,
+                &app.state.collapsed_details,
+                app.state.details_revision,
+            );
+            let point = pl_view::wysiwyg::offset_to_point(&layout, app.state.wysiwyg_cursor)
+                .expect("caret point");
+            let y = point.baseline - app.state.wysiwyg_scroll_y;
+            assert!(
+                (pane.y..pane.bottom()).contains(&y),
+                "wysiwyg caret left the pane at y={y}, scroll={}",
+                app.state.wysiwyg_scroll_y
+            );
+        }
+        assert!(app.state.wysiwyg_scroll_y > 0);
     }
 
     #[test]
