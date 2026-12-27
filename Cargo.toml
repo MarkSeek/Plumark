@@ -59,7 +59,7 @@ resvg = "0.45.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # unicode-linebreak = "0.1"
 ureq = "3"
-# ropey = "1.6"
+ropey = "1.6"
 pulldown-cmark = "0.12"
 limn-hl = { version = "0.9", default-features = false, features = ["all-langs", "detect"] }
 # fluent-bundle = "0.15"

@@ -211,7 +211,7 @@ pub fn draw_document(
     let source = state.source_text();
     let text_rect = crate::editor_text_rect(rect);
     let layout = layout_cache.get_or_layout_with_images_and_details(
-        state.active_doc_index,
+        state.active_doc_key,
         state.active_editor.doc_revision,
         &source,
         text_rect,
@@ -329,7 +329,7 @@ pub fn content_height(
     let source = state.source_text();
     layout_cache
         .get_or_layout_with_images_and_details(
-            state.active_doc_index,
+            state.active_doc_key,
             state.active_editor.doc_revision,
             &source,
             rect,
@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn task_checkbox_registers_hit_region() {
         let mut state = AppState::default();
-        state.active_editor.lines = vec!["- [ ] task".to_owned()];
+        state.active_editor.lines = vec!["- [ ] task".to_owned()].into();
         state.active_editor.doc_revision += 1;
         let rect = RectI::new(0, 0, 600, 400);
         let cache = MarkdownCache::new();
@@ -379,7 +379,7 @@ mod tests {
     fn code_block_controls_register_hits_only_when_hovered() {
         let source = "```rust\nfn main() {}\n```\n";
         let mut state = AppState::default();
-        state.active_editor.lines = source.lines().map(str::to_owned).collect();
+        state.active_editor.lines = source.lines().map(str::to_owned).collect::<Vec<_>>().into();
         state.active_editor.doc_revision += 1;
         let rect = RectI::new(0, 0, 600, 400);
         let cache = MarkdownCache::new();
@@ -434,7 +434,7 @@ mod tests {
             "</details>\n",
         );
         let mut state = AppState::default();
-        state.active_editor.lines = source.lines().map(str::to_owned).collect();
+        state.active_editor.lines = source.lines().map(str::to_owned).collect::<Vec<_>>().into();
         state.active_editor.doc_revision += 1;
         let rect = RectI::new(0, 0, 600, 400);
         let cache = MarkdownCache::new();
@@ -463,7 +463,7 @@ mod tests {
     #[test]
     fn star_task_checkbox_registers_hit_region() {
         let mut state = AppState::default();
-        state.active_editor.lines = vec!["* [ ] task".to_owned()];
+        state.active_editor.lines = vec!["* [ ] task".to_owned()].into();
         state.active_editor.doc_revision += 1;
         let rect = RectI::new(0, 0, 600, 400);
         let cache = MarkdownCache::new();
@@ -492,7 +492,7 @@ mod tests {
     fn footnote_references_and_labels_register_jump_hits() {
         let source = "A footnote[^1].\n\n[^1]: Footnote body.\n";
         let mut state = AppState::default();
-        state.active_editor.lines = source.lines().map(str::to_owned).collect();
+        state.active_editor.lines = source.lines().map(str::to_owned).collect::<Vec<_>>().into();
         state.active_editor.doc_revision += 1;
         let rect = RectI::new(0, 0, 600, 400);
         let cache = MarkdownCache::new();
@@ -526,7 +526,7 @@ mod tests {
     fn block_handle_centers_on_first_line_text() {
         let source = "Bold, *italic*, and `code`.\nSecond line.\n";
         let mut state = AppState::default();
-        state.active_editor.lines = source.lines().map(str::to_owned).collect();
+        state.active_editor.lines = source.lines().map(str::to_owned).collect::<Vec<_>>().into();
         state.active_editor.doc_revision += 1;
         state.pointer = (10, 40);
         let rect = RectI::new(0, 0, 600, 400);
@@ -535,7 +535,7 @@ mod tests {
         let mut measurer = rr_text::ApproxMeasurer;
         let text_rect = crate::editor_text_rect(rect);
         let layout = layout_cache.get_or_layout_with_images_and_details(
-            state.active_doc_index,
+            state.active_doc_key,
             state.active_editor.doc_revision,
             &source,
             text_rect,
@@ -606,7 +606,7 @@ mod tests {
     fn block_handle_follows_heading_font_size() {
         let source = "# Heading\n\nBody\n";
         let mut state = AppState::default();
-        state.active_editor.lines = source.lines().map(str::to_owned).collect();
+        state.active_editor.lines = source.lines().map(str::to_owned).collect::<Vec<_>>().into();
         state.active_editor.doc_revision += 1;
         state.pointer = (10, 40);
         let rect = RectI::new(0, 0, 600, 400);
@@ -615,7 +615,7 @@ mod tests {
         let mut measurer = rr_text::ApproxMeasurer;
         let text_rect = crate::editor_text_rect(rect);
         let layout = layout_cache.get_or_layout_with_images_and_details(
-            state.active_doc_index,
+            state.active_doc_key,
             state.active_editor.doc_revision,
             &source,
             text_rect,
@@ -676,7 +676,7 @@ mod tests {
     fn block_handle_stays_inside_visible_editor_pane() {
         let source = "# Heading\n\nBody paragraph\n";
         let mut state = AppState::default();
-        state.active_editor.lines = source.lines().map(str::to_owned).collect();
+        state.active_editor.lines = source.lines().map(str::to_owned).collect::<Vec<_>>().into();
         state.active_editor.doc_revision += 1;
         let pane = RectI::new(0, pl_theme::TAB_BAR_HEIGHT, 600, 400);
         let cache = MarkdownCache::new();
@@ -684,7 +684,7 @@ mod tests {
         let mut measurer = rr_text::ApproxMeasurer;
         let text_rect = crate::editor_text_rect(pane);
         let layout = layout_cache.get_or_layout_with_images_and_details(
-            state.active_doc_index,
+            state.active_doc_key,
             state.active_editor.doc_revision,
             &source,
             text_rect,

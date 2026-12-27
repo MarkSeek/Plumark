@@ -543,7 +543,7 @@ mod tests {
         state.search.set_query("note");
         state.search.hits.push(SearchResult {
             hit: pl_core::SearchHit {
-                doc_index: 0,
+                doc_id: Some(pl_core::DocId(0)),
                 kind: SearchHitKind::Content,
                 byte_start: 2,
                 byte_end: 6,

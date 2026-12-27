@@ -85,9 +85,8 @@ fn tab_title(state: &AppState, index: usize) -> &str {
     match state.tabs.get(index) {
         Some(TabTarget::Journals) => "Journals",
         Some(TabTarget::Calendar) => "Calendar",
-        Some(TabTarget::Doc(doc_index)) => state
-            .docs
-            .get(*doc_index)
+        Some(TabTarget::Doc(id)) => state
+            .doc_by_id(*id)
             .map(|doc| doc.title.as_str())
             .unwrap_or("Untitled"),
         None => "Untitled",
@@ -655,7 +654,7 @@ mod tests {
         let mut state = state_with_mock_docs();
         let docs_len = state.docs.len();
         state.tabs = (0..12)
-            .map(|index| TabTarget::Doc(index % docs_len))
+            .map(|index| TabTarget::Doc(pl_core::DocId((index % docs_len) as u64)))
             .collect();
         state.active_tab = 9;
 
@@ -674,7 +673,9 @@ mod tests {
         for doc in &mut state.docs {
             doc.title = "Long document title".to_owned();
         }
-        state.tabs = (0..5).map(TabTarget::Doc).collect();
+        state.tabs = (0..5)
+            .map(|index| TabTarget::Doc(pl_core::DocId(index)))
+            .collect();
 
         let tab_start_x = 9;
         let tabs_limit = 436;
@@ -844,7 +845,9 @@ mod tests {
     #[test]
     fn tab_context_menu_actions_follow_target_tab() {
         let mut state = state_with_mock_docs();
-        state.tabs = (0..3).map(TabTarget::Doc).collect();
+        state.tabs = (0..3)
+            .map(|index| TabTarget::Doc(pl_core::DocId(index)))
+            .collect();
         state.docs[1].path = Some(std::path::PathBuf::from("vault/note.md"));
         assert!(state.open_tab_context_menu((10, 20), 1));
 

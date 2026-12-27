@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use super::AppState;
+use super::{AppState, DocId};
 use rr_core::text::TextInput;
 
 /// Source of a hit: document body or file name.
@@ -21,8 +21,8 @@ pub enum SearchHitKind {
 /// A full-text search hit; byte offsets use the same coordinate system as `TextSelection`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchHit {
-    /// Index of the matched document in `AppState::docs`.
-    pub doc_index: usize,
+    /// Stable ID of the matched in-memory document; `None` for unopened disk files.
+    pub doc_id: Option<DocId>,
     /// Hit source, determining whether byte offsets refer to the body or the file name.
     pub kind: SearchHitKind,
     /// Start of the hit range (original-text byte offset).
@@ -50,8 +50,8 @@ pub struct SearchSnippet {
 /// keeping the whole vault in memory.
 ///
 /// `path` is relative to the vault root (empty for in-memory demo documents), and
-/// `title` is the file name. `hit.doc_index` is only meaningful when it refers to a
-/// document already present in `AppState::docs`; unopened disk files use `usize::MAX`.
+/// `title` is the file name. `hit.doc_id` is `Some` only for documents already
+/// present in `AppState::docs`; unopened disk files use `None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchResult {
     pub hit: SearchHit,

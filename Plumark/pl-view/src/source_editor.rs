@@ -277,7 +277,7 @@ pub fn source_content_height(
 ) -> i32 {
     cache
         .get_or_layout(
-            state.active_doc_index,
+            state.active_doc_key,
             state.active_editor.doc_revision,
             &state.active_editor.lines,
             crate::editor_text_rect(rect),
@@ -310,7 +310,7 @@ pub fn ensure_source_cursor_visible(
     }
     let text_rect = crate::editor_text_rect(source);
     let layout = cache.get_or_layout(
-        state.active_doc_index,
+        state.active_doc_key,
         state.active_editor.doc_revision,
         &state.active_editor.lines,
         text_rect,
@@ -354,7 +354,7 @@ pub fn draw_source(
     let content_top = rect.y + pl_theme::SOURCE_TOP_PADDING;
     let text_rect = crate::editor_text_rect(rect);
     let layout = cache.get_or_layout(
-        state.active_doc_index,
+        state.active_doc_key,
         state.active_editor.doc_revision,
         &state.active_editor.lines,
         text_rect,
@@ -380,8 +380,11 @@ pub fn draw_source(
         state.active_editor.cursor_line,
         state.active_editor.cursor_col,
     );
-    let cursor_in_line =
-        cursor_byte.saturating_sub(state.byte_from_line_col(state.active_editor.cursor_line, 0));
+    let cursor_in_line = cursor_byte.saturating_sub(
+        state
+            .active_editor
+            .line_start_byte(state.active_editor.cursor_line),
+    );
     let cursor_visual =
         cursor_visual_index(&visuals, state.active_editor.cursor_line, cursor_in_line);
 
@@ -391,7 +394,7 @@ pub fn draw_source(
             content_top + visual_index as i32 * line_height - state.active_editor.doc_scroll_y;
         let line = &state.active_editor.lines[visual.line];
         let segment = &line[visual.start..visual.end];
-        let line_offset = state.byte_from_line_col(visual.line, 0);
+        let line_offset = state.active_editor.line_start_byte(visual.line);
         let style = line_style(line);
 
         if visual.start == 0 && state.settings.values.show_line_numbers {
@@ -686,7 +689,7 @@ mod tests {
     fn selection_rect_uses_line_relative_advances() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.active_editor.lines = vec!["first".to_owned(), "0123456789".to_owned()];
+        state.active_editor.lines = vec!["first".to_owned(), "0123456789".to_owned()].into();
         state.set_mode(pl_core::ViewMode::Source);
         let start = state.byte_from_line_col(1, 2);
         let end = state.byte_from_line_col(1, 5);
@@ -732,7 +735,8 @@ mod tests {
     fn empty_line_selection_draws_visible_rect() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.active_editor.lines = vec!["first".to_owned(), String::new(), "last".to_owned()];
+        state.active_editor.lines =
+            vec!["first".to_owned(), String::new(), "last".to_owned()].into();
         state.set_mode(pl_core::ViewMode::Source);
         let blank = state.byte_from_line_col(1, 0);
         state.select_document_range(blank, blank + 1);
@@ -771,7 +775,7 @@ mod tests {
     fn trailing_empty_line_selection_draws_visible_rect() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.active_editor.lines = vec!["first".to_owned(), String::new()];
+        state.active_editor.lines = vec!["first".to_owned(), String::new()].into();
         state.set_mode(pl_core::ViewMode::Source);
         let blank = state.byte_from_line_col(1, 0);
         state.select_document_range(blank - 1, blank);
@@ -806,7 +810,7 @@ mod tests {
     fn thematic_break_stays_literal_text_in_source() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.active_editor.lines = vec!["---".to_owned()];
+        state.active_editor.lines = vec!["---".to_owned()].into();
         state.set_mode(pl_core::ViewMode::Source);
         let (source, _) = crate::panes(&state);
         let cache = SourceLayoutCache::new();
@@ -834,7 +838,8 @@ mod tests {
             "```rust".to_owned(),
             "fn main() {}".to_owned(),
             "```".to_owned(),
-        ];
+        ]
+        .into();
         state.set_mode(pl_core::ViewMode::Source);
         let (source, _) = crate::panes(&state);
         let cache = SourceLayoutCache::new();

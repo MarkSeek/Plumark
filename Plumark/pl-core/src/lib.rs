@@ -16,12 +16,14 @@ pub mod vault;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use journals::{JournalDate, JournalState};
+use ropey::Rope;
 use vault::{FileNode, TreeRow};
 
 pub(crate) use rr_core::text::{
@@ -50,6 +52,27 @@ fn next_revision_after(min: u64) -> u64 {
 fn next_global_revision() -> u64 {
     next_revision_after(0)
 }
+
+/// Stable identity of a document, independent of its position in `AppState::docs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DocId(pub u64);
+
+impl DocId {
+    /// Allocate a fresh document ID that cannot collide with mock documents or virtual cache keys.
+    pub fn next() -> Self {
+        static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(DOC_ID_ALLOC_BASE);
+        Self(NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// First ID allocated for runtime documents; lower IDs are reserved for mock documents.
+pub const DOC_ID_ALLOC_BASE: u64 = 1_000;
+/// Cache namespace base for Journals virtual pages, independent of `docs.len()`.
+pub const JOURNAL_DOC_KEY_BASE: usize = 100_000_000;
+/// Cache namespace base for chat message Markdown, independent of `docs.len()`.
+pub const CHAT_DOC_KEY_BASE: usize = 200_000_000;
+/// Cache namespace base for virtual tabs that have no underlying document.
+pub const VIRTUAL_DOC_KEY_BASE: usize = 300_000_000;
 
 /// Default maximum number of real files shown and saved in the RECENT list.
 pub const MAX_RECENT_FILES: usize = 7;
@@ -157,7 +180,7 @@ pub struct RelatedTaskItem {
 /// A piece of content related to the current document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelatedItem {
-    pub doc_index: usize,
+    pub doc_id: DocId,
     pub title: String,
     pub excerpt: String,
     pub reason: String,
@@ -171,6 +194,26 @@ pub struct CurrentDocInfo {
     pub outlinks: Vec<String>,
     pub outline: Vec<RelatedOutlineItem>,
     pub tasks: Vec<RelatedTaskItem>,
+}
+
+/// Inputs that affect the Related page's derived backlinks, outline, tasks, and recommendations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DerivedKey {
+    docs_revision: u64,
+    content_revision: u64,
+    details_revision: u64,
+    active_tab: Option<TabTarget>,
+    active_doc_key: usize,
+    journals_revision: u64,
+    calendar_selected: CalendarDate,
+    day: i64,
+}
+
+#[derive(Debug, Clone)]
+struct DerivedCacheEntry {
+    key: DerivedKey,
+    info: CurrentDocInfo,
+    related: Vec<RelatedItem>,
 }
 
 /// Height of a Related group card: equal padding above and below the group heading plus the expanded entry rows; shared by drawing and scroll estimation.
@@ -236,15 +279,169 @@ struct UndoMarker {
     end: usize,
 }
 
-/// Pre-edit state needed for undo/redo.
-#[derive(Debug, Clone)]
-struct EditSnapshot {
-    lines: Vec<String>,
-    bytes: usize,
+/// Caret and selection state attached to one side of an undo/redo step.
+#[derive(Debug, Clone, Copy)]
+struct CursorState {
     cursor_line: usize,
     cursor_col: usize,
     wysiwyg_cursor: usize,
     selection: Option<TextSelection>,
+}
+
+/// Minimal line-range replacement that transforms one document state into another.
+///
+/// Applying a patch replaces `lines[start .. start + from.len()]` with `to`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinePatch {
+    start: usize,
+    from: Vec<String>,
+    to: Vec<String>,
+}
+
+impl LinePatch {
+    /// Compute the smallest contiguous line-range patch between two source strings.
+    #[cfg(test)]
+    fn between(before: &str, after: &str) -> Self {
+        let before_lines: Vec<&str> = before.split('\n').collect();
+        let after_lines: Vec<&str> = after.split('\n').collect();
+        let mut prefix = 0usize;
+        while prefix < before_lines.len()
+            && prefix < after_lines.len()
+            && before_lines[prefix] == after_lines[prefix]
+        {
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        while suffix < before_lines.len() - prefix
+            && suffix < after_lines.len() - prefix
+            && before_lines[before_lines.len() - 1 - suffix]
+                == after_lines[after_lines.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let before_end = before_lines.len() - suffix;
+        let after_end = after_lines.len() - suffix;
+        Self {
+            start: prefix,
+            from: before_lines[prefix..before_end]
+                .iter()
+                .map(|line| (*line).to_owned())
+                .collect(),
+            to: after_lines[prefix..after_end]
+                .iter()
+                .map(|line| (*line).to_owned())
+                .collect(),
+        }
+    }
+
+    /// Compute the smallest line-range patch for a byte-range edit without scanning unrelated lines.
+    fn for_rope_edit(rope: &Rope, start: usize, end: usize, replacement: &str) -> Self {
+        if start == end && replacement.is_empty() {
+            return Self {
+                start: rope.len_lines(),
+                from: Vec::new(),
+                to: Vec::new(),
+            };
+        }
+        let start_line = rope.byte_to_line(start);
+        let end_line = rope.byte_to_line(end);
+        let from: Vec<String> = (start_line..=end_line)
+            .map(|line| {
+                let text = rope.line(line).to_string();
+                text.strip_suffix('\n').unwrap_or(&text).to_owned()
+            })
+            .collect();
+        let line_start = rope.line_to_byte(start_line);
+        let next_line = rope.line_to_byte(end_line + 1);
+        let mut combined = String::new();
+        combined.push_str(&rope.byte_slice(line_start..start).to_string());
+        combined.push_str(replacement);
+        combined.push_str(&rope.byte_slice(end..next_line).to_string());
+        if end_line + 1 < rope.len_lines() {
+            if let Some(stripped) = combined.strip_suffix('\n') {
+                combined.truncate(stripped.len());
+            }
+        }
+        let mut to = split_lines(&combined);
+        let mut prefix = 0usize;
+        while prefix < from.len() && prefix < to.len() && from[prefix] == to[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0usize;
+        while suffix < from.len() - prefix
+            && suffix < to.len() - prefix
+            && from[from.len() - 1 - suffix] == to[to.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let from = from[prefix..from.len() - suffix].to_vec();
+        to.drain(..prefix);
+        to.truncate(to.len() - suffix);
+        Self {
+            start: start_line + prefix,
+            from,
+            to,
+        }
+    }
+
+    fn invert(&self) -> Self {
+        Self {
+            start: self.start,
+            from: self.to.clone(),
+            to: self.from.clone(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.from
+            .iter()
+            .chain(self.to.iter())
+            .map(|line| line.len() + 1)
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn apply(&self, lines: &mut Vec<String>) {
+        lines.splice(
+            self.start..self.start + self.from.len(),
+            self.to.iter().cloned(),
+        );
+    }
+
+    /// Absorb a forward patch `next` that changes this reverse patch's `from` range,
+    /// keeping the restored `to` range intact. Returns false when ranges do not nest.
+    fn absorb_forward(&mut self, next: &LinePatch) -> bool {
+        let source_end = self.start + self.from.len();
+        if next.start < self.start || next.start + next.from.len() > source_end {
+            return false;
+        }
+        let prefix = next.start - self.start;
+        let suffix = source_end - (next.start + next.from.len());
+        let mut from = Vec::with_capacity(self.from.len() - next.from.len() + next.to.len());
+        from.extend_from_slice(&self.from[..prefix]);
+        from.extend_from_slice(&next.to);
+        from.extend_from_slice(&self.from[self.from.len() - suffix..]);
+        self.from = from;
+        true
+    }
+}
+
+/// One undo/redo step: the patch to apply and the caret state of the resulting document.
+#[derive(Debug, Clone)]
+struct EditRecord {
+    patch: LinePatch,
+    state: CursorState,
+    bytes: usize,
+}
+
+impl EditRecord {
+    fn inverted(&self, state: CursorState) -> Self {
+        Self {
+            patch: self.patch.invert(),
+            state,
+            bytes: self.bytes,
+        }
+    }
 }
 
 /// Which editing surface produced the most recent undoable change.
@@ -306,7 +503,7 @@ pub const TREE_ROW_HEIGHT: i32 = 28;
 /// Target of a tab: an ordinary document, or the Journals or Calendar virtual page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TabTarget {
-    Doc(usize),
+    Doc(DocId),
     Journals,
     Calendar,
 }
@@ -539,13 +736,108 @@ struct ScrollDrag {
     travel: i32,
 }
 
+/// Line storage backed by a `Rope`, with derived contiguous source and line-vector views.
+///
+/// `rope` is authoritative for byte/line/char conversions and incremental edits;
+/// assigning a `Vec<String>` rebuilds the derived views so line-oriented callers stay consistent.
+#[derive(Debug, Clone)]
+pub struct EditorLines {
+    rope: Rope,
+    lines: Vec<String>,
+    source: String,
+}
+
+impl EditorLines {
+    fn new(lines: Vec<String>) -> Self {
+        let mut value = Self {
+            rope: Rope::new(),
+            lines,
+            source: String::new(),
+        };
+        value.refresh();
+        value
+    }
+
+    /// Rebuild the rope and joined source after `lines` changed in place.
+    fn refresh(&mut self) {
+        self.source = self.lines.join("\n");
+        self.rope = Rope::from_str(&self.source);
+    }
+
+    fn source(&self) -> &str {
+        &self.source
+    }
+
+    fn rope(&self) -> &Rope {
+        &self.rope
+    }
+
+    /// Byte offset of the end of a line's content, excluding its trailing newline.
+    fn line_content_end(&self, line: usize) -> usize {
+        let start = self.rope.line_to_byte(line);
+        let end = self.rope.line_to_byte(line + 1);
+        if end > start && self.rope.byte(end - 1) == b'\n' {
+            end - 1
+        } else {
+            end
+        }
+    }
+
+    /// Replace a byte range in the rope and refresh the derived contiguous views.
+    fn replace_range(&mut self, start: usize, end: usize, replacement: &str) {
+        let start_char = self.rope.byte_to_char(start);
+        let end_char = self.rope.byte_to_char(end);
+        self.rope.remove(start_char..end_char);
+        self.rope.insert(start_char, replacement);
+        self.source.replace_range(start..end, replacement);
+        self.lines = split_lines(&self.source);
+    }
+}
+
+impl From<Vec<String>> for EditorLines {
+    fn from(lines: Vec<String>) -> Self {
+        Self::new(lines)
+    }
+}
+
+impl From<EditorLines> for Vec<String> {
+    fn from(value: EditorLines) -> Self {
+        value.lines
+    }
+}
+
+impl<T: AsRef<str>> PartialEq<Vec<T>> for EditorLines {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        self.lines.len() == other.len()
+            && self
+                .lines
+                .iter()
+                .zip(other.iter())
+                .all(|(line, expected)| line == expected.as_ref())
+    }
+}
+
+impl std::ops::Deref for EditorLines {
+    type Target = Vec<String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.lines
+    }
+}
+
+impl std::ops::DerefMut for EditorLines {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.lines
+    }
+}
+
 /// Per-open-file editor state: source lines, caret, selection, scroll, IME preedit, folds, and undo history.
 ///
 /// Every tab owns one `Editor`; switching tabs swaps the active editor rather than resetting state.
 #[derive(Debug, Clone)]
 pub struct Editor {
     /// Document source stored as lines, the single source of truth shared by all three modes.
-    pub lines: Vec<String>,
+    pub lines: EditorLines,
     /// Version incremented when source content changes, used to invalidate the Markdown parse cache.
     pub doc_revision: u64,
     /// Count of actual source content changes, incremented only on edits and undo/redo; debounced autosave restarts its timer from this.
@@ -568,8 +860,8 @@ pub struct Editor {
     pub collapsed_details: HashSet<usize>,
     /// Version incremented when fold state changes, used to invalidate the WYSIWYG layout cache.
     pub details_revision: u64,
-    undo_stack: Vec<EditSnapshot>,
-    redo_stack: Vec<EditSnapshot>,
+    undo_stack: VecDeque<EditRecord>,
+    redo_stack: VecDeque<EditRecord>,
     undo_bytes: usize,
     redo_bytes: usize,
     last_edit: Option<UndoMarker>,
@@ -585,7 +877,7 @@ impl Editor {
 
     /// Create an editor initialized at the start of `source`; `revision` must be globally unique.
     pub fn from_source(source: &str, revision: u64) -> Self {
-        let lines = split_lines(source);
+        let lines = EditorLines::from(split_lines(source));
         Self {
             lines,
             doc_revision: revision,
@@ -602,8 +894,8 @@ impl Editor {
             wysiwyg_scroll_y: 0,
             collapsed_details: HashSet::new(),
             details_revision: 0,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
             undo_bytes: 0,
             redo_bytes: 0,
             last_edit: None,
@@ -669,55 +961,52 @@ impl Editor {
 
     /// Full Markdown source of the current document.
     pub fn source_text(&self) -> String {
-        self.lines.join("\n")
+        self.lines.source().to_owned()
+    }
+
+    /// Borrowed view of the cached Markdown source.
+    pub fn source_str(&self) -> &str {
+        self.lines.source()
     }
 
     /// Line and character column corresponding to a source byte offset.
     pub fn line_col_from_byte(&self, offset: usize) -> (usize, usize) {
-        let source = self.source_text();
-        let offset = offset.min(source.len());
-        let mut line = 0usize;
-        let mut line_start = 0usize;
-        for (index, byte) in source.bytes().enumerate() {
-            if index >= offset {
-                break;
-            }
-            if byte == b'\n' {
-                line += 1;
-                line_start = index + 1;
-            }
-        }
-        let col = source[line_start..offset].chars().count();
+        let offset = clamp_char_boundary(self.source_str(), offset);
+        let rope = self.lines.rope();
+        let line = rope.byte_to_line(offset);
+        let line_start = rope.line_to_byte(line);
+        let col = rope
+            .byte_to_char(offset)
+            .saturating_sub(rope.byte_to_char(line_start));
         (line, col)
     }
 
     /// Source byte offset corresponding to a line and character column.
     pub fn byte_from_line_col(&self, line: usize, col: usize) -> usize {
-        let source = self.source_text();
-        let mut starts = vec![0usize];
-        for (index, byte) in source.bytes().enumerate() {
-            if byte == b'\n' {
-                starts.push(index + 1);
-            }
-        }
-        let line = line.min(starts.len() - 1);
-        let line_start = starts[line];
-        let line_end = starts
-            .get(line + 1)
-            .map(|next| next.saturating_sub(1))
-            .unwrap_or(source.len());
-        let mut offset = line_start;
-        for (index, character) in source[line_start..line_end].char_indices().take(col) {
-            offset = line_start + index + character.len_utf8();
-        }
-        offset.min(line_end)
+        let rope = self.lines.rope();
+        let line = line.min(rope.len_lines().saturating_sub(1));
+        let line_start = rope.line_to_byte(line);
+        let line_end = self.lines.line_content_end(line);
+        let line_start_char = rope.byte_to_char(line_start);
+        let line_chars = rope.byte_to_char(line_end).saturating_sub(line_start_char);
+        rope.char_to_byte(line_start_char.saturating_add(col.min(line_chars)))
+    }
+
+    /// Starting byte offset of the given source line in the cached source.
+    pub fn line_start_byte(&self, line: usize) -> usize {
+        let rope = self.lines.rope();
+        rope.line_to_byte(line.min(rope.len_lines().saturating_sub(1)))
     }
 
     pub fn line_char_len(&self, line: usize) -> usize {
-        self.lines
-            .get(line)
-            .map(|value| value.chars().count())
-            .unwrap_or(0)
+        let rope = self.lines.rope();
+        if line >= rope.len_lines() {
+            return 0;
+        }
+        let start = rope.line_to_byte(line);
+        let end = self.lines.line_content_end(line);
+        rope.byte_to_char(end)
+            .saturating_sub(rope.byte_to_char(start))
     }
 
     /// Document-wide byte offset corresponding to the current source caret.
@@ -761,8 +1050,7 @@ impl Editor {
 
     /// Place the document caret at a byte offset, using `extend` to decide whether to keep the selection anchor.
     pub fn set_document_cursor(&mut self, offset: usize, extend: bool) {
-        let source = self.source_text();
-        let offset = clamp_char_boundary(&source, offset);
+        let offset = clamp_char_boundary(self.source_str(), offset);
         if extend {
             let anchor = self
                 .selection
@@ -780,9 +1068,9 @@ impl Editor {
 
     /// Directly select a byte range in the document.
     pub fn select_document_range(&mut self, start: usize, end: usize) {
-        let source = self.source_text();
-        let start = clamp_char_boundary(&source, start);
-        let end = clamp_char_boundary(&source, end.max(start));
+        let source = self.source_str();
+        let start = clamp_char_boundary(source, start);
+        let end = clamp_char_boundary(source, end.max(start));
         self.selection = Some(TextSelection {
             anchor: start,
             head: end,
@@ -814,8 +1102,7 @@ impl Editor {
     }
 
     fn sync_cursor_from_offset(&mut self, offset: usize) {
-        let source = self.source_text();
-        let offset = clamp_char_boundary(&source, offset);
+        let offset = clamp_char_boundary(self.source_str(), offset);
         let (line, col) = self.line_col_from_byte(offset);
         self.wysiwyg_cursor = offset;
         self.cursor_line = line;
@@ -833,9 +1120,8 @@ impl Editor {
 
     /// Replace a byte range in the document and place the caret after the inserted text.
     fn replace_document_range(&mut self, start: usize, end: usize, replacement: &str) {
-        let source = self.source_text();
-        let start = clamp_char_boundary(&source, start);
-        let end = clamp_char_boundary(&source, end.max(start));
+        let start = clamp_char_boundary(self.source_str(), start);
+        let end = clamp_char_boundary(self.source_str(), end.max(start));
         let after = start + replacement.len();
         let before = self.document_offset();
         let kind = if replacement.is_empty() {
@@ -845,10 +1131,12 @@ impl Editor {
         } else {
             UndoKind::Other
         };
-        self.record_edit(kind, before, after);
-        let mut next = source;
-        next.replace_range(start..end, replacement);
-        self.apply_source(next);
+        let forward = LinePatch::for_rope_edit(self.lines.rope(), start, end, replacement);
+        let (coalesce, before_state) = self.begin_edit(kind, before, after);
+        self.finish_edit(coalesce, forward, before_state);
+        self.lines.replace_range(start, end, replacement);
+        self.bump_revision();
+        self.content_revision = self.content_revision.wrapping_add(1);
         self.selection = None;
         self.sync_cursor_from_offset(after);
     }
@@ -929,23 +1217,33 @@ impl Editor {
 
     /// Delete a source byte range and return the byte offset after deletion.
     pub fn delete_range(&mut self, start: usize, end: usize) -> usize {
-        let mut source = self.source_text();
-        let start = clamp_char_boundary(&source, start);
-        let end = clamp_char_boundary(&source, end.max(start));
+        let start = clamp_char_boundary(self.source_str(), start);
+        let end = clamp_char_boundary(self.source_str(), end.max(start));
         if start == end {
             return start;
         }
         let before = self.document_offset();
-        self.record_edit(UndoKind::Delete, before, start);
-        source.replace_range(start..end, "");
-        self.apply_source(source);
+        let forward = LinePatch::for_rope_edit(self.lines.rope(), start, end, "");
+        let (coalesce, before_state) = self.begin_edit(UndoKind::Delete, before, start);
+        self.finish_edit(coalesce, forward, before_state);
+        self.lines.replace_range(start, end, "");
+        self.bump_revision();
+        self.content_revision = self.content_revision.wrapping_add(1);
         self.selection = None;
         self.sync_cursor_from_offset(start);
         start
     }
 
-    fn apply_source(&mut self, source: String) {
-        self.lines = split_lines(&source);
+    /// Apply a line patch to the rope-backed line storage without rebuilding the whole document.
+    fn apply_patch(&mut self, patch: &LinePatch) {
+        let rope = self.lines.rope();
+        let start = rope.line_to_byte(patch.start);
+        let end = rope.line_to_byte(patch.start + patch.from.len());
+        let mut replacement = patch.to.join("\n");
+        if patch.start + patch.from.len() < rope.len_lines() {
+            replacement.push('\n');
+        }
+        self.lines.replace_range(start, end, &replacement);
         self.bump_revision();
         self.content_revision = self.content_revision.wrapping_add(1);
     }
@@ -1081,73 +1379,134 @@ impl Editor {
 
     /// Undo the most recent document edit; return false when there is nothing to undo.
     pub fn undo(&mut self) -> bool {
-        let Some(snapshot) = self.undo_stack.pop() else {
+        let Some(record) = self.undo_stack.pop_back() else {
             return false;
         };
-        self.undo_bytes = self.undo_bytes.saturating_sub(snapshot.bytes);
-        let current = self.edit_snapshot();
-        self.push_redo(current);
-        self.restore_snapshot(snapshot);
+        self.undo_bytes = self.undo_bytes.saturating_sub(record.bytes);
+        let current = self.cursor_state();
+        self.push_redo(record.inverted(current));
+        self.apply_record(record);
         true
     }
 
     /// Redo the most recent document undo; return false when there is nothing to redo.
     pub fn redo(&mut self) -> bool {
-        let Some(snapshot) = self.redo_stack.pop() else {
+        let Some(record) = self.redo_stack.pop_back() else {
             return false;
         };
-        self.redo_bytes = self.redo_bytes.saturating_sub(snapshot.bytes);
-        let current = self.edit_snapshot();
-        self.push_undo(current);
-        self.restore_snapshot(snapshot);
+        self.redo_bytes = self.redo_bytes.saturating_sub(record.bytes);
+        let current = self.cursor_state();
+        self.push_undo(record.inverted(current));
+        self.apply_record(record);
         true
     }
 
-    /// Record a snapshot before editing; consecutive inputs of the same kind that are contiguous are merged into one undo step.
-    fn record_edit(&mut self, kind: UndoKind, before: usize, after: usize) {
+    fn cursor_state(&self) -> CursorState {
+        CursorState {
+            cursor_line: self.cursor_line,
+            cursor_col: self.cursor_col,
+            wysiwyg_cursor: self.wysiwyg_cursor,
+            selection: self.selection,
+        }
+    }
+
+    /// Decide whether the upcoming edit merges into the top undo record and capture the pre-edit caret.
+    fn begin_edit(&mut self, kind: UndoKind, before: usize, after: usize) -> (bool, CursorState) {
         let marker = UndoMarker { kind, end: after };
         let coalesce = self
             .last_edit
             .is_some_and(|last| last.kind == kind && last.end == before);
-        if !coalesce {
-            let snapshot = self.edit_snapshot();
-            self.push_undo(snapshot);
-            self.clear_redo();
-        }
         self.last_edit = Some(marker);
+        (coalesce, self.cursor_state())
     }
 
-    fn push_undo(&mut self, snapshot: EditSnapshot) {
-        self.undo_bytes += snapshot.bytes;
-        self.undo_stack.push(snapshot);
+    /// Record the line-level difference of a completed edit as one undo step.
+    fn finish_edit(&mut self, coalesce: bool, forward: LinePatch, before_state: CursorState) {
+        if coalesce {
+            if let Some(top) = self.undo_stack.back_mut() {
+                if top.patch.absorb_forward(&forward) {
+                    self.undo_bytes = self.undo_bytes.saturating_sub(top.bytes);
+                    top.bytes = top.patch.bytes();
+                    self.undo_bytes += top.bytes;
+                    self.clear_redo();
+                    self.enforce_undo_budget();
+                    return;
+                }
+            }
+        }
+        let bytes = forward.bytes();
+        let record = EditRecord {
+            patch: forward.invert(),
+            state: before_state,
+            bytes,
+        };
+        self.push_undo(record);
+        self.clear_redo();
+    }
+
+    fn apply_record(&mut self, record: EditRecord) {
+        self.apply_patch(&record.patch);
+        self.cursor_line = record.state.cursor_line;
+        self.cursor_col = record.state.cursor_col;
+        self.wysiwyg_cursor = record.state.wysiwyg_cursor;
+        self.selection = record.state.selection;
+        self.last_edit = None;
+    }
+
+    fn enforce_undo_budget(&mut self) {
         while self.undo_bytes > UNDO_MEMORY_BUDGET && self.undo_stack.len() > 1 {
-            let dropped = self.undo_stack.remove(0);
-            self.undo_bytes = self.undo_bytes.saturating_sub(dropped.bytes);
+            let dropped = self.undo_stack.pop_front();
+            if let Some(dropped) = dropped {
+                self.undo_bytes = self.undo_bytes.saturating_sub(dropped.bytes);
+            }
+        }
+        while self.redo_bytes > UNDO_MEMORY_BUDGET && self.redo_stack.len() > 1 {
+            let dropped = self.redo_stack.pop_front();
+            if let Some(dropped) = dropped {
+                self.redo_bytes = self.redo_bytes.saturating_sub(dropped.bytes);
+            }
         }
     }
 
-    fn push_redo(&mut self, snapshot: EditSnapshot) {
-        self.redo_bytes += snapshot.bytes;
-        self.redo_stack.push(snapshot);
+    fn push_undo(&mut self, record: EditRecord) {
+        self.undo_bytes += record.bytes;
+        self.undo_stack.push_back(record);
+        while self.undo_bytes > UNDO_MEMORY_BUDGET && self.undo_stack.len() > 1 {
+            let dropped = self.undo_stack.pop_front();
+            if let Some(dropped) = dropped {
+                self.undo_bytes = self.undo_bytes.saturating_sub(dropped.bytes);
+            }
+        }
+    }
+
+    fn push_redo(&mut self, record: EditRecord) {
+        self.redo_bytes += record.bytes;
+        self.redo_stack.push_back(record);
         while self.redo_bytes > UNDO_MEMORY_BUDGET && self.redo_stack.len() > 1 {
-            let dropped = self.redo_stack.remove(0);
-            self.redo_bytes = self.redo_bytes.saturating_sub(dropped.bytes);
+            let dropped = self.redo_stack.pop_front();
+            if let Some(dropped) = dropped {
+                self.redo_bytes = self.redo_bytes.saturating_sub(dropped.bytes);
+            }
         }
     }
 
     /// Drop the oldest undo snapshots until this editor's history fits `max_bytes`.
     pub fn trim_undo(&mut self, max_bytes: usize) {
         while self.undo_bytes > max_bytes && self.undo_stack.len() > 1 {
-            let dropped = self.undo_stack.remove(0);
-            self.undo_bytes = self.undo_bytes.saturating_sub(dropped.bytes);
+            let dropped = self.undo_stack.pop_front();
+            if let Some(dropped) = dropped {
+                self.undo_bytes = self.undo_bytes.saturating_sub(dropped.bytes);
+            }
         }
     }
 
     /// Drop the oldest redo snapshots until this editor's history fits `max_bytes`.
     pub fn trim_redo(&mut self, max_bytes: usize) {
         while self.redo_bytes > max_bytes && self.redo_stack.len() > 1 {
-            let dropped = self.redo_stack.remove(0);
-            self.redo_bytes = self.redo_bytes.saturating_sub(dropped.bytes);
+            let dropped = self.redo_stack.pop_front();
+            if let Some(dropped) = dropped {
+                self.redo_bytes = self.redo_bytes.saturating_sub(dropped.bytes);
+            }
         }
     }
 
@@ -1174,7 +1533,7 @@ impl Editor {
         if self.undo_stack.len() <= 1 {
             return None;
         }
-        let dropped = self.undo_stack.remove(0);
+        let dropped = self.undo_stack.pop_front()?;
         self.undo_bytes = self.undo_bytes.saturating_sub(dropped.bytes);
         Some(dropped.bytes)
     }
@@ -1184,7 +1543,7 @@ impl Editor {
         if self.redo_stack.len() <= 1 {
             return None;
         }
-        let dropped = self.redo_stack.remove(0);
+        let dropped = self.redo_stack.pop_front()?;
         self.redo_bytes = self.redo_bytes.saturating_sub(dropped.bytes);
         Some(dropped.bytes)
     }
@@ -1204,29 +1563,6 @@ impl Editor {
     fn clear_redo(&mut self) {
         self.redo_stack.clear();
         self.redo_bytes = 0;
-    }
-
-    fn edit_snapshot(&self) -> EditSnapshot {
-        let bytes = self.lines.iter().map(|line| line.len() + 1).sum::<usize>();
-        EditSnapshot {
-            lines: self.lines.clone(),
-            bytes,
-            cursor_line: self.cursor_line,
-            cursor_col: self.cursor_col,
-            wysiwyg_cursor: self.wysiwyg_cursor,
-            selection: self.selection,
-        }
-    }
-
-    fn restore_snapshot(&mut self, snapshot: EditSnapshot) {
-        self.lines = snapshot.lines;
-        self.bump_revision();
-        self.content_revision = self.content_revision.wrapping_add(1);
-        self.cursor_line = snapshot.cursor_line;
-        self.cursor_col = snapshot.cursor_col;
-        self.wysiwyg_cursor = snapshot.wysiwyg_cursor;
-        self.selection = snapshot.selection;
-        self.last_edit = None;
     }
 }
 
@@ -1286,9 +1622,14 @@ pub struct AppState {
 
     pub mode: ViewMode,
     pub docs: Vec<mock::Doc>,
+    /// Revision bumped whenever `docs` content, paths, or titles change.
+    pub docs_revision: u64,
+    /// Cached Related-panel projections, invalidated by content/docs/view revisions.
+    derived_cache: RefCell<Option<DerivedCacheEntry>>,
     pub tabs: Vec<TabTarget>,
     pub active_tab: usize,
-    pub active_doc_index: usize,
+    /// Stable cache namespace of the active view: `DocId` for documents, dedicated bases for virtual pages.
+    pub active_doc_key: usize,
     /// Data for the Journals virtual page, loaded from disk on demand at first click.
     pub journals: Option<JournalState>,
     /// Date and view state of the Calendar virtual page, which corresponds to no document.
@@ -1389,7 +1730,7 @@ impl AppState {
         // No sample documents or tabs are injected at startup; the editing area stays blank.
         let docs = Vec::new();
         let tabs = Vec::new();
-        let active_doc_index = 0;
+        let active_doc_key = 0;
         let active_editor = Editor::empty(next_global_revision());
         Self {
             viewport_width: viewport_width.max(1),
@@ -1433,9 +1774,11 @@ impl AppState {
             modifiers: KeyModifiers::default(),
             mode: ViewMode::Wysiwyg,
             docs,
+            docs_revision: 0,
+            derived_cache: RefCell::new(None),
             tabs,
             active_tab: 0,
-            active_doc_index,
+            active_doc_key,
             journals: None,
             calendar: CalendarState::now(),
             editors: HashMap::new(),
@@ -1475,6 +1818,11 @@ impl AppState {
     /// Bump the active editor's source revision using the global counter.
     pub fn bump_doc_revision(&mut self) {
         self.active_editor.bump_revision();
+    }
+
+    /// Invalidate derived data that scans `docs` beyond the active editor.
+    fn bump_docs_revision(&mut self) {
+        self.docs_revision = self.docs_revision.wrapping_add(1);
     }
 
     /// Invalidate cached source layouts for the active editor and every stashed tab.
@@ -2146,8 +2494,27 @@ impl AppState {
         self.tree_scroll_y = 0;
     }
 
+    /// Clear every document-derived state before switching to a different vault.
+    pub fn clear_vault_documents(&mut self) {
+        self.docs.clear();
+        self.tabs.clear();
+        self.editors.clear();
+        self.active_editor = Editor::empty(self.next_revision());
+        self.active_editor_target = None;
+        self.active_tab = 0;
+        self.active_doc_key = 0;
+        self.recent_entries.clear();
+        self.recent_revision = self.recent_revision.wrapping_add(1);
+        self.search.hits.clear();
+        self.search.selected = 0;
+        self.journals = None;
+        self.derived_cache = RefCell::new(None);
+        self.bump_docs_revision();
+    }
+
     /// Close the current vault and return to the empty state with no folder open.
     pub fn close_vault(&mut self) {
+        self.clear_vault_documents();
         self.vault_root.clear();
         self.file_tree.clear();
         self.tree_scroll_y = 0;
@@ -2257,35 +2624,36 @@ impl AppState {
     pub fn open_path(&mut self, relative: &Path) {
         let path = self.vault_root.join(relative);
         self.save_current_doc();
-        let doc_index = match self
+        let id = match self
             .docs
             .iter()
-            .position(|doc| doc.path.as_deref() == Some(path.as_path()))
+            .find(|doc| doc.path.as_deref() == Some(path.as_path()))
+            .map(|doc| doc.id)
         {
-            Some(index) => index,
+            Some(id) => id,
             None => {
                 let content = std::fs::read_to_string(&path).unwrap_or_default();
-                let index = self.docs.len();
                 let title = relative
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let id = DocId::next();
                 self.docs.push(mock::Doc {
+                    id,
                     title,
                     content,
                     path: Some(path.clone()),
                 });
-                index
+                self.bump_docs_revision();
+                id
             }
         };
-        self.open_doc(doc_index);
+        self.open_doc(id);
     }
 
     /// Disk path of the current document, used by the file tree to highlight the selected row.
     pub fn active_doc_path(&self) -> Option<&Path> {
-        self.docs
-            .get(self.active_doc_index)
-            .and_then(|doc| doc.path.as_deref())
+        self.active_doc().and_then(|doc| doc.path.as_deref())
     }
 
     /// Reload the current document after the Agent writes to disk; stale in-memory content is never written back.
@@ -2296,11 +2664,14 @@ impl AppState {
         let Ok(content) = std::fs::read_to_string(&path) else {
             return false;
         };
-        let Some(doc) = self.docs.get_mut(self.active_doc_index) else {
+        let Some(id) = self.active_doc_id() else {
             return false;
         };
-        doc.content = content.clone();
-        self.active_editor.lines = split_lines(&content);
+        if let Some(doc) = self.doc_mut_by_id(id) {
+            doc.content = content.clone();
+        }
+        self.bump_docs_revision();
+        self.active_editor.lines = split_lines(&content).into();
         self.bump_doc_revision();
         self.active_editor.cursor_line = self
             .active_editor
@@ -2309,6 +2680,16 @@ impl AppState {
         self.active_editor.cursor_col = self.line_char_len(self.active_editor.cursor_line);
         self.active_editor.wysiwyg_cursor = content.len();
         self.active_editor.selection = None;
+        // Other tabs can hold the same file; refresh their stashed editors to avoid writing stale text back.
+        let target = TabTarget::Doc(id);
+        if let Some(editor) = self.editors.get_mut(&target) {
+            editor.lines = split_lines(&content).into();
+            editor.bump_revision();
+            editor.cursor_line = editor.cursor_line.min(editor.lines.len().saturating_sub(1));
+            editor.cursor_col = editor.line_char_len(editor.cursor_line);
+            editor.wysiwyg_cursor = editor.wysiwyg_cursor.min(content.len());
+            editor.selection = None;
+        }
         true
     }
 
@@ -2329,6 +2710,7 @@ impl AppState {
         let tree = self.file_tree.clone();
         let mut relatives = Vec::new();
         collect_file_paths(&tree, &mut relatives);
+        let mut changed = false;
         for relative in relatives {
             let absolute = root.join(&relative);
             if self
@@ -2346,22 +2728,23 @@ impl AppState {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
             self.docs.push(mock::Doc {
+                id: DocId::next(),
                 title,
                 content,
                 path: Some(absolute),
             });
+            changed = true;
+        }
+        if changed {
+            self.bump_docs_revision();
         }
     }
 
-    /// Return the index in `docs` when the active tab really corresponds to a document.
-    ///
-    /// When no document is open `active_doc_index` is still 0; search uses it to avoid mistaking a vault file just added to
-    /// `docs` for the active document being edited.
-    pub fn searchable_active_doc(&self) -> Option<usize> {
-        match self.active_tab_target() {
-            Some(TabTarget::Doc(index)) if index < self.docs.len() => Some(index),
-            _ => None,
-        }
+    /// Return the stable ID of the active document when its tab really corresponds to a document.
+    pub fn searchable_active_doc(&self) -> Option<DocId> {
+        let id = self.active_doc_id()?;
+        self.doc_by_id(id)?;
+        Some(id)
     }
 
     pub fn expand_tree_dir(&mut self, path: PathBuf) {
@@ -2373,15 +2756,32 @@ impl AppState {
     pub fn update_doc_paths(&mut self, from: &Path, to: Option<&Path>) {
         let doc_from = self.vault_root.join(from);
         let doc_to = to.map(|destination| self.vault_root.join(destination));
-        for doc in &mut self.docs {
-            let Some(path) = doc.path.as_deref() else {
-                continue;
-            };
-            let Some(tail) = path.strip_prefix(&doc_from).ok() else {
-                continue;
-            };
-            match doc_to.as_deref() {
-                Some(destination) => {
+        let mut changed = false;
+        let mut removed = Vec::new();
+        if to.is_none() {
+            let mut kept = Vec::with_capacity(self.docs.len());
+            for doc in self.docs.drain(..) {
+                let matches = doc
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| path.strip_prefix(&doc_from).is_ok());
+                if matches {
+                    removed.push(doc.id);
+                    changed = true;
+                } else {
+                    kept.push(doc);
+                }
+            }
+            self.docs = kept;
+        } else {
+            for doc in &mut self.docs {
+                let Some(path) = doc.path.as_deref() else {
+                    continue;
+                };
+                let Some(tail) = path.strip_prefix(&doc_from).ok() else {
+                    continue;
+                };
+                if let Some(destination) = doc_to.as_deref() {
                     let next = if tail.as_os_str().is_empty() {
                         destination.to_path_buf()
                     } else {
@@ -2391,9 +2791,44 @@ impl AppState {
                         doc.title = name.to_string_lossy().into_owned();
                     }
                     doc.path = Some(next);
+                    changed = true;
                 }
-                None => doc.path = None,
             }
+        }
+        if !removed.is_empty() {
+            let active_removed = matches!(
+                self.active_editor_target,
+                Some(TabTarget::Doc(id)) if removed.contains(&id)
+            );
+            self.tabs.retain(|target| match target {
+                TabTarget::Doc(id) => !removed.contains(id),
+                _ => true,
+            });
+            self.editors.retain(|target, _| match target {
+                TabTarget::Doc(id) => !removed.contains(id),
+                _ => true,
+            });
+            self.search.hits.retain(|result| match result.hit.doc_id {
+                Some(id) => !removed.contains(&id),
+                None => true,
+            });
+            self.search.selected = self.search.selected.min(self.search.hits.len());
+            if active_removed {
+                self.active_editor_target = None;
+                self.active_editor = Editor::empty(self.next_revision());
+            }
+            if self.tabs.is_empty() {
+                self.active_tab = 0;
+                self.active_editor_target = None;
+                self.active_editor = Editor::empty(self.next_revision());
+                self.active_doc_key = 0;
+            } else {
+                self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+                self.activate_tab_position(self.active_tab, false);
+            }
+        }
+        if changed {
+            self.bump_docs_revision();
         }
         let before = self.recent_entries.clone();
         self.recent_entries = self
@@ -2896,12 +3331,14 @@ impl AppState {
 
     /// Hit ranges of the current search in the current document, used by the source and WYSIWYG editors to draw backgrounds.
     pub fn search_matches_in_active_doc(&self) -> Vec<(usize, usize)> {
-        let active = self.searchable_active_doc();
+        let Some(active) = self.searchable_active_doc() else {
+            return Vec::new();
+        };
         self.search
             .hits
             .iter()
             .filter(|result| {
-                Some(result.hit.doc_index) == active && result.hit.kind == SearchHitKind::Content
+                result.hit.doc_id == Some(active) && result.hit.kind == SearchHitKind::Content
             })
             .map(|result| (result.hit.byte_start, result.hit.byte_end))
             .collect()
@@ -2978,19 +3415,44 @@ impl AppState {
     }
 
     pub fn add_doc(&mut self) {
-        let index = self.docs.len();
-        let title = format!("Untitled {}", index + 1);
+        let id = DocId::next();
+        let title = format!("Untitled {}", self.docs.len() + 1);
         self.docs.push(mock::Doc {
+            id,
             title: title.clone(),
             content: format!("# {title}\n\nA new note created in the local demo.\n"),
             path: None,
         });
-        self.open_doc(index);
+        self.bump_docs_revision();
+        self.open_doc(id);
     }
 
     /// Target of the currently active tab; the Journals and Calendar virtual pages correspond to no document.
     pub fn active_tab_target(&self) -> Option<TabTarget> {
         self.tabs.get(self.active_tab).copied()
+    }
+
+    /// Stable ID of the active document tab, if any.
+    pub fn active_doc_id(&self) -> Option<DocId> {
+        match self.active_tab_target() {
+            Some(TabTarget::Doc(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Look up a document by its stable ID.
+    pub fn doc_by_id(&self, id: DocId) -> Option<&mock::Doc> {
+        self.docs.iter().find(|doc| doc.id == id)
+    }
+
+    /// Look up a mutable document by its stable ID.
+    pub fn doc_mut_by_id(&mut self, id: DocId) -> Option<&mut mock::Doc> {
+        self.docs.iter_mut().find(|doc| doc.id == id)
+    }
+
+    /// Document backing the active tab, if any.
+    pub fn active_doc(&self) -> Option<&mock::Doc> {
+        self.active_doc_id().and_then(|id| self.doc_by_id(id))
     }
 
     pub fn is_journals_active(&self) -> bool {
@@ -3115,11 +3577,11 @@ impl AppState {
         }
     }
 
-    pub fn open_doc(&mut self, doc_index: usize) {
-        if doc_index >= self.docs.len() {
+    pub fn open_doc(&mut self, id: DocId) {
+        if self.doc_by_id(id).is_none() {
             return;
         }
-        let target = TabTarget::Doc(doc_index);
+        let target = TabTarget::Doc(id);
         if self.active_editor_target == Some(target) && self.active_tab_target() == Some(target) {
             return;
         }
@@ -3161,9 +3623,8 @@ impl AppState {
             .editors
             .remove(&target)
             .unwrap_or_else(|| match target {
-                TabTarget::Doc(index) => Editor::from_source(
-                    self.docs
-                        .get(index)
+                TabTarget::Doc(id) => Editor::from_source(
+                    self.doc_by_id(id)
                         .map(|doc| doc.content.as_str())
                         .unwrap_or(""),
                     revision,
@@ -3196,19 +3657,24 @@ impl AppState {
         self.switch_editor(target);
         self.active_tab = tab_index;
         match target {
-            TabTarget::Doc(index) => {
-                self.active_doc_index = index;
-                let recent_path = self.docs[index]
-                    .path
-                    .as_deref()
+            TabTarget::Doc(id) => {
+                self.active_doc_key = id.0 as usize;
+                let recent_path = self
+                    .doc_by_id(id)
+                    .and_then(|doc| doc.path.as_deref())
                     .and_then(|path| path.strip_prefix(&self.vault_root).ok())
                     .map(Path::to_path_buf);
                 if let Some(path) = recent_path {
                     self.note_recent_path(&path);
                 }
             }
-            TabTarget::Journals => self.load_journals(),
-            TabTarget::Calendar => {}
+            TabTarget::Journals => {
+                self.active_doc_key = VIRTUAL_DOC_KEY_BASE + 1;
+                self.load_journals();
+            }
+            TabTarget::Calendar => {
+                self.active_doc_key = VIRTUAL_DOC_KEY_BASE + 2;
+            }
         }
     }
 
@@ -3268,10 +3734,7 @@ impl AppState {
     /// Disk path corresponding to the given tab; virtual tabs and unsaved documents have no path.
     pub fn tab_doc_path(&self, tab_index: usize) -> Option<&Path> {
         match self.tabs.get(tab_index)? {
-            TabTarget::Doc(doc_index) => self
-                .docs
-                .get(*doc_index)
-                .and_then(|doc| doc.path.as_deref()),
+            TabTarget::Doc(id) => self.doc_by_id(*id).and_then(|doc| doc.path.as_deref()),
             TabTarget::Journals | TabTarget::Calendar => None,
         }
     }
@@ -3367,8 +3830,7 @@ impl AppState {
         if self.is_calendar_active() {
             return "Calendar";
         }
-        self.docs
-            .get(self.active_doc_index)
+        self.active_doc()
             .map(|doc| doc.title.as_str())
             .unwrap_or("Untitled")
     }
@@ -4015,8 +4477,39 @@ impl AppState {
         (content_height + 12 - 420).max(0)
     }
 
+    /// Cache key for the current view's derived Related-page data.
+    fn derived_key(&self) -> DerivedKey {
+        DerivedKey {
+            docs_revision: self.docs_revision,
+            content_revision: self.active_editor.content_revision,
+            details_revision: self.active_editor.details_revision,
+            active_tab: self.active_tab_target(),
+            active_doc_key: self.active_doc_key,
+            journals_revision: self.journals.as_ref().map_or(0, |state| state.revision),
+            calendar_selected: self.calendar.selected,
+            day: (unix_seconds() / 86_400) as i64,
+        }
+    }
+
     /// Information needed by the Related page, all taken from the current document and notes in the vault that point to it.
     pub fn current_doc_info(&self) -> CurrentDocInfo {
+        let key = self.derived_key();
+        if let Some(cached) = self.derived_cache.borrow().as_ref() {
+            if cached.key == key {
+                return cached.info.clone();
+            }
+        }
+        let info = self.compute_current_doc_info();
+        let related = self.compute_related_items();
+        *self.derived_cache.borrow_mut() = Some(DerivedCacheEntry {
+            key,
+            info: info.clone(),
+            related,
+        });
+        info
+    }
+
+    fn compute_current_doc_info(&self) -> CurrentDocInfo {
         let source = self.source_text();
         let (outline, tasks) = if self.is_journals_active() {
             self.journal_range_details()
@@ -4157,22 +4650,34 @@ impl AppState {
 
     /// Content related to the current active document, sorted by relevance of heading and body keywords, excluding the current document.
     pub fn related_items(&self) -> Vec<RelatedItem> {
+        let key = self.derived_key();
+        if let Some(cached) = self.derived_cache.borrow().as_ref() {
+            if cached.key == key {
+                return cached.related.clone();
+            }
+        }
+        let info = self.compute_current_doc_info();
+        let related = self.compute_related_items();
+        *self.derived_cache.borrow_mut() = Some(DerivedCacheEntry {
+            key,
+            info,
+            related: related.clone(),
+        });
+        related
+    }
+
+    fn compute_related_items(&self) -> Vec<RelatedItem> {
         let title = self.active_title().to_owned();
         let source = self.source_text();
         let title_lower = title.to_lowercase();
         let terms = related_terms(&title_lower, &source.to_lowercase());
-        let current_doc = if self.is_journals_active() || self.is_calendar_active() {
-            None
-        } else {
-            Some(self.active_doc_index)
-        };
+        let current_doc = self.active_doc_id();
 
         let mut items: Vec<RelatedItem> = self
             .docs
             .iter()
-            .enumerate()
-            .filter(|(index, _)| Some(*index) != current_doc)
-            .filter_map(|(index, doc)| {
+            .filter(|doc| Some(doc.id) != current_doc)
+            .filter_map(|doc| {
                 let doc_lower = doc.content.to_lowercase();
                 let title_lower = doc.title.to_lowercase();
                 let mut score = 0usize;
@@ -4204,7 +4709,7 @@ impl AppState {
                     return None;
                 }
                 Some(RelatedItem {
-                    doc_index: index,
+                    doc_id: doc.id,
                     title: doc.title.clone(),
                     excerpt: related_excerpt(&doc.content, matched.first().copied()),
                     reason,
@@ -4212,29 +4717,38 @@ impl AppState {
                 })
             })
             .collect();
-        items.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| a.doc_index.cmp(&b.doc_index))
-        });
+        items.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.doc_id.cmp(&b.doc_id)));
         items.truncate(MAX_RELATED_ITEMS);
         items
     }
 
-    /// Project the current source into the document; when autosave is enabled, write to disk synchronously.
-    pub fn save_current_doc(&mut self) {
-        if !matches!(self.active_tab_target(), Some(TabTarget::Doc(_))) {
+    /// Project the active editor's source into the in-memory document identified by `DocId`.
+    pub fn project_current_doc(&mut self) {
+        let Some(id) = self.active_doc_id() else {
             return;
-        }
-        let content = self.active_editor.lines.join("\n");
-        let auto_save = self.settings.values.auto_save;
-        if let Some(doc) = self.docs.get_mut(self.active_doc_index) {
-            doc.content = content.clone();
-            if auto_save {
-                if let Some(path) = doc.path.as_deref() {
-                    let _ = std::fs::write(path, content);
-                }
+        };
+        let content = self.active_editor.source_text();
+        if let Some(doc) = self.doc_mut_by_id(id) {
+            if doc.content != content {
+                doc.content = content;
+                self.bump_docs_revision();
             }
+        }
+    }
+
+    /// Write the active document to its disk path, regardless of the auto-save setting.
+    pub fn write_current_doc_to_disk(&self) -> bool {
+        let Some(path) = self.active_doc_path() else {
+            return false;
+        };
+        std::fs::write(path, self.active_editor.source_text()).is_ok()
+    }
+
+    /// Project the active editor into memory; when auto-save is enabled, write to disk synchronously.
+    pub fn save_current_doc(&mut self) {
+        self.project_current_doc();
+        if self.settings.values.auto_save {
+            self.write_current_doc_to_disk();
         }
     }
 
@@ -4882,14 +5396,16 @@ mod tests {
     fn searchable_active_doc_requires_real_doc_tab() {
         let mut state = AppState::default();
         assert_eq!(state.searchable_active_doc(), None);
+        let id = DocId::next();
         state.docs.push(mock::Doc {
+            id,
             title: "A".to_owned(),
             content: String::new(),
             path: None,
         });
         assert_eq!(state.searchable_active_doc(), None);
-        state.open_doc(0);
-        assert_eq!(state.searchable_active_doc(), Some(0));
+        state.open_doc(id);
+        assert_eq!(state.searchable_active_doc(), Some(id));
         state.tabs = vec![TabTarget::Journals];
         state.active_tab = 0;
         assert_eq!(state.searchable_active_doc(), None);
@@ -4897,12 +5413,13 @@ mod tests {
 
     #[test]
     fn related_items_match_current_note_and_exclude_it() {
-        let state = state_with_mock_docs();
+        let mut state = state_with_mock_docs();
+        state.open_doc(DocId(0));
         let items = state.related_items();
         assert!(!items.is_empty());
         assert!(items
             .iter()
-            .all(|item| item.doc_index != state.active_doc_index));
+            .all(|item| Some(item.doc_id) != state.active_doc_id()));
         assert!(items.iter().all(|item| !item.reason.is_empty()));
         assert!(items.iter().all(|item| !item.excerpt.is_empty()));
         let scores: Vec<usize> = items.iter().map(|item| item.score).collect();
@@ -4980,7 +5497,8 @@ mod tests {
             "- [ ] task 5".to_owned(),
             "- [ ] task 6".to_owned(),
             "See [[2026-10-06]], [[Untitled 2]], [[Untitled]] and [[Journals]].".to_owned(),
-        ];
+        ]
+        .into();
         for index in 1..5 {
             state.docs[index].content = "Links to [[Untitled 1]].".to_owned();
         }
@@ -5001,7 +5519,8 @@ mod tests {
             "- [x] shipped".to_owned(),
             "- [ ] pending".to_owned(),
             "See [[Calendar]] and [Agent](agent.md).".to_owned(),
-        ];
+        ]
+        .into();
         let info = state.current_doc_info();
         assert_eq!(info.outline.len(), 2);
         assert_eq!(info.outline[0].level, 1);
@@ -5025,10 +5544,55 @@ mod tests {
     }
 
     #[test]
+    fn derived_cache_reuses_results_and_invalidates_on_docs_and_content_changes() {
+        let mut state = state_with_mock_docs();
+        state.open_doc(DocId(0));
+        let info = state.current_doc_info();
+        let related = state.related_items();
+        assert!(state.derived_cache.borrow().is_some());
+        let key = state.derived_key();
+
+        // Cursor movement does not affect derived projections.
+        state.active_editor.cursor_line = state.active_editor.cursor_line.saturating_add(1);
+        assert_eq!(state.current_doc_info(), info);
+        assert_eq!(state.related_items(), related);
+        assert_eq!(state.derived_key(), key);
+
+        // Adding a document bumps docs_revision and invalidates the cache.
+        let docs_revision = state.docs_revision;
+        state.add_doc();
+        assert_eq!(state.docs_revision, docs_revision + 1);
+        assert_ne!(state.derived_key(), key);
+        let _ = state.related_items();
+        assert_eq!(
+            state.derived_cache.borrow().as_ref().unwrap().key,
+            state.derived_key()
+        );
+
+        // Editing content invalidates the cache through content_revision.
+        let content_key = state.derived_key();
+        state.active_editor.insert_text("# Fresh heading\n");
+        assert_ne!(state.derived_key(), content_key);
+        let updated = state.current_doc_info();
+        assert!(updated
+            .outline
+            .iter()
+            .any(|item| item.title == "Fresh heading"));
+        assert_eq!(
+            state.derived_cache.borrow().as_ref().unwrap().key,
+            state.derived_key()
+        );
+    }
+
+    #[test]
     fn related_detail_target_points_to_source_lines() {
         let mut state = AppState::default();
         let content = "# Recent\n## headline2\n- [ ] todo\n";
-        state.active_editor.lines = content.lines().map(str::to_owned).collect();
+        state.active_editor.lines = content
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+            .into();
         assert_eq!(state.related_detail_target(0), Some(0));
         assert_eq!(
             state.related_detail_target(1),
@@ -5087,7 +5651,7 @@ mod tests {
             .position(|tab| *tab == TabTarget::Journals)
             .unwrap();
         state.journals = Some(loaded);
-        state.active_editor.lines = body.lines().map(str::to_owned).collect();
+        state.active_editor.lines = body.lines().map(str::to_owned).collect::<Vec<_>>().into();
 
         let info = state.current_doc_info();
         let texts: Vec<&str> = info.tasks.iter().map(|task| task.text.as_str()).collect();
@@ -5144,7 +5708,7 @@ mod tests {
         );
 
         state.active_tab = 0;
-        state.active_editor.lines = vec!["- [ ] current doc task".to_owned()];
+        state.active_editor.lines = vec!["- [ ] current doc task".to_owned()].into();
         let info = state.current_doc_info();
         assert_eq!(info.tasks.len(), 1);
         assert_eq!(info.tasks[0].text, "current doc task");
@@ -5274,7 +5838,8 @@ mod tests {
             month: selected.month,
             day: selected.day,
         };
-        state.active_editor.lines = vec!["# stale".to_owned(), "- [ ] stale task".to_owned()];
+        state.active_editor.lines =
+            vec!["# stale".to_owned(), "- [ ] stale task".to_owned()].into();
         let info = state.current_doc_info();
         assert!(info.outline.is_empty());
         let texts: Vec<&str> = info.tasks.iter().map(|task| task.text.as_str()).collect();
@@ -5467,7 +6032,7 @@ mod tests {
     fn editor_insert_and_backspace_use_char_offsets() {
         let mut state = AppState::default();
         state.mode = ViewMode::Source;
-        state.active_editor.lines = vec!["abc".to_owned()];
+        state.active_editor.lines = vec!["abc".to_owned()].into();
         state.active_editor.cursor_line = 0;
         state.active_editor.cursor_col = 1;
         state.insert_text("€");
@@ -5477,10 +6042,115 @@ mod tests {
     }
 
     #[test]
+    fn editor_line_index_tracks_utf8_and_assignment() {
+        let mut editor = Editor::from_source("€a\nsecond\n", 7);
+        assert_eq!(editor.source_str(), "€a\nsecond\n");
+        assert_eq!(
+            (0..editor.lines.len())
+                .map(|line| editor.line_start_byte(line))
+                .collect::<Vec<_>>(),
+            vec![0, 5, 12]
+        );
+        assert_eq!(editor.line_col_from_byte(5), (1, 0));
+        assert_eq!(editor.byte_from_line_col(1, 3), 8);
+        assert_eq!(
+            editor.line_col_from_byte(editor.byte_from_line_col(0, 2)),
+            (0, 2)
+        );
+
+        editor.lines = vec!["hello".to_owned(), "world".to_owned()].into();
+        assert_eq!(editor.source_str(), "hello\nworld");
+        assert_eq!(
+            (0..editor.lines.len())
+                .map(|line| editor.line_start_byte(line))
+                .collect::<Vec<_>>(),
+            vec![0, 6]
+        );
+        assert_eq!(editor.line_col_from_byte(8), (1, 2));
+        assert_eq!(editor.byte_from_line_col(1, 2), 8);
+    }
+
+    #[test]
+    fn line_patch_undo_scales_with_change_not_document_length() {
+        let source = (0..5000)
+            .map(|index| format!("line {index} with some padding text"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut editor = Editor::from_source(&source, 11);
+        let offset = source.rfind("padding").unwrap();
+        editor.set_document_cursor(offset, false);
+        editor.insert_text("X");
+        assert!(editor.history_bytes(false) < 256);
+        assert_eq!(editor.history_len(false), 1);
+        assert!(editor.undo());
+        assert_eq!(editor.source_str(), source);
+        assert!(editor.redo());
+        assert_eq!(editor.source_str().len(), source.len() + 1);
+        assert_eq!(&editor.source_str()[offset..offset + 8], "Xpadding");
+    }
+
+    #[test]
+    fn rope_edit_patch_matches_full_document_diff() {
+        let cases = [
+            "abc",
+            "a€bc",
+            "line one\nline two\nline three",
+            "a\r\nb\r\nc\r\n",
+            "trailing\n",
+            "",
+        ];
+        let replacements = ["", "X", "€\nY", "\n", "a\nb\n"];
+        for source in cases {
+            for (start, end) in [
+                (0, 0),
+                (0, source.len().min(2)),
+                (source.len(), source.len()),
+            ] {
+                let start = clamp_char_boundary(source, start);
+                let end = clamp_char_boundary(source, end.max(start));
+                for replacement in replacements {
+                    let mut next = source.to_owned();
+                    next.replace_range(start..end, replacement);
+                    let rope = Rope::from_str(source);
+                    let expected = LinePatch::between(source, &next);
+                    let actual = LinePatch::for_rope_edit(&rope, start, end, replacement);
+                    let mut lines = split_lines(source);
+                    actual.apply(&mut lines);
+                    assert_eq!(
+                        lines.join("\n"),
+                        next,
+                        "patch application mismatch for source={source:?} start={start} end={end} replacement={replacement:?}"
+                    );
+                    assert!(
+                        actual.bytes() <= expected.bytes() + 2 * (actual.from.len() + 1),
+                        "rope patch unexpectedly larger than full diff: {actual:?} vs {expected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coalesced_undo_patch_restores_original_after_multiple_edits() {
+        let mut editor = Editor::from_source("hello world", 13);
+        editor.set_document_cursor(0, false);
+        editor.insert_text("a");
+        editor.insert_text("b");
+        editor.insert_text("c");
+        assert_eq!(editor.history_len(false), 1);
+        assert_eq!(editor.source_str(), "abchello world");
+        assert!(editor.undo());
+        assert_eq!(editor.source_str(), "hello world");
+        assert_eq!(editor.history_len(true), 1);
+        assert!(editor.redo());
+        assert_eq!(editor.source_str(), "abchello world");
+    }
+
+    #[test]
     fn content_revision_tracks_edits_but_not_cursor_moves() {
         let mut state = AppState::default();
         state.mode = ViewMode::Source;
-        state.active_editor.lines = vec!["abc".to_owned()];
+        state.active_editor.lines = vec!["abc".to_owned()].into();
         state.active_editor.cursor_line = 0;
         state.active_editor.cursor_col = 0;
         let start = state.active_editor.content_revision;
@@ -5509,7 +6179,7 @@ mod tests {
     #[test]
     fn source_edits_bump_revision_and_sync_back_to_wysiwyg_cursor() {
         let mut state = AppState::default();
-        state.active_editor.lines = vec!["€€".to_owned()];
+        state.active_editor.lines = vec!["€€".to_owned()].into();
         state.set_wysiwyg_cursor(3);
         state.set_mode(ViewMode::Source);
         let revision = state.active_editor.doc_revision;
@@ -5554,13 +6224,13 @@ mod tests {
     fn calendar_is_a_virtual_tab_without_a_document() {
         let mut state = AppState::default();
         let source = state.source_text();
-        let active_doc = state.active_doc_index;
         let doc_count = state.docs.len();
 
         state.open_calendar();
         assert!(state.is_calendar_active());
         assert_eq!(state.active_title(), "Calendar");
-        assert_eq!(state.active_doc_index, active_doc);
+        assert_eq!(state.active_doc_key, VIRTUAL_DOC_KEY_BASE + 2);
+        assert_eq!(state.active_doc_id(), None);
         assert_eq!(state.source_text(), source);
         assert_eq!(state.docs.len(), doc_count);
         assert_eq!(state.active_tab_target(), Some(TabTarget::Calendar));
@@ -5598,7 +6268,7 @@ mod tests {
     fn switching_tabs_preserves_each_editors_state() {
         let mut state = state_with_mock_docs();
         state.tabs.clear();
-        state.open_doc(0);
+        state.open_doc(DocId(0));
         state.insert_text_at_byte(0, "Prefix ");
         state.active_editor.doc_scroll_y = 42;
         state.active_editor.wysiwyg_scroll_y = 33;
@@ -5611,15 +6281,15 @@ mod tests {
         let doc0_undo_len = state.active_editor.history_len(false);
         assert!(doc0_undo_len > 0);
 
-        state.open_doc(1);
-        assert_eq!(state.active_doc_index, 1);
+        state.open_doc(DocId(1));
+        assert_eq!(state.active_doc_key, 1);
         assert_eq!(state.active_editor.doc_scroll_y, 0);
         assert_eq!(state.active_editor.wysiwyg_scroll_y, 0);
         assert_eq!(state.active_editor.history_len(false), 0);
         state.active_editor.doc_scroll_y = 77;
 
         state.activate_tab(0);
-        assert_eq!(state.active_doc_index, 0);
+        assert_eq!(state.active_doc_key, 0);
         assert_eq!(state.source_text(), doc0_text);
         assert_eq!(state.active_editor.doc_revision, doc0_revision);
         assert_eq!(state.active_editor.wysiwyg_cursor, doc0_cursor);
@@ -5630,7 +6300,7 @@ mod tests {
         assert!(state.active_editor.collapsed_details.contains(&3));
 
         state.activate_tab(1);
-        assert_eq!(state.active_doc_index, 1);
+        assert_eq!(state.active_doc_key, 1);
         assert_eq!(state.active_editor.doc_scroll_y, 77);
         assert_eq!(state.active_editor.history_len(false), 0);
     }
@@ -5639,34 +6309,46 @@ mod tests {
     fn global_undo_budget_is_shared_across_editors() {
         let mut state = state_with_mock_docs();
         state.tabs.clear();
-        state.open_doc(0);
+        state.open_doc(DocId(0));
         for _ in 0..20 {
-            let snapshot = EditSnapshot {
-                lines: vec!["x".repeat(512 * 1024)],
+            let record = EditRecord {
+                patch: LinePatch {
+                    start: 0,
+                    from: vec!["x".repeat(512 * 1024)],
+                    to: Vec::new(),
+                },
+                state: CursorState {
+                    cursor_line: 0,
+                    cursor_col: 0,
+                    wysiwyg_cursor: 0,
+                    selection: None,
+                },
                 bytes: 512 * 1024,
-                cursor_line: 0,
-                cursor_col: 0,
-                wysiwyg_cursor: 0,
-                selection: None,
             };
-            state.active_editor.undo_bytes += snapshot.bytes;
-            state.active_editor.undo_stack.push(snapshot);
+            state.active_editor.undo_bytes += record.bytes;
+            state.active_editor.undo_stack.push_back(record);
         }
         let doc0_bytes = state.active_editor.history_bytes(false);
         assert!(doc0_bytes > UNDO_MEMORY_BUDGET / 2);
 
-        state.open_doc(1);
+        state.open_doc(DocId(1));
         for _ in 0..20 {
-            let snapshot = EditSnapshot {
-                lines: vec!["y".repeat(512 * 1024)],
+            let record = EditRecord {
+                patch: LinePatch {
+                    start: 0,
+                    from: vec!["y".repeat(512 * 1024)],
+                    to: Vec::new(),
+                },
+                state: CursorState {
+                    cursor_line: 0,
+                    cursor_col: 0,
+                    wysiwyg_cursor: 0,
+                    selection: None,
+                },
                 bytes: 512 * 1024,
-                cursor_line: 0,
-                cursor_col: 0,
-                wysiwyg_cursor: 0,
-                selection: None,
             };
-            state.active_editor.undo_bytes += snapshot.bytes;
-            state.active_editor.undo_stack.push(snapshot);
+            state.active_editor.undo_bytes += record.bytes;
+            state.active_editor.undo_stack.push_back(record);
         }
         assert!(
             state.active_editor.history_bytes(false)
@@ -5713,27 +6395,30 @@ mod tests {
     #[test]
     fn tab_bulk_close_keeps_active_target() {
         let mut state = state_with_mock_docs();
-        state.tabs = (0..4).map(TabTarget::Doc).collect();
+        state.tabs = (0..4).map(|index| TabTarget::Doc(DocId(index))).collect();
         state.active_tab = 3;
 
         state.close_tabs_to_left(2);
-        assert_eq!(state.tabs, vec![TabTarget::Doc(2), TabTarget::Doc(3)]);
+        assert_eq!(
+            state.tabs,
+            vec![TabTarget::Doc(DocId(2)), TabTarget::Doc(DocId(3))]
+        );
         assert_eq!(state.active_tab, 1);
-        assert_eq!(state.active_tab_target(), Some(TabTarget::Doc(3)));
+        assert_eq!(state.active_tab_target(), Some(TabTarget::Doc(DocId(3))));
 
         state.close_tabs_to_right(0);
-        assert_eq!(state.tabs, vec![TabTarget::Doc(2)]);
+        assert_eq!(state.tabs, vec![TabTarget::Doc(DocId(2))]);
         assert_eq!(state.active_tab, 0);
     }
 
     #[test]
     fn tab_close_others_and_all() {
         let mut state = state_with_mock_docs();
-        state.tabs = (0..3).map(TabTarget::Doc).collect();
+        state.tabs = (0..3).map(|index| TabTarget::Doc(DocId(index))).collect();
         state.active_tab = 2;
 
         state.close_other_tabs(1);
-        assert_eq!(state.tabs, vec![TabTarget::Doc(1)]);
+        assert_eq!(state.tabs, vec![TabTarget::Doc(DocId(1))]);
         assert_eq!(state.active_tab, 0);
 
         state.close_all_tabs();
@@ -5910,7 +6595,7 @@ mod tests {
     #[test]
     fn drag_selection_keeps_anchor_and_moves_head() {
         let mut state = AppState::default();
-        state.active_editor.lines = vec!["hello world".to_owned()];
+        state.active_editor.lines = vec!["hello world".to_owned()].into();
         state.set_document_cursor(0, false);
         state.begin_text_drag(TextTarget::Source);
         state.extend_selection_to(5);
@@ -5925,7 +6610,7 @@ mod tests {
     #[test]
     fn word_and_line_ranges_cover_clicked_text() {
         let mut state = AppState::default();
-        state.active_editor.lines = vec!["hello world".to_owned(), "second line".to_owned()];
+        state.active_editor.lines = vec!["hello world".to_owned(), "second line".to_owned()].into();
         let offset = state.byte_from_line_col(0, 7);
         assert_eq!(state.word_range_at(offset), (6, 11));
         assert_eq!(state.line_range_at(offset), (0, 11));
@@ -5936,7 +6621,8 @@ mod tests {
     #[test]
     fn empty_line_range_includes_newline_and_can_be_deleted() {
         let mut state = AppState::default();
-        state.active_editor.lines = vec!["first".to_owned(), String::new(), "last".to_owned()];
+        state.active_editor.lines =
+            vec!["first".to_owned(), String::new(), "last".to_owned()].into();
         let blank = state.byte_from_line_col(1, 0);
         assert_eq!(state.line_range_at(blank), (blank, blank + 1));
         state.select_document_range(blank, blank + 1);
@@ -5947,7 +6633,7 @@ mod tests {
     #[test]
     fn trailing_empty_line_range_can_be_deleted() {
         let mut state = AppState::default();
-        state.active_editor.lines = vec!["first".to_owned(), String::new()];
+        state.active_editor.lines = vec!["first".to_owned(), String::new()].into();
         let blank = state.byte_from_line_col(1, 0);
         assert_eq!(state.line_range_at(blank), (blank - 1, blank));
         state.select_document_range(blank - 1, blank);
@@ -5958,7 +6644,7 @@ mod tests {
     #[test]
     fn inserting_text_replaces_document_selection() {
         let mut state = AppState::default();
-        state.active_editor.lines = vec!["hello world".to_owned()];
+        state.active_editor.lines = vec!["hello world".to_owned()].into();
         state.select_document_range(0, 5);
         state.insert_text("hi");
         assert_eq!(state.active_editor.lines[0], "hi world");
@@ -5969,7 +6655,7 @@ mod tests {
     #[test]
     fn shift_arrows_extend_and_collapse_selection() {
         let mut state = AppState::default();
-        state.active_editor.lines = vec!["abc".to_owned()];
+        state.active_editor.lines = vec!["abc".to_owned()].into();
         state.set_document_cursor(1, false);
         state.modifiers.shift = true;
         state.move_cursor_right();
@@ -6045,7 +6731,7 @@ mod tests {
     #[test]
     fn undo_redo_restore_document_and_chat_edits() {
         let mut state = AppState::default();
-        state.active_editor.lines = vec!["hello".to_owned()];
+        state.active_editor.lines = vec!["hello".to_owned()].into();
         state.set_document_cursor(5, false);
         state.insert_text(" a");
         state.insert_text(" b");
@@ -6068,7 +6754,7 @@ mod tests {
     #[test]
     fn backspacing_successively_is_one_undo_step() {
         let mut state = AppState::default();
-        state.active_editor.lines = vec!["abc".to_owned()];
+        state.active_editor.lines = vec!["abc".to_owned()].into();
         state.set_document_cursor(3, false);
         state.backspace();
         state.backspace();
@@ -6080,7 +6766,7 @@ mod tests {
     #[test]
     fn word_movement_and_deletion_work_on_source() {
         let mut state = AppState::default();
-        state.active_editor.lines = vec!["hello world".to_owned()];
+        state.active_editor.lines = vec!["hello world".to_owned()].into();
         state.set_document_cursor(11, false);
         state.move_cursor_word(-1);
         assert_eq!(state.document_offset(), 6);
@@ -6097,7 +6783,10 @@ mod tests {
     #[test]
     fn scrollbar_drag_maps_travel_to_scroll() {
         let mut state = AppState::default();
-        state.active_editor.lines = (0..100).map(|index| format!("line {index}")).collect();
+        state.active_editor.lines = (0..100)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .into();
         let max_scroll = 1000;
         state.begin_scroll_drag(ScrollTarget::Doc, 100, 100);
         state.update_scroll_drag(160, max_scroll);
@@ -6221,21 +6910,110 @@ mod tests {
         state.set_file_tree(root.clone(), Vec::new());
         state.docs.clear();
         state.tabs.clear();
-        state.active_doc_index = 0;
+        state.active_doc_key = 0;
         state.active_tab = 0;
         state.open_path(Path::new("old.md"));
         assert_eq!(state.docs[0].title, "old.md");
         assert_eq!(state.active_doc_path(), Some(root.join("old.md").as_path()));
 
+        let id = state.docs[0].id;
         state.update_doc_paths(Path::new("old.md"), Some(Path::new("new.md")));
+        assert_eq!(state.docs[0].id, id);
         assert_eq!(state.docs[0].title, "new.md");
         assert_eq!(
             state.docs[0].path.as_deref(),
             Some(root.join("new.md").as_path())
         );
+        assert_eq!(state.active_doc_id(), Some(id));
 
         state.update_doc_paths(Path::new("new.md"), None);
-        assert_eq!(state.docs[0].path, None);
+        assert!(state.docs.is_empty());
+        assert!(state.tabs.is_empty());
+        assert!(state.editors.is_empty());
+        assert_eq!(state.active_doc_id(), None);
+        assert_eq!(state.searchable_active_doc(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deleted_file_leaves_no_ghost_docs_or_search_hits() {
+        let root = std::env::temp_dir().join(format!("pl-core-doc-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("target.md"), "# Target\n\nUnique keyword\n").unwrap();
+        let mut state = AppState::default();
+        state.set_file_tree(root.clone(), Vec::new());
+        state.open_path(Path::new("target.md"));
+        let id = state.active_doc_id().unwrap();
+        state.search.hits.push(SearchResult {
+            hit: SearchHit {
+                doc_id: Some(id),
+                kind: SearchHitKind::Content,
+                byte_start: 0,
+                byte_end: 8,
+                line: 0,
+                col: 0,
+            },
+            title: "target.md".to_owned(),
+            path: PathBuf::from("target.md"),
+            snippet: SearchSnippet::default(),
+        });
+        state.update_doc_paths(Path::new("target.md"), None);
+        assert!(state.docs.is_empty());
+        assert!(state.search.hits.is_empty());
+        assert!(state.related_items().is_empty());
+        assert!(state.search_matches_in_active_doc().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn close_vault_clears_documents_tabs_editors_and_derived_state() {
+        let mut state = state_with_mock_docs();
+        state.open_doc(DocId(0));
+        state.active_editor.insert_text("draft");
+        state.note_recent_path(Path::new("note.md"));
+        state.search.hits.push(SearchResult {
+            hit: SearchHit {
+                doc_id: Some(DocId(0)),
+                kind: SearchHitKind::Content,
+                byte_start: 0,
+                byte_end: 5,
+                line: 0,
+                col: 0,
+            },
+            title: "note.md".to_owned(),
+            path: PathBuf::from("note.md"),
+            snippet: SearchSnippet::default(),
+        });
+        state.close_vault();
+        assert!(state.docs.is_empty());
+        assert!(state.tabs.is_empty());
+        assert!(state.editors.is_empty());
+        assert!(state.active_editor.source_str().is_empty());
+        assert_eq!(state.active_doc_id(), None);
+        assert!(state.recent_entries().is_empty());
+        assert!(state.search.hits.is_empty());
+        assert!(state.derived_cache.borrow().is_none());
+    }
+
+    #[test]
+    fn reload_active_doc_refreshes_stashed_editor_for_same_doc_id() {
+        let root = std::env::temp_dir().join(format!("pl-core-doc-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("shared.md"), "initial").unwrap();
+        let mut state = AppState::default();
+        state.set_file_tree(root.clone(), Vec::new());
+        state.open_path(Path::new("shared.md"));
+        let id = state.active_doc_id().unwrap();
+        let revision = state.next_revision();
+        state
+            .editors
+            .insert(TabTarget::Doc(id), Editor::from_source("stale", revision));
+        std::fs::write(root.join("shared.md"), "updated").unwrap();
+        assert!(state.reload_active_doc_from_disk());
+        assert_eq!(state.active_editor.source_str(), "updated");
+        assert_eq!(state.editors[&TabTarget::Doc(id)].source_str(), "updated");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6342,16 +7120,16 @@ mod tests {
     #[test]
     fn reorder_tab_moves_target_and_keeps_active_tab() {
         let mut state = state_with_mock_docs();
-        state.tabs = (0..4).map(TabTarget::Doc).collect();
+        state.tabs = (0..4).map(|index| TabTarget::Doc(DocId(index))).collect();
         state.active_tab = 1;
         state.reorder_tab(1, 4);
         assert_eq!(
             state.tabs,
             vec![
-                TabTarget::Doc(0),
-                TabTarget::Doc(2),
-                TabTarget::Doc(3),
-                TabTarget::Doc(1),
+                TabTarget::Doc(DocId(0)),
+                TabTarget::Doc(DocId(2)),
+                TabTarget::Doc(DocId(3)),
+                TabTarget::Doc(DocId(1)),
             ]
         );
         assert_eq!(
@@ -6363,10 +7141,10 @@ mod tests {
         assert_eq!(
             state.tabs,
             vec![
-                TabTarget::Doc(1),
-                TabTarget::Doc(0),
-                TabTarget::Doc(2),
-                TabTarget::Doc(3),
+                TabTarget::Doc(DocId(1)),
+                TabTarget::Doc(DocId(0)),
+                TabTarget::Doc(DocId(2)),
+                TabTarget::Doc(DocId(3)),
             ]
         );
         assert_eq!(state.active_tab, 0);
@@ -6376,10 +7154,10 @@ mod tests {
         assert_eq!(
             state.tabs,
             vec![
-                TabTarget::Doc(1),
-                TabTarget::Doc(0),
-                TabTarget::Doc(3),
-                TabTarget::Doc(2),
+                TabTarget::Doc(DocId(1)),
+                TabTarget::Doc(DocId(0)),
+                TabTarget::Doc(DocId(3)),
+                TabTarget::Doc(DocId(2)),
             ]
         );
         assert_eq!(

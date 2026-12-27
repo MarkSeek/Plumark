@@ -59,9 +59,9 @@ impl JournalLayout {
     }
 }
 
-/// Journal dates use virtual indices after the real documents, avoiding conflicts with the document cache and search hits.
-pub fn doc_index(state: &AppState, day_index: usize) -> usize {
-    state.docs.len() + day_index
+/// Journal dates use a dedicated cache namespace, independent of `docs.len()`.
+pub fn doc_index(_state: &AppState, day_index: usize) -> usize {
+    pl_core::JOURNAL_DOC_KEY_BASE + day_index
 }
 
 /// Compute the layout of the current page; return an empty layout when Journals is not loaded.

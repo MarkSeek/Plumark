@@ -1243,6 +1243,42 @@ pub fn link_at(source: &str, offset: usize) -> Option<LinkInfo> {
     None
 }
 
+/// Cheap check against a cached `RenderDoc` before running the full `link_at` parser.
+///
+/// Returns true only when `offset` falls inside a link span (excluding footnote jumps,
+/// which are handled separately by the view layer).
+pub fn has_link_at(doc: &RenderDoc, source: &str, offset: usize) -> bool {
+    fn spans_in<'a>(block: &'a crate::model::RenderBlock) -> Vec<&'a InlineSpan> {
+        match &block.content {
+            BlockContent::Inlines(spans) => spans.iter().collect(),
+            BlockContent::Table { header, rows, .. } => header
+                .iter()
+                .flatten()
+                .chain(rows.iter().flatten())
+                .flatten()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+    // Be deliberately permissive: `link_at`'s event range includes the `[` before the
+    // label and the `](destination)` after it. A false positive only runs `link_at`,
+    // while a false negative would miss a real link.
+    if bare_url_ranges(source)
+        .iter()
+        .any(|&(start, end)| start <= offset && offset < end)
+    {
+        return true;
+    }
+    doc.blocks.iter().any(|block| {
+        spans_in(block).iter().any(|span| {
+            span.style.link
+                && span.style.footnote.is_none()
+                && span.source.start.saturating_sub(1) <= offset
+                && offset < block.source.end
+        })
+    })
+}
+
 /// A reference link's event range may cover only `[text]`; append the following `[label]`.
 fn expand_reference_link(source: &str, range: &std::ops::Range<usize>) -> std::ops::Range<usize> {
     let text = source.get(range.clone()).unwrap_or("");
@@ -1685,6 +1721,37 @@ mod tests {
         assert_eq!(&source[link.label], "Doc");
         assert_eq!(&source[link.source], "[Doc](https://example.com/a?b=1)");
         assert!(link_at(source, 0).is_none());
+    }
+
+    #[test]
+    fn has_link_at_agrees_with_link_at_for_cached_docs() {
+        let cases = [
+            "See [Doc](https://example.com/a) end",
+            "Reference [Doc][ref] end\n\n[ref]: https://example.com/b",
+            "Bare https://example.com/c end",
+            "<https://example.com/d>",
+            "Footnote[^1] end\n\n[^1]: definition",
+            "![alt](https://example.com/image.png)",
+        ];
+        for source in cases {
+            let doc = parse(source);
+            for offset in 0..=source.len() {
+                if !source.is_char_boundary(offset) {
+                    continue;
+                }
+                if link_at(source, offset).is_some() {
+                    assert!(
+                        has_link_at(&doc, source, offset),
+                        "missed link at offset {offset} in {source:?}"
+                    );
+                }
+            }
+        }
+        assert!(!has_link_at(
+            &parse("plain text without links"),
+            "plain text without links",
+            4
+        ));
     }
 
     #[test]

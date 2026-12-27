@@ -10,7 +10,7 @@ use std::sync::Arc;
 use pl_highlight::{colors_for_line, highlight};
 use pl_markdown::{
     offset::locate_text, BlockContent, BlockKind, FootnoteRole, InlineSpan, MarkdownCache,
-    RenderDoc, SpanStyle,
+    RenderBlock, RenderDoc, SpanStyle,
 };
 use pl_math::MathLayout;
 use rr_core::{Color, RectI};
@@ -135,7 +135,7 @@ pub struct LaidBlock {
 }
 
 /// A visual blank line with only a zero-width anchor, used to map clicks to that line's source offset.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmptyLineHit {
     pub y: i32,
     pub height: i32,
@@ -159,6 +159,8 @@ pub struct DocLayout {
     pub empty_line_hits: Vec<EmptyLineHit>,
     pub footnote_hits: Vec<FootnoteHit>,
     pub height: i32,
+    /// Unscrolled y coordinate immediately after the last laid-out line, used for incremental layout composition.
+    pub(crate) y_end: i32,
 }
 
 /// Chat messages also reuse this cache; its capacity must hold several replies to avoid re-laying out every frame.
@@ -201,7 +203,21 @@ struct LayoutKey {
 #[derive(Debug, Clone)]
 struct LayoutEntry {
     key: LayoutKey,
+    source: String,
+    doc: Rc<RenderDoc>,
     layout: Rc<DocLayout>,
+}
+
+impl LayoutEntry {
+    /// Whether another layout key shares the same width, images, and collapsed state,
+    /// so its layout can be used as an incremental base.
+    fn compatible_with(&self, key: &LayoutKey) -> bool {
+        self.key.doc_index == key.doc_index
+            && self.key.rect == key.rect
+            && self.key.image_dirs == key.image_dirs
+            && self.key.allow_remote == key.allow_remote
+            && self.key.details_revision == key.details_revision
+    }
 }
 
 /// Cache layout results by document version, rectangle, and scroll position, avoiding repeated text measurement during drag selection.
@@ -292,7 +308,38 @@ impl LayoutCache {
         if let Some(layout) = self.lookup(key.clone()) {
             return layout;
         }
+        let base = self
+            .entries
+            .borrow()
+            .iter()
+            .rev()
+            .find(|entry| entry.compatible_with(&key))
+            .map(|entry| {
+                (
+                    entry.source.clone(),
+                    Rc::clone(&entry.doc),
+                    Rc::clone(&entry.layout),
+                )
+            });
         let laid = markdown.with_doc(doc_index, revision, source, |doc| {
+            if let Some((previous_source, previous_doc, previous_layout)) = base {
+                let request = IncrementalLayoutRequest {
+                    doc,
+                    source,
+                    rect,
+                    image_dirs,
+                    allow_remote,
+                    collapsed,
+                };
+                let base = IncrementalLayoutBase {
+                    source: &previous_source,
+                    doc: &previous_doc,
+                    layout: &previous_layout,
+                };
+                if let Some(composed) = incremental_layout(base, request, measurer) {
+                    return composed;
+                }
+            }
             layout_with_images(
                 doc,
                 source,
@@ -305,8 +352,11 @@ impl LayoutCache {
             )
         });
         let shared = Rc::new(laid);
+        let doc = markdown.shared_doc(doc_index, revision, source);
         self.store(LayoutEntry {
             key,
+            source: source.to_owned(),
+            doc,
             layout: Rc::clone(&shared),
         });
         shared
@@ -316,8 +366,9 @@ impl LayoutCache {
         let mut entries = self.entries.borrow_mut();
         let index = entries.iter().position(|entry| entry.key == key)?;
         let entry = entries.remove(index);
-        entries.push(entry.clone());
-        Some(entry.layout)
+        let layout = Rc::clone(&entry.layout);
+        entries.push(entry);
+        Some(layout)
     }
 
     fn store(&self, entry: LayoutEntry) {
@@ -330,6 +381,279 @@ impl LayoutCache {
             entries.remove(0);
         }
     }
+}
+
+/// Reuse unchanged prefix and suffix block geometry from a previous layout pass.
+///
+/// Only conservative Markdown sources are eligible: their blocks have disjoint source
+/// ranges and no cross-block quote, list, footnote, or `<details>` state.
+struct IncrementalLayoutBase<'a> {
+    source: &'a str,
+    doc: &'a RenderDoc,
+    layout: &'a DocLayout,
+}
+
+struct IncrementalLayoutRequest<'a> {
+    doc: &'a RenderDoc,
+    source: &'a str,
+    rect: RectI,
+    image_dirs: &'a [PathBuf],
+    allow_remote: bool,
+    collapsed: &'a HashSet<usize>,
+}
+
+#[derive(Debug, Default)]
+struct LayoutPart {
+    spans: Vec<LaidSpan>,
+    checkboxes: Vec<LaidCheckbox>,
+    blocks: Vec<LaidBlock>,
+    empty_line_hits: Vec<EmptyLineHit>,
+}
+
+impl LayoutPart {
+    /// Partition layout items by source offset, preserving their layout order within each part.
+    fn split_at(layout: &DocLayout, threshold: usize) -> (Self, Self) {
+        let mut before = Self::default();
+        let mut after = Self::default();
+        for span in &layout.spans {
+            if span.source.start < threshold {
+                before.spans.push(span.clone());
+            } else {
+                after.spans.push(span.clone());
+            }
+        }
+        for checkbox in &layout.checkboxes {
+            if checkbox.source < threshold {
+                before.checkboxes.push(*checkbox);
+            } else {
+                after.checkboxes.push(*checkbox);
+            }
+        }
+        for block in &layout.blocks {
+            if block.source.start < threshold {
+                before.blocks.push(block.clone());
+            } else {
+                after.blocks.push(block.clone());
+            }
+        }
+        for hit in &layout.empty_line_hits {
+            if hit.offset < threshold {
+                before.empty_line_hits.push(*hit);
+            } else {
+                after.empty_line_hits.push(*hit);
+            }
+        }
+        (before, after)
+    }
+
+    fn rebase(&mut self, source_shift: isize, y_shift: i32) {
+        if source_shift == 0 && y_shift == 0 {
+            return;
+        }
+        for span in &mut self.spans {
+            span.source = shift_layout_range(span.source.clone(), source_shift);
+            span.baseline += y_shift;
+            if let Some(target) = &mut span.style.footnote_target {
+                *target = shift_layout_value(*target, source_shift);
+            }
+            for character in &mut span.chars {
+                character.source = shift_layout_range(character.source.clone(), source_shift);
+            }
+        }
+        for checkbox in &mut self.checkboxes {
+            checkbox.source = shift_layout_value(checkbox.source, source_shift);
+            checkbox.rect.y += y_shift;
+        }
+        for block in &mut self.blocks {
+            block.source = shift_layout_range(block.source.clone(), source_shift);
+            block.y += y_shift;
+            for cell in &mut block.cells {
+                cell.source = shift_layout_range(cell.source.clone(), source_shift);
+                cell.rect.y += y_shift;
+            }
+        }
+        for hit in &mut self.empty_line_hits {
+            hit.offset = shift_layout_value(hit.offset, source_shift);
+            hit.y += y_shift;
+        }
+    }
+
+    fn extend_into(self, out: &mut DocLayout) {
+        out.spans.extend(self.spans);
+        out.checkboxes.extend(self.checkboxes);
+        out.blocks.extend(self.blocks);
+        out.empty_line_hits.extend(self.empty_line_hits);
+    }
+}
+
+fn shift_layout_value(value: usize, shift: isize) -> usize {
+    (value as isize + shift).max(0) as usize
+}
+
+fn shift_layout_range(range: Range<usize>, shift: isize) -> Range<usize> {
+    shift_layout_value(range.start, shift)..shift_layout_value(range.end, shift)
+}
+
+fn shift_layout_y(layout: &mut DocLayout, y_shift: i32) {
+    for span in &mut layout.spans {
+        span.baseline += y_shift;
+    }
+    for checkbox in &mut layout.checkboxes {
+        checkbox.rect.y += y_shift;
+    }
+    for block in &mut layout.blocks {
+        block.y += y_shift;
+        for cell in &mut block.cells {
+            cell.rect.y += y_shift;
+        }
+    }
+    for hit in &mut layout.empty_line_hits {
+        hit.y += y_shift;
+    }
+}
+
+fn blocks_compatible(
+    old: &RenderBlock,
+    old_source: &str,
+    new: &RenderBlock,
+    new_source: &str,
+) -> bool {
+    old.kind == new.kind
+        && old.quote_depth == new.quote_depth
+        && old.quote_groups == new.quote_groups
+        && old.details_start == new.details_start
+        && old.details_summary == new.details_summary
+        && std::mem::discriminant(&old.content) == std::mem::discriminant(&new.content)
+        && old_source.get(old.source.clone()) == new_source.get(new.source.clone())
+}
+
+fn incremental_layout(
+    base: IncrementalLayoutBase<'_>,
+    req: IncrementalLayoutRequest<'_>,
+    measurer: &mut dyn TextMeasurer,
+) -> Option<DocLayout> {
+    if !pl_markdown::incremental_safe(base.source)
+        || !pl_markdown::incremental_safe(req.source)
+        || base.layout.y_end < 0
+    {
+        return None;
+    }
+    let old_blocks = &base.doc.blocks;
+    let new_blocks = &req.doc.blocks;
+    let mut prefix = 0usize;
+    while prefix < old_blocks.len()
+        && prefix < new_blocks.len()
+        && blocks_compatible(
+            &old_blocks[prefix],
+            base.source,
+            &new_blocks[prefix],
+            req.source,
+        )
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < old_blocks.len() - prefix
+        && suffix < new_blocks.len() - prefix
+        && blocks_compatible(
+            &old_blocks[old_blocks.len() - 1 - suffix],
+            base.source,
+            &new_blocks[new_blocks.len() - 1 - suffix],
+            req.source,
+        )
+    {
+        suffix += 1;
+    }
+    // Only reuse geometry when both sides are anchored by real blocks; prepends and
+    // appends interact with trailing blank lines and use a full layout instead.
+    if prefix == 0
+        || suffix == 0
+        || prefix + suffix < 2
+        || prefix + suffix < old_blocks.len().min(new_blocks.len()) / 2
+        || prefix + suffix >= old_blocks.len() + new_blocks.len()
+    {
+        return None;
+    }
+    let old_mid_start = old_blocks
+        .get(prefix)
+        .map_or(base.source.len(), |block| block.source.start);
+    let new_mid_start = new_blocks
+        .get(prefix)
+        .map_or(req.source.len(), |block| block.source.start);
+    let old_suffix_start = suffix.checked_sub(1).map_or(base.source.len(), |index| {
+        old_blocks[old_blocks.len() - 1 - index].source.start
+    });
+    let new_suffix_start = suffix.checked_sub(1).map_or(req.source.len(), |index| {
+        new_blocks[new_blocks.len() - 1 - index].source.start
+    });
+    if old_mid_start > old_suffix_start || new_mid_start > new_suffix_start {
+        return None;
+    }
+    let old_y_at_suffix = match suffix.checked_sub(1) {
+        Some(index) => {
+            let source = old_blocks[old_blocks.len() - 1 - index].source.clone();
+            base.layout
+                .blocks
+                .iter()
+                .find(|block| block.source == source)?
+                .y
+        }
+        None => base.layout.y_end,
+    };
+    let old_y_at_mid = if prefix < old_blocks.len() {
+        let mid_source = old_blocks[prefix].source.clone();
+        base.layout
+            .blocks
+            .iter()
+            .find(|block| block.source == mid_source)?
+            .y
+    } else {
+        old_y_at_suffix
+    };
+    if old_y_at_mid > old_y_at_suffix || old_y_at_suffix > base.layout.y_end {
+        return None;
+    }
+
+    let (prefix_part, _) = LayoutPart::split_at(base.layout, old_mid_start);
+    let (_, mut suffix_part) = LayoutPart::split_at(base.layout, old_suffix_start);
+
+    let middle_blanks = blank_line_offsets(req.doc, req.source)
+        .into_iter()
+        .filter(|blank| blank.offset >= old_mid_start && blank.offset < new_suffix_start)
+        .collect::<Vec<_>>();
+    let mut env = LayoutEnv {
+        rect: req.rect,
+        start_y: 0,
+        image_dirs: req.image_dirs,
+        allow_remote: req.allow_remote,
+        collapsed: req.collapsed,
+    };
+    let mut middle = layout_blocks(
+        &new_blocks[prefix..new_blocks.len() - suffix],
+        req.source,
+        &middle_blanks,
+        new_blocks.get(new_blocks.len() - suffix),
+        &mut env,
+        measurer,
+    );
+    shift_layout_y(&mut middle, old_y_at_mid);
+    let new_y_at_suffix = old_y_at_mid + middle.height;
+
+    suffix_part.rebase(
+        new_suffix_start as isize - old_suffix_start as isize,
+        new_y_at_suffix - old_y_at_suffix,
+    );
+    let mut result = DocLayout::default();
+    prefix_part.extend_into(&mut result);
+    result.spans.extend(middle.spans);
+    result.checkboxes.extend(middle.checkboxes);
+    result.blocks.extend(middle.blocks);
+    result.empty_line_hits.extend(middle.empty_line_hits);
+    suffix_part.extend_into(&mut result);
+    push_footnote_hits(&mut result);
+    result.y_end = new_y_at_suffix + (base.layout.y_end - old_y_at_suffix);
+    result.height = (result.y_end - req.rect.y + 40).max(0);
+    Some(result)
 }
 
 #[derive(Debug, Clone)]
@@ -559,14 +883,59 @@ fn layout_with_images(
     allow_remote: bool,
     collapsed: &HashSet<usize>,
 ) -> DocLayout {
+    let start_y = rect.y + pl_core::WYSIWYG_TOP_PADDING - scroll_y;
+    let blank_offsets = blank_line_offsets(doc, source);
+    let mut env = LayoutEnv {
+        rect,
+        start_y,
+        image_dirs,
+        allow_remote,
+        collapsed,
+    };
+    let mut result = layout_blocks(
+        &doc.blocks,
+        source,
+        &blank_offsets,
+        None,
+        &mut env,
+        measurer,
+    );
+    push_footnote_hits(&mut result);
+    result.y_end = start_y + result.height;
+    result.height = (result.y_end - rect.y + 40).max(0);
+    result
+}
+
+/// Shared, immutable inputs for laying out a block range.
+struct LayoutEnv<'a> {
+    rect: RectI,
+    start_y: i32,
+    image_dirs: &'a [PathBuf],
+    allow_remote: bool,
+    collapsed: &'a HashSet<usize>,
+}
+
+/// Lay out a contiguous range of blocks at `start_y`, with geometry relative to that origin.
+fn layout_blocks(
+    blocks: &[pl_markdown::RenderBlock],
+    source: &str,
+    blank_offsets: &[BlankLine],
+    next_after: Option<&pl_markdown::RenderBlock>,
+    env: &mut LayoutEnv<'_>,
+    measurer: &mut dyn TextMeasurer,
+) -> DocLayout {
+    let rect = env.rect;
+    let start_y = env.start_y;
+    let image_dirs = env.image_dirs;
+    let allow_remote = env.allow_remote;
+    let collapsed = env.collapsed;
     let mut result = DocLayout::default();
     let x = rect.x;
     let max_width = rect.width.max(80) as f32;
-    let mut y = rect.y + pl_core::WYSIWYG_TOP_PADDING - scroll_y;
-    let blank_offsets = blank_line_offsets(doc, source);
+    let mut y = start_y;
     let mut blank_index = 0;
 
-    for (block_index, block) in doc.blocks.iter().enumerate() {
+    for (block_index, block) in blocks.iter().enumerate() {
         // A collapsed `<details>` keeps only its summary line; its content blocks take no part in layout or hit testing.
         if !block.details_summary
             && block
@@ -814,7 +1183,7 @@ fn layout_with_images(
                 let trailing = trailing_source_lines(block, source);
                 // Trailing blank lines belonging to this item in the source have only two cases: separating another list, or acting as a paragraph separator.
                 // The latter (for example a new paragraph after leaving a list) should be hidden like a blank line between ordinary paragraphs, taking no extra height.
-                let next_block = doc.blocks.get(block_index + 1);
+                let next_block = blocks.get(block_index + 1).or(next_after);
                 let followed_by_list = matches!(
                     next_block.map(|next| &next.kind),
                     Some(BlockKind::ListItem { .. })
@@ -1215,7 +1584,12 @@ fn layout_with_images(
         blank_index += 1;
     }
 
-    // Footnote references and definition labels act as jump links between the two.
+    result.height = (y - start_y).max(0);
+    result
+}
+
+/// Footnote references and definition labels act as jump links between the two.
+fn push_footnote_hits(result: &mut DocLayout) {
     let line_height = pl_theme::wysiwyg_line_height();
     let paragraph_line_height = pl_theme::wysiwyg_paragraph_line_height();
     for span in &result.spans {
@@ -1237,9 +1611,6 @@ fn layout_with_images(
             .footnote_hits
             .push(FootnoteHit { rect, target, role });
     }
-
-    result.height = (y - rect.y + 40).max(0);
-    result
 }
 
 /// Images are shown at their original size; they are scaled down proportionally when exceeding the available width or maximum height, never scaled up.
@@ -1272,14 +1643,37 @@ fn blank_line_offsets(doc: &RenderDoc, source: &str) -> Vec<BlankLine> {
         starts.push(start);
         start += line.len() + 1;
     }
-    let is_blank_outside_block = |index: usize| {
-        let start = starts[index];
-        lines[index].trim().is_empty()
-            && !doc
-                .blocks
-                .iter()
-                .any(|block| block.source.start <= start && start < block.source.end)
-    };
+    // Merge block source ranges once so each line's coverage check is O(1) instead of O(blocks).
+    let mut ranges: Vec<(usize, usize)> = doc
+        .blocks
+        .iter()
+        .map(|block| (block.source.start, block.source.end))
+        .collect();
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if end <= start {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    let mut range_index = 0usize;
+    let mut outside_block = Vec::with_capacity(lines.len());
+    for &start in &starts {
+        while range_index < merged.len() && merged[range_index].1 <= start {
+            range_index += 1;
+        }
+        let inside = range_index < merged.len() && merged[range_index].0 <= start;
+        outside_block.push(!inside);
+    }
+    let is_blank_outside_block =
+        |index: usize| lines[index].trim().is_empty() && outside_block[index];
 
     let mut result = Vec::new();
     let mut index = 0usize;
@@ -2558,6 +2952,121 @@ mod tests {
     use super::*;
     use rr_frame::DrawCommand;
 
+    fn assert_incremental_layout_parity(before: &str, after: &str) -> bool {
+        let rect = RectI::new(12, 20, 520, 400);
+        let collapsed = HashSet::new();
+        let old_doc = pl_markdown::parse(before);
+        let new_doc = pl_markdown::parse(after);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let old_layout = layout(&old_doc, before, rect, 0, &mut measurer);
+        let expected = layout(&new_doc, after, rect, 0, &mut measurer);
+        let Some(actual) = incremental_layout(
+            IncrementalLayoutBase {
+                source: before,
+                doc: &old_doc,
+                layout: &old_layout,
+            },
+            IncrementalLayoutRequest {
+                doc: &new_doc,
+                source: after,
+                rect,
+                image_dirs: &[],
+                allow_remote: true,
+                collapsed: &collapsed,
+            },
+            &mut measurer,
+        ) else {
+            return false;
+        };
+        assert_eq!(
+            actual.height, expected.height,
+            "height mismatch for {after:?}"
+        );
+        assert_eq!(actual.y_end, expected.y_end, "y_end mismatch for {after:?}");
+        assert_eq!(
+            actual.spans.len(),
+            expected.spans.len(),
+            "span count mismatch for {after:?}\nactual={:?}\nexpected={:?}",
+            actual
+                .spans
+                .iter()
+                .map(|s| (s.source.clone(), s.text.clone(), s.baseline, s.x))
+                .collect::<Vec<_>>(),
+            expected
+                .spans
+                .iter()
+                .map(|s| (s.source.clone(), s.text.clone(), s.baseline, s.x))
+                .collect::<Vec<_>>()
+        );
+        for (index, (left, right)) in actual.spans.iter().zip(expected.spans.iter()).enumerate() {
+            assert_eq!(left.x, right.x, "span x at {index}");
+            assert_eq!(left.baseline, right.baseline, "span baseline at {index}");
+            assert_eq!(left.width, right.width, "span width at {index}");
+            assert_eq!(left.font_size, right.font_size, "span font at {index}");
+            assert_eq!(left.source, right.source, "span source at {index}");
+            assert_eq!(left.text, right.text, "span text at {index}");
+            assert_eq!(left.chars.len(), right.chars.len(), "char count at {index}");
+            for (a, b) in left.chars.iter().zip(right.chars.iter()) {
+                assert_eq!(a.x, b.x, "char x at {index}");
+                assert_eq!(a.width, b.width, "char width at {index}");
+                assert_eq!(a.source, b.source, "char source at {index}");
+            }
+        }
+        assert_eq!(
+            actual.blocks.len(),
+            expected.blocks.len(),
+            "block count mismatch"
+        );
+        for (index, (left, right)) in actual.blocks.iter().zip(expected.blocks.iter()).enumerate() {
+            assert_eq!(left.y, right.y, "block y at {index}");
+            assert_eq!(left.height, right.height, "block height at {index}");
+            assert_eq!(left.x, right.x, "block x at {index}");
+            assert_eq!(left.width, right.width, "block width at {index}");
+            assert_eq!(left.source, right.source, "block source at {index}");
+        }
+        assert_eq!(actual.empty_line_hits.len(), expected.empty_line_hits.len());
+        for (left, right) in actual
+            .empty_line_hits
+            .iter()
+            .zip(expected.empty_line_hits.iter())
+        {
+            assert_eq!(*left, *right);
+        }
+        assert_eq!(actual.checkboxes.len(), expected.checkboxes.len());
+        for (left, right) in actual.checkboxes.iter().zip(expected.checkboxes.iter()) {
+            assert_eq!(left.rect, right.rect);
+            assert_eq!(left.source, right.source);
+        }
+        true
+    }
+
+    #[test]
+    fn incremental_layout_matches_full_layout_for_local_edits() {
+        let base = "# Title\n\nFirst paragraph with **bold** text.\n\nSecond paragraph.\n\n# End\n\nFinal paragraph.\n";
+        let mut reused = 0;
+        reused += usize::from(assert_incremental_layout_parity(
+            base,
+            &base.replace("First paragraph", "Changed paragraph"),
+        ));
+        reused += usize::from(assert_incremental_layout_parity(
+            base,
+            &base.replace(
+                "Second paragraph.",
+                "Much longer second paragraph with additional words.",
+            ),
+        ));
+        assert_incremental_layout_parity(base, &format!("{base}\n\nAppended paragraph.\n"));
+        reused += usize::from(assert_incremental_layout_parity(
+            base,
+            &base.replace("Second paragraph.", "日本語の段落 🎉"),
+        ));
+        reused += usize::from(assert_incremental_layout_parity(
+            base,
+            &base.replace("\n\nSecond paragraph.", ""),
+        ));
+        assert!(reused >= 4, "expected most local edits to reuse layout");
+    }
+
     #[test]
     fn emoji_piece_maps_back_to_shortcode_source() {
         let source = "Hi :smile:!";
@@ -3332,6 +3841,34 @@ mod tests {
         let revised = cache.get_or_layout(0, 2, source, rect, &markdown, &mut measurer);
         assert!(measurer.calls > after_first);
         assert_eq!(revised.height, first.height);
+    }
+
+    #[test]
+    fn layout_cache_reuses_unchanged_blocks_after_edit() {
+        let before = "# Title\n\nFirst paragraph with **bold** text.\n\nSecond paragraph.\n\n# End\n\nFinal paragraph.\n";
+        let after = before.replace("First paragraph", "Changed paragraph");
+        let rect = RectI::new(0, 0, 600, 400);
+        let markdown = MarkdownCache::new();
+        let incremental = LayoutCache::new();
+        let mut incremental_measurer = CountingMeasurer::default();
+        incremental.get_or_layout(0, 1, before, rect, &markdown, &mut incremental_measurer);
+        let before_edit = incremental_measurer.calls;
+        let reused =
+            incremental.get_or_layout(0, 2, &after, rect, &markdown, &mut incremental_measurer);
+
+        let fresh = LayoutCache::new();
+        let mut fresh_measurer = CountingMeasurer::default();
+        let full = fresh.get_or_layout(1, 1, &after, rect, &markdown, &mut fresh_measurer);
+
+        assert!(incremental_measurer.calls - before_edit < fresh_measurer.calls);
+        assert_eq!(reused.height, full.height);
+        assert_eq!(reused.spans.len(), full.spans.len());
+        for (left, right) in reused.spans.iter().zip(full.spans.iter()) {
+            assert_eq!(left.source, right.source);
+            assert_eq!(left.baseline, right.baseline);
+            assert_eq!(left.x, right.x);
+            assert_eq!(left.text, right.text);
+        }
     }
 
     #[test]

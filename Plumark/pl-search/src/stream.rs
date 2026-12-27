@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use pl_core::{SearchHit, SearchHitKind, SearchResult, SearchSnippet};
+use pl_core::{DocId, SearchHit, SearchHitKind, SearchResult, SearchSnippet};
 
 use crate::find_matches;
 
@@ -26,7 +26,7 @@ const CANCEL_CHECK_LINES: usize = 128;
 /// An in-memory document (demo or test fixture) that has no vault path.
 #[derive(Debug, Clone)]
 pub struct InMemoryDoc {
-    pub doc_index: usize,
+    pub doc_id: DocId,
     pub title: String,
     pub content: String,
 }
@@ -37,12 +37,12 @@ pub enum ActiveSearchDoc {
     /// A vault file whose live buffer is supplied here instead of being read from disk.
     Disk {
         relative: PathBuf,
-        doc_index: usize,
+        doc_id: Option<DocId>,
         content: String,
     },
     /// An in-memory document whose live buffer is supplied here.
     Memory {
-        doc_index: usize,
+        doc_id: DocId,
         content: String,
     },
     None,
@@ -127,7 +127,7 @@ fn snippet_for_line(line: &str, byte_start: usize, byte_end: usize, col: usize) 
 fn search_document(
     request: &SearchRequest,
     cancel: &SearchCancel,
-    doc_index: usize,
+    doc_id: Option<DocId>,
     title: &str,
     path: &Path,
     hits: &mut Vec<SearchResult>,
@@ -137,7 +137,7 @@ fn search_document(
         let col = title[..byte_start].chars().count();
         hits.push(SearchResult {
             hit: SearchHit {
-                doc_index,
+                doc_id,
                 kind: SearchHitKind::Filename,
                 byte_start,
                 byte_end,
@@ -166,7 +166,7 @@ fn search_document(
             let snippet = snippet_for_line(&line, byte_start, byte_end, col);
             hits.push(SearchResult {
                 hit: SearchHit {
-                    doc_index,
+                    doc_id,
                     kind: SearchHitKind::Content,
                     byte_start: line_start + byte_start,
                     byte_end: line_start + byte_end,
@@ -191,7 +191,7 @@ fn search_in_memory(
     request: &SearchRequest,
     cancel: &SearchCancel,
     source: &str,
-    doc_index: usize,
+    doc_id: Option<DocId>,
     title: &str,
     path: &Path,
     hits: &mut Vec<SearchResult>,
@@ -205,7 +205,7 @@ fn search_in_memory(
             let col = source[line_start..byte_start].chars().count();
             hits.push(SearchResult {
                 hit: SearchHit {
-                    doc_index,
+                    doc_id,
                     kind: SearchHitKind::Content,
                     byte_start,
                     byte_end,
@@ -225,7 +225,7 @@ fn search_in_memory(
 
     let mut offset = 0usize;
     let mut iter = source.split_inclusive('\n');
-    search_document(request, cancel, doc_index, title, path, hits, |_| {
+    search_document(request, cancel, doc_id, title, path, hits, |_| {
         let raw = iter.next()?;
         let line = raw
             .strip_suffix('\n')
@@ -243,7 +243,7 @@ fn search_disk_file(
     request: &SearchRequest,
     cancel: &SearchCancel,
     relative: &Path,
-    doc_index: usize,
+    doc_id: Option<DocId>,
     hits: &mut Vec<SearchResult>,
 ) -> bool {
     let absolute = request.vault_root.join(relative);
@@ -267,13 +267,13 @@ fn search_disk_file(
         if std::io::Read::read_to_string(&mut reader, &mut content).is_err() {
             return true;
         }
-        return search_in_memory(request, cancel, &content, doc_index, &title, relative, hits);
+        return search_in_memory(request, cancel, &content, doc_id, &title, relative, hits);
     }
 
     let mut offset = 0usize;
     let mut bytes_read = 0u64;
     let mut buffer = Vec::new();
-    search_document(request, cancel, doc_index, &title, relative, hits, |_| {
+    search_document(request, cancel, doc_id, &title, relative, hits, |_| {
         if bytes_read >= MAX_SEARCH_FILE_BYTES {
             return None;
         }
@@ -309,7 +309,7 @@ pub fn search_stream(request: &SearchRequest, cancel: &SearchCancel) -> Vec<Sear
     match &request.active_doc {
         ActiveSearchDoc::Disk {
             relative,
-            doc_index,
+            doc_id,
             content,
         } => {
             files.retain(|path| path != relative);
@@ -319,23 +319,23 @@ pub fn search_stream(request: &SearchRequest, cancel: &SearchCancel) -> Vec<Sear
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
             if !search_in_memory(
-                request, cancel, content, *doc_index, &title, relative, &mut hits,
+                request, cancel, content, *doc_id, &title, relative, &mut hits,
             ) {
                 return hits;
             }
         }
-        ActiveSearchDoc::Memory { doc_index, content } => {
+        ActiveSearchDoc::Memory { doc_id, content } => {
             let title = request
                 .in_memory_docs
                 .iter()
-                .find(|doc| doc.doc_index == *doc_index)
+                .find(|doc| doc.doc_id == *doc_id)
                 .map(|doc| doc.title.clone())
                 .unwrap_or_default();
-            in_memory.retain(|doc| doc.doc_index != *doc_index);
+            in_memory.retain(|doc| doc.doc_id != *doc_id);
             in_memory.insert(
                 0,
                 InMemoryDoc {
-                    doc_index: *doc_index,
+                    doc_id: *doc_id,
                     title,
                     content: content.clone(),
                 },
@@ -349,7 +349,7 @@ pub fn search_stream(request: &SearchRequest, cancel: &SearchCancel) -> Vec<Sear
             request,
             cancel,
             &doc.content,
-            doc.doc_index,
+            Some(doc.doc_id),
             &doc.title,
             Path::new(""),
             &mut hits,
@@ -364,7 +364,7 @@ pub fn search_stream(request: &SearchRequest, cancel: &SearchCancel) -> Vec<Sear
         if cancel.is_cancelled(request.generation) {
             return hits;
         }
-        if !search_disk_file(request, cancel, relative, usize::MAX, &mut hits) {
+        if !search_disk_file(request, cancel, relative, None, &mut hits) {
             return hits;
         }
     }
@@ -404,11 +404,13 @@ mod tests {
 
         let docs = vec![
             Doc {
+                id: DocId(0),
                 title: "a.md".to_owned(),
                 content: fs::read_to_string(root.join("a.md")).unwrap(),
                 path: None,
             },
             Doc {
+                id: DocId(1),
                 title: "b.md".to_owned(),
                 content: fs::read_to_string(root.join("b.md")).unwrap(),
                 path: None,
@@ -428,8 +430,8 @@ mod tests {
                     "count mismatch for {query} case_sensitive={case_sensitive}"
                 );
                 for (result, mut hit) in actual.iter().zip(expected.iter().copied()) {
-                    // Disk files are not loaded into AppState::docs, so they use a sentinel index.
-                    hit.doc_index = usize::MAX;
+                    // Disk files are not loaded into AppState::docs, so they carry no DocId.
+                    hit.doc_id = None;
                     assert_eq!(&result.hit, &hit, "hit mismatch for {query}");
                     if hit.kind == SearchHitKind::Content {
                         assert!(!result.snippet.matched.is_empty());
@@ -453,11 +455,11 @@ mod tests {
         let mut request = disk_request(&root, "review", false);
         request.active_doc = ActiveSearchDoc::Disk {
             relative: PathBuf::from("b.md"),
-            doc_index: usize::MAX,
+            doc_id: None,
             content: "live review".to_owned(),
         };
         request.in_memory_docs.push(InMemoryDoc {
-            doc_index: 0,
+            doc_id: DocId(0),
             title: "Memory".to_owned(),
             content: "memory review".to_owned(),
         });
@@ -465,7 +467,7 @@ mod tests {
         assert_eq!(results.len(), 3);
         assert_eq!(results[0].path, PathBuf::from("b.md"));
         assert_eq!(results[0].hit.byte_start, 5);
-        assert_eq!(results[1].hit.doc_index, 0);
+        assert_eq!(results[1].hit.doc_id, Some(DocId(0)));
         assert_eq!(results[2].path, PathBuf::from("a.md"));
 
         let _ = fs::remove_dir_all(&root);

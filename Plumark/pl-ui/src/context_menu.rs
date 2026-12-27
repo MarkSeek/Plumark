@@ -148,7 +148,7 @@ mod tests {
     #[test]
     fn list_items_are_disabled_for_chat() {
         let mut state = AppState::default();
-        state.active_editor.lines = vec!["hello world".to_owned()];
+        state.active_editor.lines = vec!["hello world".to_owned()].into();
         state.select_document_range(0, 5);
         assert!(is_enabled(&state, TextTarget::Source, 3));
         assert!(is_enabled(&state, TextTarget::Source, 7));

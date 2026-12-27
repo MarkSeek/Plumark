@@ -368,10 +368,9 @@ fn session_state(state: &AppState) -> pl_config::SessionState {
         let session_tab = match target {
             TabTarget::Journals => pl_config::SessionTab::Journals,
             TabTarget::Calendar => pl_config::SessionTab::Calendar,
-            TabTarget::Doc(index) => {
+            TabTarget::Doc(id) => {
                 let Some(path) = state
-                    .docs
-                    .get(*index)
+                    .doc_by_id(*id)
                     .and_then(|doc| doc.path.as_deref())
                     .and_then(|path| path.strip_prefix(&state.vault_root).ok())
                 else {
@@ -381,6 +380,7 @@ fn session_state(state: &AppState) -> pl_config::SessionState {
             }
         };
         tabs.push(session_tab);
+        // Only record editor state when the tab is actually persisted, keeping `tab_editors` aligned with `tabs`.
         if let Some(editor) = state.editor_for_tab(*target) {
             tab_editors.push(pl_config::TabEditorState {
                 source_cursor: editor.document_offset(),
@@ -388,6 +388,8 @@ fn session_state(state: &AppState) -> pl_config::SessionState {
                 doc_scroll_y: editor.doc_scroll_y,
                 wysiwyg_scroll_y: editor.wysiwyg_scroll_y,
             });
+        } else {
+            tab_editors.push(pl_config::TabEditorState::default());
         }
     }
     pl_config::SessionState {
@@ -453,8 +455,8 @@ fn restore_session(state: &mut AppState, session: pl_config::SessionState) {
         state.set_mode(session.view_mode);
         return;
     }
-    // When switching vaults, clear the old tabs first so documents from the previous vault do not leak into the new session.
-    state.close_all_tabs();
+    // When switching vaults, clear the old documents and tabs so nothing from the previous vault leaks into the new session.
+    state.clear_vault_documents();
     state.set_tree_state(session.tree_root_expanded, session.expanded_dirs);
     if session.tabs.is_empty() {
         state.open_journals();
@@ -709,7 +711,7 @@ impl App for PlumarkApp {
             self.state.active_editor.cursor_col,
             self.state.active_editor.wysiwyg_cursor,
             self.state.active_editor.doc_revision,
-            self.state.active_doc_index,
+            self.state.active_doc_key,
         );
         let editor_target_before = self.state.active_editor_target;
         // Pure hovering does not change the journal body; skipping the projection avoids copying the whole source on every move.
@@ -724,7 +726,7 @@ impl App for PlumarkApp {
             self.state.active_editor.cursor_col,
             self.state.active_editor.wysiwyg_cursor,
             self.state.active_editor.doc_revision,
-            self.state.active_doc_index,
+            self.state.active_doc_key,
         );
         // A tab switch installs a different Editor with its own scroll position; do not
         // override it with a scroll-to-caret pass triggered by the changed cursor fields.
@@ -1018,9 +1020,9 @@ impl PlumarkApp {
             lines.push(String::new());
         }
         let virtual_index = pl_view::journals::doc_index(&self.state, day_index);
-        self.state.active_editor.lines = lines;
+        self.state.active_editor.lines = lines.into();
         self.state.bump_doc_revision();
-        self.state.active_doc_index = virtual_index;
+        self.state.active_doc_key = virtual_index;
         self.state.clear_edit_history();
         self.state.set_document_cursor(cursor, false);
         if let Some(selection) = selection {
@@ -1095,6 +1097,21 @@ impl PlumarkApp {
             journals.revision = revision;
         }
         self.journal_day = Some(day_index);
+    }
+
+    /// Explicit save (Ctrl+S): persist the active document and journal day even when auto-save is disabled.
+    fn save_document_now(&mut self) {
+        if let Some(day_index) = self.journal_day {
+            if self.state.is_journals_active() {
+                self.sync_journal_day();
+            }
+            self.flush_journal_day(day_index);
+        }
+        self.state.project_current_doc();
+        self.state.write_current_doc_to_disk();
+        self.auto_save_deadline = None;
+        self.auto_save_revision = self.state.active_editor.content_revision;
+        self.persist_state();
     }
 
     /// Select a vault folder through the system dialog, scan it, and switch to that vault's own session.
@@ -2701,11 +2718,12 @@ impl PlumarkApp {
         } else {
             self.state.vault_root.join(path)
         };
-        let index = self.state.docs.iter().position(|doc| {
-            doc.path.as_deref() == Some(absolute.as_path()) || doc.title == path_part
-        });
-        if let Some(index) = index {
-            self.state.open_doc(index);
+        let id =
+            self.state.docs.iter().find(|doc| {
+                doc.path.as_deref() == Some(absolute.as_path()) || doc.title == path_part
+            });
+        if let Some(id) = id.map(|doc| doc.id) {
+            self.state.open_doc(id);
         } else if absolute.exists() {
             self.state.open_path(path);
         } else {
@@ -3486,15 +3504,15 @@ impl PlumarkApp {
             return;
         }
         if let Some(index) = ids::related_doc_index(id) {
-            let Some(doc_index) = self
+            let Some(doc_id) = self
                 .state
                 .related_items()
                 .get(index)
-                .map(|item| item.doc_index)
+                .map(|item| item.doc_id)
             else {
                 return;
             };
-            self.state.open_doc(doc_index);
+            self.state.open_doc(doc_id);
             focus.focus(pane_id(self.state.active_editor.active_pane));
             return;
         }
@@ -3553,7 +3571,7 @@ impl PlumarkApp {
                         self.state.open_calendar();
                         focus.focus(ids::CALENDAR_PANE);
                     }
-                    TabTarget::Doc(doc_index) => self.state.open_doc(doc_index),
+                    TabTarget::Doc(doc_id) => self.state.open_doc(doc_id),
                 }
             }
             return;
@@ -3963,7 +3981,13 @@ impl PlumarkApp {
     }
 
     /// Replace whole source lines and place the caret at the given line and column; keep the undo record.
-    fn replace_lines(&mut self, lines: Vec<String>, cursor_line: usize, cursor_col: usize) {
+    fn replace_lines(
+        &mut self,
+        lines: impl Into<Vec<String>>,
+        cursor_line: usize,
+        cursor_col: usize,
+    ) {
+        let lines = lines.into();
         let source = lines.join("\n");
         let old_len = self.state.source_text().len();
         self.state.replace_document_bytes(0, old_len, &source);
@@ -4132,20 +4156,20 @@ impl PlumarkApp {
         }
         let source = self.state.source_text();
         let active_doc = match self.state.searchable_active_doc() {
-            Some(doc_index) => match self.state.active_doc_path() {
+            Some(doc_id) => match self.state.active_doc_path() {
                 Some(absolute) => match absolute.strip_prefix(&self.state.vault_root) {
                     Ok(relative) => pl_search::ActiveSearchDoc::Disk {
                         relative: relative.to_path_buf(),
-                        doc_index,
+                        doc_id: Some(doc_id),
                         content: source,
                     },
                     Err(_) => pl_search::ActiveSearchDoc::Memory {
-                        doc_index,
+                        doc_id,
                         content: source,
                     },
                 },
                 None => pl_search::ActiveSearchDoc::Memory {
-                    doc_index,
+                    doc_id,
                     content: source,
                 },
             },
@@ -4155,10 +4179,9 @@ impl PlumarkApp {
             .state
             .docs
             .iter()
-            .enumerate()
-            .filter(|(_, doc)| doc.path.is_none())
-            .map(|(doc_index, doc)| pl_search::InMemoryDoc {
-                doc_index,
+            .filter(|doc| doc.path.is_none())
+            .map(|doc| pl_search::InMemoryDoc {
+                doc_id: doc.id,
                 title: doc.title.clone(),
                 content: doc.content.clone(),
             })
@@ -4236,7 +4259,9 @@ impl PlumarkApp {
                 self.state.open_path(&result.path);
             }
         } else {
-            self.state.open_doc(hit.doc_index);
+            if let Some(doc_id) = hit.doc_id {
+                self.state.open_doc(doc_id);
+            }
         }
         if hit.kind == pl_core::SearchHitKind::Filename {
             self.state.search.selected = index;
@@ -4438,6 +4463,10 @@ impl PlumarkApp {
         }
         if command && (key == "," || key == "Comma" || key == "<") {
             self.open_settings(focus);
+            return;
+        }
+        if command && key.eq_ignore_ascii_case("s") {
+            self.save_document_now();
             return;
         }
         if self.state.emoji_picker.open {
@@ -4914,6 +4943,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pl_core::DocId;
 
     #[test]
     fn splitter_hits_request_resize_cursor() {
@@ -5169,8 +5199,8 @@ mod tests {
         };
         app.state.docs = pl_core::mock::docs();
         app.state.tabs = pl_core::mock::initial_tabs();
-        app.state.active_editor.lines = vec!["hello world".to_owned()];
-        app.state.active_editor_target = Some(pl_core::TabTarget::Doc(0));
+        app.state.active_editor.lines = vec!["hello world".to_owned()].into();
+        app.state.active_editor_target = Some(pl_core::TabTarget::Doc(DocId(0)));
         app.state.chat_input.set_text("hello world");
         app
     }
@@ -5309,9 +5339,9 @@ mod tests {
         let (mut app, root) = temp_vault_app();
         app.state.docs.clear();
         app.state.tabs.clear();
-        app.state.active_doc_index = 0;
+        app.state.active_doc_key = 0;
         app.state.active_tab = 0;
-        app.state.active_editor.lines.clear();
+        app.state.active_editor.lines = Vec::new().into();
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("first.md"), "# first").unwrap();
         std::fs::write(root.join("second.md"), "# second\n\nbody").unwrap();
@@ -5475,9 +5505,9 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
-        app.state.tabs = vec![TabTarget::Doc(0), TabTarget::Doc(1)];
+        app.state.tabs = vec![TabTarget::Doc(DocId(0)), TabTarget::Doc(DocId(1))];
         app.state.active_tab = 0;
-        app.state.active_editor_target = Some(TabTarget::Doc(0));
+        app.state.active_editor_target = Some(TabTarget::Doc(DocId(0)));
         app.state.editors.clear();
         app.state.active_editor.doc_scroll_y = 180;
         app.state.active_editor.wysiwyg_scroll_y = 240;
@@ -5682,15 +5712,16 @@ mod tests {
             .content
             .split('\n')
             .map(str::to_owned)
-            .collect();
-        let expected = app.state.related_items()[0].doc_index;
+            .collect::<Vec<_>>()
+            .into();
+        let expected = app.state.related_items()[0].doc_id;
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
 
         app.handle_click(Some(ids::RELATED_TAB), &mut focus, &mut measurer);
         assert_eq!(app.state.side_panel_page, SidePanelPage::Related);
         app.handle_click(Some(ids::related_doc(0)), &mut focus, &mut measurer);
-        assert_eq!(app.state.active_doc_index, expected);
+        assert_eq!(app.state.active_doc_id(), Some(expected));
         assert_eq!(
             app.state.active_tab_target(),
             Some(TabTarget::Doc(expected))
@@ -5733,7 +5764,8 @@ mod tests {
             "# Recent".to_owned(),
             "## headline2".to_owned(),
             "- [ ] todo".to_owned(),
-        ];
+        ]
+        .into();
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
         app.handle_click(Some(ids::related_detail_row(1)), &mut focus, &mut measurer);
@@ -5749,7 +5781,8 @@ mod tests {
     fn clicking_footnote_jump_moves_editor_cursor_to_target() {
         let mut app = test_app();
         let source = "A footnote[^1].\n\n[^1]: Footnote body.\n";
-        app.state.active_editor.lines = source.lines().map(str::to_owned).collect();
+        app.state.active_editor.lines =
+            source.lines().map(str::to_owned).collect::<Vec<_>>().into();
         app.state.active_editor.doc_revision += 1;
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
@@ -5782,7 +5815,7 @@ mod tests {
             body.push_str(&format!("Line {i} with some text.\n\n"));
         }
         body.push_str("A footnote[^1].\n\n[^1]: Footnote body.\n");
-        app.state.active_editor.lines = body.lines().map(str::to_owned).collect();
+        app.state.active_editor.lines = body.lines().map(str::to_owned).collect::<Vec<_>>().into();
         app.state.active_editor.doc_revision += 1;
         let source = app.state.source_text();
         let definition = source.find("[^1]:").unwrap();
@@ -5802,7 +5835,7 @@ mod tests {
         assert!(max_scroll > 0);
         assert!(app.state.active_editor.wysiwyg_scroll_y <= max_scroll);
         let layout = app.layout_cache.get_or_layout_with_images_and_details(
-            app.state.active_doc_index,
+            app.state.active_doc_key,
             app.state.active_editor.doc_revision,
             &source,
             text_rect,
@@ -5845,7 +5878,8 @@ mod tests {
             "# Recent".to_owned(),
             "## headline2".to_owned(),
             "- [ ] todo".to_owned(),
-        ];
+        ]
+        .into();
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
         app.handle_click(Some(ids::related_detail_row(2)), &mut focus, &mut measurer);
@@ -5869,7 +5903,8 @@ mod tests {
             "- [ ] task 4".to_owned(),
             "- [ ] task 5".to_owned(),
             "- [ ] task 6".to_owned(),
-        ];
+        ]
+        .into();
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
         app.handle_click(Some(ids::related_detail_row(7)), &mut focus, &mut measurer);
@@ -6096,7 +6131,10 @@ mod tests {
     fn wheel_delta_is_inverted_before_scrolling() {
         let mut app = test_app();
         app.state.resize(1112, 647);
-        app.state.active_editor.lines = (0..200).map(|index| format!("line {index}")).collect();
+        app.state.active_editor.lines = (0..200)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .into();
         app.state.set_mode(ViewMode::Source);
         app.state.active_editor.doc_scroll_y = 100;
         let mut focus = FocusState::default();
@@ -6141,7 +6179,7 @@ mod tests {
     fn repeated_enter_keeps_source_caret_visible() {
         let mut app = test_app();
         app.state.resize(1112, 647);
-        app.state.active_editor.lines = vec!["start".to_owned()];
+        app.state.active_editor.lines = vec!["start".to_owned()].into();
         app.state.active_editor.doc_revision += 1;
         app.state.set_mode(ViewMode::Source);
         app.state.active_editor.cursor_line = 0;
@@ -6162,7 +6200,7 @@ mod tests {
                 &mut measurer,
             );
             let layout = app.source_cache.get_or_layout(
-                app.state.active_doc_index,
+                app.state.active_doc_key,
                 app.state.active_editor.doc_revision,
                 &app.state.active_editor.lines,
                 pl_view::editor_text_rect(source),
@@ -6197,7 +6235,7 @@ mod tests {
     fn repeated_enter_keeps_wysiwyg_caret_visible() {
         let mut app = test_app();
         app.state.resize(1112, 647);
-        app.state.active_editor.lines = vec!["start".to_owned()];
+        app.state.active_editor.lines = vec!["start".to_owned()].into();
         app.state.active_editor.doc_revision += 1;
         app.state.set_mode(ViewMode::Wysiwyg);
         let mut focus = FocusState::default();
@@ -6217,7 +6255,7 @@ mod tests {
             );
             let source = app.state.source_text();
             let layout = app.layout_cache.get_or_layout_with_images_and_details(
-                app.state.active_doc_index,
+                app.state.active_doc_key,
                 app.state.active_editor.doc_revision,
                 &source,
                 pl_view::editor_text_rect(pane),
@@ -6247,7 +6285,8 @@ mod tests {
         app.state.resize(1112, 647);
         app.state.active_editor.lines = (0..200)
             .map(|index| format!("## Heading {index}"))
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         app.state.active_editor.doc_revision += 1;
         app.state.set_mode(ViewMode::Split);
         let mut focus = FocusState::default();
@@ -6495,7 +6534,7 @@ mod tests {
             .search
             .hits
             .iter()
-            .any(|result| result.hit.doc_index != app.state.active_doc_index));
+            .any(|result| result.hit.doc_id != app.state.active_doc_id()));
     }
 
     #[test]
@@ -6787,7 +6826,7 @@ mod tests {
 
         app.handle_key("Enter", None, &mut focus);
         assert!(!app.state.search.open);
-        assert_eq!(app.state.active_doc_index, hit.doc_index);
+        assert_eq!(app.state.active_doc_id(), hit.doc_id);
         assert_eq!(
             app.state.selection_range(),
             Some((hit.byte_start, hit.byte_end))
@@ -6984,7 +7023,7 @@ mod tests {
     #[test]
     fn case_toggle_changes_hit_count() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["Review review".to_owned()];
+        app.state.active_editor.lines = vec!["Review review".to_owned()].into();
         let mut focus = FocusState::default();
         press_ctrl(&mut app, "p", &mut focus);
         type_search(&mut app, "review", &mut focus);
@@ -6993,7 +7032,7 @@ mod tests {
             .search
             .hits
             .iter()
-            .filter(|result| result.hit.doc_index == app.state.active_doc_index)
+            .filter(|result| result.hit.doc_id == app.state.active_doc_id())
             .collect();
         assert_eq!(active_hits.len(), 2);
 
@@ -7005,7 +7044,7 @@ mod tests {
             .search
             .hits
             .iter()
-            .filter(|result| result.hit.doc_index == app.state.active_doc_index)
+            .filter(|result| result.hit.doc_id == app.state.active_doc_id())
             .map(|result| result.hit)
             .collect();
         assert_eq!(active_hits.len(), 1);
@@ -7072,8 +7111,9 @@ mod tests {
     #[test]
     fn filename_hit_opens_document_without_content_selection() {
         let mut app = test_app();
-        let index = app.state.docs.len();
+        let id = DocId::next();
         app.state.docs.push(mock::Doc {
+            id,
             title: "Special Report".to_owned(),
             content: String::new(),
             path: None,
@@ -7088,13 +7128,13 @@ mod tests {
             .hits
             .iter()
             .position(|result| {
-                result.hit.doc_index == index && result.hit.kind == pl_core::SearchHitKind::Filename
+                result.hit.doc_id == Some(id) && result.hit.kind == pl_core::SearchHitKind::Filename
             })
             .expect("filename should match");
         app.state.search.selected = filename_index;
         app.handle_key("Enter", None, &mut focus);
 
-        assert_eq!(app.state.active_doc_index, index);
+        assert_eq!(app.state.active_doc_id(), Some(id));
         assert_eq!(app.state.selection_range(), None);
         assert!(app.state.search_matches_in_active_doc().is_empty());
     }
@@ -7111,7 +7151,7 @@ mod tests {
         app.state.docs.clear();
         app.state.tabs.clear();
         app.state.active_tab = 0;
-        app.state.active_doc_index = 0;
+        app.state.active_doc_key = 0;
         app.state
             .set_file_tree(root.clone(), pl_vault::scan_tree(&root));
         app.state.open_path(Path::new("notes/opened.md"));
@@ -7163,8 +7203,8 @@ mod tests {
         app.state.docs.clear();
         app.state.tabs.clear();
         app.state.active_tab = 0;
-        app.state.active_doc_index = 0;
-        app.state.active_editor.lines.clear();
+        app.state.active_doc_key = 0;
+        app.state.active_editor.lines = Vec::new().into();
         app.state
             .set_file_tree(root.clone(), pl_vault::scan_tree(&root));
         let mut focus = FocusState::default();
@@ -7252,7 +7292,7 @@ mod tests {
     #[test]
     fn ctrl_b_wraps_and_unwraps_markdown_selection() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["hello".to_owned()];
+        app.state.active_editor.lines = vec!["hello".to_owned()].into();
         app.state.select_document_range(0, 5);
         let mut focus = FocusState::default();
         focus.focus(ids::EDITOR);
@@ -7268,7 +7308,7 @@ mod tests {
     #[test]
     fn ctrl_b_near_multibyte_character_does_not_panic() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["€€€€".to_owned()];
+        app.state.active_editor.lines = vec!["€€€€".to_owned()].into();
         app.state.set_document_cursor(3, false);
         let mut focus = FocusState::default();
         focus.focus(ids::EDITOR);
@@ -7278,7 +7318,7 @@ mod tests {
         assert_eq!(app.state.selection_range(), Some((5, 5)));
 
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["**€€€€".to_owned()];
+        app.state.active_editor.lines = vec!["**€€€€".to_owned()].into();
         app.state.set_document_cursor(2, false);
         let mut focus = FocusState::default();
         focus.focus(ids::EDITOR);
@@ -7482,7 +7522,11 @@ mod tests {
             ),
         ];
         for (id, initial, expected) in cases {
-            app.state.active_editor.lines = initial.into_iter().map(str::to_owned).collect();
+            app.state.active_editor.lines = initial
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+                .into();
             app.state.active_editor.doc_revision += 1;
             let len = app.state.source_text().len();
             app.state.select_document_range(0, len);
@@ -7498,7 +7542,7 @@ mod tests {
     #[test]
     fn selection_toolbar_formats_current_selection() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["hello".to_owned()];
+        app.state.active_editor.lines = vec!["hello".to_owned()].into();
         app.state.active_editor.doc_revision += 1;
         app.state.select_document_range(0, 5);
         app.state
@@ -7522,7 +7566,7 @@ mod tests {
         ];
         for (id, expected) in cases {
             let mut app = test_app();
-            app.state.active_editor.lines = vec!["hello".to_owned()];
+            app.state.active_editor.lines = vec!["hello".to_owned()].into();
             app.state.active_editor.doc_revision += 1;
             app.state.select_document_range(0, 5);
             app.state
@@ -7622,7 +7666,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
-        app.state.tabs = (0..4).map(TabTarget::Doc).collect();
+        app.state.tabs = (0..4).map(|index| TabTarget::Doc(DocId(index))).collect();
         app.state.active_tab = 3;
         assert!(app.state.open_tab_context_menu((10, 20), 1));
 
@@ -7634,7 +7678,11 @@ mod tests {
 
         assert_eq!(
             app.state.tabs,
-            vec![TabTarget::Doc(1), TabTarget::Doc(2), TabTarget::Doc(3)]
+            vec![
+                TabTarget::Doc(DocId(1)),
+                TabTarget::Doc(DocId(2)),
+                TabTarget::Doc(DocId(3))
+            ]
         );
         assert_eq!(app.state.active_tab, 2);
         assert!(app.state.tab_context_menu().is_none());
@@ -7650,7 +7698,7 @@ mod tests {
         }
         app.state.vault_root = PathBuf::from("vault");
         app.state.docs[0].path = Some(PathBuf::from("vault/notes/a.md"));
-        app.state.tabs = vec![TabTarget::Doc(0), TabTarget::Doc(1)];
+        app.state.tabs = vec![TabTarget::Doc(DocId(0)), TabTarget::Doc(DocId(1))];
 
         assert!(app.state.open_tab_context_menu((10, 20), 0));
         app.handle_click(
@@ -7766,10 +7814,16 @@ mod tests {
         assert!(app.state.is_tree_root_expanded());
         assert!(app.state.expanded_tree_dirs().is_empty());
 
-        // Close folder: return to the empty state.
+        // Close folder: return to the empty state with no leaked document or editor state.
         app.handle_click(Some(ids::VAULT_CLOSE_FOLDER), &mut focus, &mut measurer);
         assert!(app.state.vault_root.as_os_str().is_empty());
         assert!(app.state.file_tree.is_empty());
+        assert!(app.state.docs.is_empty());
+        assert!(app.state.tabs.is_empty());
+        assert!(app.state.editors.is_empty());
+        assert!(app.state.recent_entries().is_empty());
+        assert!(app.state.search.hits.is_empty());
+        assert!(app.state.journals().is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -7799,7 +7853,7 @@ mod tests {
         );
         app.state.docs.clear();
         app.state.tabs.clear();
-        app.state.active_doc_index = 0;
+        app.state.active_doc_key = 0;
         app.state.active_tab = 0;
         app.state.open_path(Path::new("old.md"));
         app.state
@@ -7810,7 +7864,7 @@ mod tests {
 
         app.commit_tree_edit();
 
-        assert_eq!(app.state.tabs, vec![TabTarget::Doc(0)]);
+        assert_eq!(app.state.tabs, vec![TabTarget::Doc(app.state.docs[0].id)]);
         assert_eq!(app.state.docs[0].title, "new.md");
         assert_eq!(
             app.state.docs[0].path.as_deref(),
@@ -7854,7 +7908,7 @@ mod tests {
     #[test]
     fn wysiwyg_enter_creates_a_new_paragraph() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["body".to_owned()];
+        app.state.active_editor.lines = vec!["body".to_owned()].into();
         app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor(app.state.source_text().len());
         let mut focus = FocusState::default();
@@ -7864,7 +7918,7 @@ mod tests {
 
         let caret_baseline = |app: &PlumarkApp, measurer: &mut rr_shell::ApproxMeasurer| {
             let layout = app.layout_cache.get_or_layout(
-                app.state.active_doc_index,
+                app.state.active_doc_key,
                 app.state.active_editor.doc_revision,
                 &app.state.source_text(),
                 rect,
@@ -7898,7 +7952,7 @@ mod tests {
     fn wysiwyg_hash_space_places_caret_at_heading_text_start() {
         let mut app = test_app();
         app.state.mode = pl_core::ViewMode::Wysiwyg;
-        app.state.active_editor.lines = vec![String::new(), "Body".to_owned()];
+        app.state.active_editor.lines = vec![String::new(), "Body".to_owned()].into();
         app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor(0);
         let mut focus = FocusState::default();
@@ -7918,7 +7972,7 @@ mod tests {
 
         let rect = pl_view::editor_text_rect(pl_view::panes(&app.state).1);
         let layout = app.layout_cache.get_or_layout(
-            app.state.active_doc_index,
+            app.state.active_doc_key,
             app.state.active_editor.doc_revision,
             &app.state.source_text(),
             rect,
@@ -7944,7 +7998,7 @@ mod tests {
             &mut measurer,
         );
         let layout = app.layout_cache.get_or_layout(
-            app.state.active_doc_index,
+            app.state.active_doc_key,
             app.state.active_editor.doc_revision,
             &app.state.source_text(),
             rect,
@@ -7960,7 +8014,7 @@ mod tests {
     #[test]
     fn wysiwyg_shift_enter_inserts_hard_break() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["bodyend".to_owned()];
+        app.state.active_editor.lines = vec!["bodyend".to_owned()].into();
         app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor("body".len());
         let mut focus = FocusState::default();
@@ -7979,7 +8033,7 @@ mod tests {
     #[test]
     fn wysiwyg_enter_continues_ordered_list() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["1. first".to_owned()];
+        app.state.active_editor.lines = vec!["1. first".to_owned()].into();
         app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor(app.state.source_text().len());
         let mut focus = FocusState::default();
@@ -8005,7 +8059,7 @@ mod tests {
     #[test]
     fn full_list_exit_flow_via_events() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec![String::new()];
+        app.state.active_editor.lines = vec![String::new()].into();
         app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor(0);
         let mut focus = FocusState::default();
@@ -8062,7 +8116,7 @@ mod tests {
 
         let rect = pl_view::editor_text_rect(pl_view::panes(&app.state).1);
         let layout = app.layout_cache.get_or_layout(
-            app.state.active_doc_index,
+            app.state.active_doc_key,
             app.state.active_editor.doc_revision,
             &app.state.source_text(),
             rect,
@@ -8110,7 +8164,8 @@ mod tests {
             "> quote 1".to_owned(),
             String::new(),
             "> quote 2".to_owned(),
-        ];
+        ]
+        .into();
         app.state.active_editor.doc_revision += 1;
         app.state
             .set_wysiwyg_cursor(app.state.active_editor.lines[0].len());
@@ -8133,7 +8188,7 @@ mod tests {
 
         let rect = pl_view::editor_text_rect(pl_view::panes(&app.state).1);
         let layout = app.layout_cache.get_or_layout(
-            app.state.active_doc_index,
+            app.state.active_doc_key,
             app.state.active_editor.doc_revision,
             &app.state.source_text(),
             rect,
@@ -8154,7 +8209,7 @@ mod tests {
     #[test]
     fn quote_enter_then_click_and_type_keeps_marker_after_insertion() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["> abc1".to_owned(), "> abc2".to_owned()];
+        app.state.active_editor.lines = vec!["> abc1".to_owned(), "> abc2".to_owned()].into();
         app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor(6);
         let mut focus = FocusState::default();
@@ -8176,7 +8231,7 @@ mod tests {
 
         let rect = pl_view::editor_text_rect(pl_view::panes(&app.state).1);
         let layout = app.layout_cache.get_or_layout(
-            app.state.active_doc_index,
+            app.state.active_doc_key,
             app.state.active_editor.doc_revision,
             &app.state.source_text(),
             rect,
@@ -8212,7 +8267,7 @@ mod tests {
     #[test]
     fn empty_list_item_enter_ends_list_even_with_stale_shift() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["* bar".to_owned(), "- ".to_owned()];
+        app.state.active_editor.lines = vec!["* bar".to_owned(), "- ".to_owned()].into();
         app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor(app.state.source_text().len());
         let mut focus = FocusState::default();
@@ -8237,7 +8292,7 @@ mod tests {
         );
         let rect = pl_view::editor_text_rect(pl_view::panes(&app.state).1);
         let layout = app.layout_cache.get_or_layout(
-            app.state.active_doc_index,
+            app.state.active_doc_key,
             app.state.active_editor.doc_revision,
             &app.state.source_text(),
             rect,
@@ -8261,7 +8316,11 @@ mod tests {
             ),
         ] {
             let mut app = test_app();
-            app.state.active_editor.lines = lines.into_iter().map(str::to_owned).collect();
+            app.state.active_editor.lines = lines
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+                .into();
             app.state.active_editor.doc_revision += 1;
             let marker_end = app.state.byte_from_line_col(1, usize::MAX);
             app.state.set_wysiwyg_cursor(marker_end);
@@ -8293,7 +8352,7 @@ mod tests {
 
             let rect = pl_view::editor_text_rect(pl_view::panes(&app.state).1);
             let layout = app.layout_cache.get_or_layout(
-                app.state.active_doc_index,
+                app.state.active_doc_key,
                 app.state.active_editor.doc_revision,
                 &app.state.source_text(),
                 rect,
@@ -8313,7 +8372,7 @@ mod tests {
     #[test]
     fn wysiwyg_typing_trailing_space_advances_caret() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["body".to_owned()];
+        app.state.active_editor.lines = vec!["body".to_owned()].into();
         app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor(app.state.source_text().len());
         let mut focus = FocusState::default();
@@ -8323,7 +8382,7 @@ mod tests {
 
         let mut caret_x = |app: &PlumarkApp| {
             let layout = app.layout_cache.get_or_layout(
-                app.state.active_doc_index,
+                app.state.active_doc_key,
                 app.state.active_editor.doc_revision,
                 &app.state.source_text(),
                 rect,
@@ -8346,7 +8405,7 @@ mod tests {
     #[test]
     fn wysiwyg_enter_on_empty_list_item_ends_list_and_starts_paragraph() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["First item".to_owned(), "- ".to_owned()];
+        app.state.active_editor.lines = vec!["First item".to_owned(), "- ".to_owned()].into();
         app.state.active_editor.doc_revision += 1;
         app.state.set_wysiwyg_cursor(app.state.source_text().len());
         let mut focus = FocusState::default();
@@ -8375,7 +8434,7 @@ mod tests {
 
         let rect = pl_view::editor_text_rect(pl_view::panes(&app.state).1);
         let layout = app.layout_cache.get_or_layout(
-            app.state.active_doc_index,
+            app.state.active_doc_key,
             app.state.active_editor.doc_revision,
             &app.state.source_text(),
             rect,
@@ -8399,7 +8458,8 @@ mod tests {
             "  <summary>title</summary>".to_owned(),
             "  content".to_owned(),
             "</details>".to_owned(),
-        ];
+        ]
+        .into();
         app.state.active_editor.doc_revision += 1;
         let start = app.state.source_text().find("<details>").unwrap();
         let mut focus = FocusState::default();
@@ -8422,7 +8482,8 @@ mod tests {
             "```rust".to_owned(),
             "fn main() {}".to_owned(),
             "```".to_owned(),
-        ];
+        ]
+        .into();
         app.state.active_editor.doc_revision += 1;
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
@@ -8446,7 +8507,7 @@ mod tests {
     #[test]
     fn clicking_task_checkbox_toggles_marker() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["- [ ] task".to_owned()];
+        app.state.active_editor.lines = vec!["- [ ] task".to_owned()].into();
         app.state.active_editor.doc_revision += 1;
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
@@ -8462,7 +8523,7 @@ mod tests {
     #[test]
     fn clicking_star_task_checkbox_toggles_marker() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["* [ ] task".to_owned()];
+        app.state.active_editor.lines = vec!["* [ ] task".to_owned()].into();
         app.state.active_editor.doc_revision += 1;
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
@@ -8496,13 +8557,14 @@ mod tests {
         let (mut app, root) = temp_vault_app();
         let path = root.join("note.md");
         std::fs::write(&path, "old").unwrap();
-        let index = app.state.docs.len();
+        let id = DocId::next();
         app.state.docs.push(mock::Doc {
+            id,
             title: "note".to_owned(),
             content: "old".to_owned(),
             path: Some(path.clone()),
         });
-        app.state.open_doc(index);
+        app.state.open_doc(id);
         app.state
             .set_document_cursor(app.state.source_text().len(), false);
 
@@ -8561,13 +8623,14 @@ mod tests {
         let (mut app, root) = temp_vault_app();
         let path = root.join("flush.md");
         std::fs::write(&path, "A").unwrap();
-        let index = app.state.docs.len();
+        let id = DocId::next();
         app.state.docs.push(mock::Doc {
+            id,
             title: "flush".to_owned(),
             content: "A".to_owned(),
             path: Some(path.clone()),
         });
-        app.state.open_doc(index);
+        app.state.open_doc(id);
         app.state
             .set_document_cursor(app.state.source_text().len(), false);
         app.state.insert_text("B");
@@ -8578,6 +8641,61 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "AB");
         assert_eq!(app.auto_save_deadline, None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ctrl_s_writes_when_auto_save_disabled() {
+        let (mut app, root) = temp_vault_app();
+        let path = root.join("manual.md");
+        std::fs::write(&path, "old").unwrap();
+        let id = DocId::next();
+        app.state.docs.push(mock::Doc {
+            id,
+            title: "manual.md".to_owned(),
+            content: "old".to_owned(),
+            path: Some(path.clone()),
+        });
+        app.state.open_doc(id);
+        app.state.settings.values.auto_save = false;
+        app.state
+            .set_document_cursor(app.state.source_text().len(), false);
+        app.state.insert_text("!");
+        app.track_auto_save();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(app.auto_save_deadline, None);
+
+        let mut focus = FocusState::default();
+        press_ctrl(&mut app, "s", &mut focus);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old!");
+        assert_eq!(app.state.active_doc().unwrap().content, "old!");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_state_aligns_tab_editors_with_persisted_tabs() {
+        let mut app = test_app();
+        let file_id = DocId::next();
+        app.state.docs.push(mock::Doc {
+            id: file_id,
+            title: "disk.md".to_owned(),
+            content: String::new(),
+            path: Some(PathBuf::from("disk.md")),
+        });
+        app.state.tabs = vec![
+            TabTarget::Doc(file_id),
+            TabTarget::Doc(DocId(0)),
+            TabTarget::Journals,
+        ];
+        app.state.active_tab = 1;
+        app.state.active_editor_target = Some(TabTarget::Doc(DocId(0)));
+        let session = session_state(&app.state);
+        assert_eq!(session.tabs.len(), 2);
+        assert_eq!(session.tab_editors.len(), session.tabs.len());
+        assert_eq!(
+            session.tabs[0],
+            pl_config::SessionTab::Doc(PathBuf::from("disk.md"))
+        );
+        assert_eq!(session.tabs[1], pl_config::SessionTab::Journals);
     }
 
     #[test]
@@ -8859,7 +8977,7 @@ mod tests {
         let (mut app, root) = temp_vault_app();
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
-        app.state.active_editor.lines = vec!["draft".to_owned()];
+        app.state.active_editor.lines = vec!["draft".to_owned()].into();
 
         app.handle_click(Some(ids::sidebar_doc(0)), &mut focus, &mut measurer);
         app.handle_click(Some(ids::tab(0)), &mut focus, &mut measurer);
@@ -8884,7 +9002,7 @@ mod tests {
         let text_rect = pl_view::editor_text_rect(pane);
         let caret = {
             let layout = app.layout_cache.get_or_layout_with_images(
-                app.state.active_doc_index,
+                app.state.active_doc_key,
                 app.state.active_editor.doc_revision,
                 &source,
                 text_rect,
@@ -8922,7 +9040,7 @@ mod tests {
     fn clicking_link_text_places_caret_and_opens_toolbar() {
         let mut app = test_app();
         app.state.set_mode(ViewMode::Wysiwyg);
-        app.state.active_editor.lines = vec!["[oldtext](https://example.com)".to_owned()];
+        app.state.active_editor.lines = vec!["[oldtext](https://example.com)".to_owned()].into();
         app.state.active_editor.doc_revision += 1;
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
@@ -8931,7 +9049,7 @@ mod tests {
         let (_, pane) = pl_view::panes(&app.state);
         let text_rect = pl_view::editor_text_rect(pane);
         let layout = app.layout_cache.get_or_layout_with_images(
-            app.state.active_doc_index,
+            app.state.active_doc_key,
             app.state.active_editor.doc_revision,
             &source,
             text_rect,
@@ -9020,7 +9138,8 @@ mod tests {
         for (source, needle, prefix, label, destination) in cases {
             let mut app = test_app();
             app.state.set_mode(ViewMode::Wysiwyg);
-            app.state.active_editor.lines = source.lines().map(str::to_owned).collect();
+            app.state.active_editor.lines =
+                source.lines().map(str::to_owned).collect::<Vec<_>>().into();
             app.state.active_editor.doc_revision += 1;
             let mut focus = FocusState::default();
             let mut measurer = rr_shell::ApproxMeasurer;
@@ -9044,7 +9163,8 @@ mod tests {
     #[test]
     fn link_toolbar_edit_saves_new_label_and_destination() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["See [oldtext](https://a.example) end".to_owned()];
+        app.state.active_editor.lines =
+            vec!["See [oldtext](https://a.example) end".to_owned()].into();
         let link = link_in_source(&app.state.source_text());
         app.state.open_link_toolbar(link, (10, 10));
         let mut focus = FocusState::default();
@@ -9070,7 +9190,8 @@ mod tests {
     #[test]
     fn link_toolbar_remove_keeps_link_text() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["See [oldtext](https://a.example) end".to_owned()];
+        app.state.active_editor.lines =
+            vec!["See [oldtext](https://a.example) end".to_owned()].into();
         let link = link_in_source(&app.state.source_text());
         app.state.open_link_toolbar(link, (10, 10));
         let mut focus = FocusState::default();
@@ -9084,7 +9205,7 @@ mod tests {
     #[test]
     fn link_dialog_escape_keeps_source_unchanged() {
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["[oldtext](https://a.example)".to_owned()];
+        app.state.active_editor.lines = vec!["[oldtext](https://a.example)".to_owned()].into();
         let link = link_in_source(&app.state.source_text());
         app.state.open_link_edit(link, "oldtext".to_owned());
         let mut focus = FocusState::default();
@@ -9182,7 +9303,7 @@ mod tests {
         let mut focus = FocusState::default();
 
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["## title".to_owned(), "body".to_owned()];
+        app.state.active_editor.lines = vec!["## title".to_owned(), "body".to_owned()].into();
         let end = app.state.source_text().find('\n').unwrap();
         app.state.open_block_menu((100, 100), 0, end);
         app.handle_block_menu_action(2, &mut focus);
@@ -9192,14 +9313,14 @@ mod tests {
         );
 
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["## title".to_owned(), "body".to_owned()];
+        app.state.active_editor.lines = vec!["## title".to_owned(), "body".to_owned()].into();
         let end = app.state.source_text().find('\n').unwrap();
         app.state.open_block_menu((100, 100), 0, end);
         app.handle_block_menu_action(1, &mut focus);
         assert_eq!(app.state.active_editor.lines, vec!["body"]);
 
         let mut app = test_app();
-        app.state.active_editor.lines = vec!["## title".to_owned(), "body".to_owned()];
+        app.state.active_editor.lines = vec!["## title".to_owned(), "body".to_owned()].into();
         let end = app.state.source_text().find('\n').unwrap();
         app.state.open_block_menu((100, 100), 0, end);
         app.handle_block_menu_action(3, &mut focus);
@@ -9211,7 +9332,7 @@ mod tests {
     fn block_menu_convert_toggles_submenu_then_rewrites_block() {
         let mut app = test_app();
         let mut focus = FocusState::default();
-        app.state.active_editor.lines = vec!["## title".to_owned(), "body".to_owned()];
+        app.state.active_editor.lines = vec!["## title".to_owned(), "body".to_owned()].into();
         let end = app.state.source_text().find('\n').unwrap();
         app.state.open_block_menu((100, 100), 0, end);
 
@@ -9228,7 +9349,7 @@ mod tests {
     fn block_drag_reorders_lines_and_supports_undo() {
         let mut app = test_app();
         let mut focus = FocusState::default();
-        app.state.active_editor.lines = vec!["A".to_owned(), "B".to_owned(), "C".to_owned()];
+        app.state.active_editor.lines = vec!["A".to_owned(), "B".to_owned(), "C".to_owned()].into();
         app.move_block(0, 1, 3, &mut focus);
         assert_eq!(app.state.active_editor.lines, vec!["B", "C", "A"]);
         assert!(app.state.can_undo());
@@ -9249,7 +9370,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.active_editor.lines = vec![String::new()];
+        app.state.active_editor.lines = vec![String::new()].into();
         app.state.set_wysiwyg_cursor(0);
 
         type_wysiwyg(&mut app, "/h2", &mut focus);
@@ -9269,7 +9390,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.active_editor.lines = vec![String::new()];
+        app.state.active_editor.lines = vec![String::new()].into();
         app.state.set_wysiwyg_cursor(0);
 
         type_wysiwyg(&mut app, "/", &mut focus);
@@ -9288,7 +9409,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.active_editor.lines = vec![String::new()];
+        app.state.active_editor.lines = vec![String::new()].into();
         app.state.set_wysiwyg_cursor(0);
 
         type_wysiwyg(&mut app, "/todo", &mut focus);
@@ -9309,13 +9430,13 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.active_editor.lines = vec!["Hello".to_owned()];
+        app.state.active_editor.lines = vec!["Hello".to_owned()].into();
         app.state.set_wysiwyg_cursor(5);
         type_wysiwyg(&mut app, "/", &mut focus);
         assert!(app.state.slash_menu().is_none());
         assert_eq!(app.state.active_editor.lines, vec!["Hello/"]);
 
-        app.state.active_editor.lines = vec![String::new()];
+        app.state.active_editor.lines = vec![String::new()].into();
         app.state.set_wysiwyg_cursor(0);
         type_wysiwyg(&mut app, "/h1 ", &mut focus);
         assert!(app.state.slash_menu().is_none());
@@ -9326,7 +9447,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.active_editor.lines = vec![String::new()];
+        app.state.active_editor.lines = vec![String::new()].into();
         app.state.set_wysiwyg_cursor(0);
         type_wysiwyg(&mut app, "/h1", &mut focus);
         assert!(app.state.slash_menu().is_some());
@@ -9343,7 +9464,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.active_editor.lines = vec!["/".to_owned()];
+        app.state.active_editor.lines = vec!["/".to_owned()].into();
         app.state.set_wysiwyg_cursor(1);
         app.state.open_slash_menu(0);
         app.state.refresh_slash_menu();
@@ -9388,7 +9509,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.active_editor.lines = vec!["/".to_owned()];
+        app.state.active_editor.lines = vec!["/".to_owned()].into();
         app.state.set_wysiwyg_cursor(1);
         app.state.open_slash_menu(0);
         app.state.refresh_slash_menu();
@@ -9428,7 +9549,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.active_editor.lines = vec!["/".to_owned()];
+        app.state.active_editor.lines = vec!["/".to_owned()].into();
         app.state.set_wysiwyg_cursor(1);
         app.state.open_slash_menu(0);
         app.state.refresh_slash_menu();
@@ -9455,7 +9576,7 @@ mod tests {
         let mut app = test_app();
         let mut focus = FocusState::default();
         focus.focus(ids::WYSIWYG_PANE);
-        app.state.active_editor.lines = vec!["/".to_owned()];
+        app.state.active_editor.lines = vec!["/".to_owned()].into();
         app.state.set_wysiwyg_cursor(1);
         app.state.open_slash_menu(0);
         app.state.refresh_slash_menu();

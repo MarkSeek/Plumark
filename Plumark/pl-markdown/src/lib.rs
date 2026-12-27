@@ -4,15 +4,17 @@
 
 pub mod cache;
 pub mod html;
+pub mod incremental;
 pub mod model;
 pub mod offset;
 pub mod parser;
 
 pub use cache::MarkdownCache;
 pub use html::{inline_tag, InlineTag};
+pub use incremental::incremental_safe;
 pub use model::{
     apply_heading_style, heading_weight, BlockContent, BlockKind, Footnote,
     FootnoteDefinitionMarker, FootnoteRole, HtmlColor, InlineSpan, RenderBlock, RenderDoc,
     SpanStyle,
 };
-pub use parser::{link_at, parse};
+pub use parser::{has_link_at, link_at, parse};

@@ -1683,7 +1683,8 @@ mod tests {
             "- [x] done".to_owned(),
             "- [ ] todo".to_owned(),
             "See [[Calendar]].".to_owned(),
-        ];
+        ]
+        .into();
         state.side_panel_page = SidePanelPage::Related;
         let mut frame = Frame::new();
         draw_chat_panel(&mut frame, rect, &state, false);
@@ -1826,7 +1827,8 @@ mod tests {
             "- [ ] task 4".to_owned(),
             "- [ ] task 5".to_owned(),
             "- [ ] task 6".to_owned(),
-        ];
+        ]
+        .into();
         state.side_panel_page = SidePanelPage::Related;
         let mut frame = Frame::new();
         draw_chat_panel(&mut frame, rect, &state, false);

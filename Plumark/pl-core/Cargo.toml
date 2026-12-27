@@ -9,3 +9,4 @@ publish.workspace = true
 pl-i18n = { path = "../pl-i18n" }
 rr-core = { path = "../../RustRaster/rr-core" }
 rr-input = { path = "../../RustRaster/rr-input" }
+ropey.workspace = true

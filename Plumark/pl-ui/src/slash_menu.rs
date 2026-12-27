@@ -452,7 +452,7 @@ mod tests {
     fn draws_items_and_registers_topmost_hits() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.active_editor.lines = vec!["/".to_owned()];
+        state.active_editor.lines = vec!["/".to_owned()].into();
         state.set_wysiwyg_cursor(1);
         state.slash_menu_anchor.set((300, 200));
         state.open_slash_menu(0);
@@ -474,7 +474,7 @@ mod tests {
     fn filtered_query_registers_only_matching_items() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.active_editor.lines = vec!["/h".to_owned()];
+        state.active_editor.lines = vec!["/h".to_owned()].into();
         state.set_wysiwyg_cursor(2);
         state.slash_menu_anchor.set((300, 200));
         state.open_slash_menu(0);

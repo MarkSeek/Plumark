@@ -458,7 +458,7 @@ pub fn wysiwyg_caret_anchor(
     let text_rect = editor_text_rect(rendered);
     let source = state.source_text();
     let layout = layout_cache.get_or_layout_with_images_and_details(
-        state.active_doc_index,
+        state.active_doc_key,
         state.active_editor.doc_revision,
         &source,
         text_rect,
@@ -709,7 +709,7 @@ pub fn editor_position_to_cursor(
     let text_rect = editor_text_rect(source);
     let text_x = text_rect.x + pl_theme::SOURCE_GUTTER_WIDTH;
     let layout = source_cache.get_or_layout(
-        state.active_doc_index,
+        state.active_doc_key,
         state.active_editor.doc_revision,
         &state.active_editor.lines,
         text_rect,
@@ -760,7 +760,7 @@ pub fn wysiwyg_hit_offset(
     }
     let source = state.source_text();
     let layout = layout_cache.get_or_layout_with_images(
-        state.active_doc_index,
+        state.active_doc_key,
         state.active_editor.doc_revision,
         &source,
         editor_text_rect(pane),
@@ -786,7 +786,17 @@ pub fn wysiwyg_link_at(
     point: (i32, i32),
 ) -> Option<pl_core::LinkInfo> {
     let offset = wysiwyg_hit_offset(state, cache, layout_cache, measurer, point)?;
-    pl_markdown::link_at(&state.source_text(), offset)
+    let source = state.source_text();
+    let maybe_link = cache.with_doc(
+        state.active_doc_key,
+        state.active_editor.doc_revision,
+        &source,
+        |doc| pl_markdown::has_link_at(doc, &source, offset),
+    );
+    if !maybe_link {
+        return None;
+    }
+    pl_markdown::link_at(&source, offset)
 }
 
 /// Clamp out-of-bounds points back into the WYSIWYG area during drag selection.
@@ -853,7 +863,7 @@ pub fn chat_message_hit_offset(
         pl_theme::with_font_scale(CHAT_MARKDOWN_FONT_SCALE, || {
             let mut hasher = DefaultHasher::new();
             text.hash(&mut hasher);
-            let doc_index = state.docs.len() + 1_000_000 + message;
+            let doc_index = pl_core::CHAT_DOC_KEY_BASE + message;
             let layout_rect =
                 RectI::new(layout_rect.x, layout_rect.y, layout_rect.width, 1_000_000);
             let layout = layout_cache.get_or_layout_with_images(
@@ -924,7 +934,7 @@ pub fn scroll_wysiwyg_to_offset(
     let text_rect = editor_text_rect(pane);
     let source = state.source_text();
     let layout = layout_cache.get_or_layout_with_images_and_details(
-        state.active_doc_index,
+        state.active_doc_key,
         state.active_editor.doc_revision,
         &source,
         text_rect,
@@ -984,7 +994,7 @@ fn ensure_wysiwyg_cursor_visible(
     let text_rect = editor_text_rect(pane);
     let source = state.source_text();
     let layout = layout_cache.get_or_layout_with_images_and_details(
-        state.active_doc_index,
+        state.active_doc_key,
         state.active_editor.doc_revision,
         &source,
         text_rect,
@@ -1072,7 +1082,7 @@ fn source_offset_at_scroll(
     measurer: &mut dyn TextMeasurer,
 ) -> usize {
     let layout = cache.get_or_layout(
-        state.active_doc_index,
+        state.active_doc_key,
         state.active_editor.doc_revision,
         &state.active_editor.lines,
         editor_text_rect(pane),
@@ -1099,7 +1109,7 @@ fn wysiwyg_scroll_for_offset(
 ) -> i32 {
     let text_rect = editor_text_rect(pane);
     let layout = layout_cache.get_or_layout_with_images(
-        state.active_doc_index,
+        state.active_doc_key,
         state.active_editor.doc_revision,
         source,
         text_rect,
@@ -1173,7 +1183,7 @@ fn wysiwyg_offset_at_scroll(
 ) -> usize {
     let text_rect = editor_text_rect(pane);
     let layout = layout_cache.get_or_layout_with_images(
-        state.active_doc_index,
+        state.active_doc_key,
         state.active_editor.doc_revision,
         source,
         text_rect,
@@ -1212,7 +1222,7 @@ fn source_scroll_for_offset(
     offset: usize,
 ) -> i32 {
     let layout = cache.get_or_layout(
-        state.active_doc_index,
+        state.active_doc_key,
         state.active_editor.doc_revision,
         &state.active_editor.lines,
         editor_text_rect(pane),
@@ -1239,7 +1249,7 @@ pub fn block_source_range(
     }
     let source = state.source_text();
     let layout = layout_cache.get_or_layout_with_images(
-        state.active_doc_index,
+        state.active_doc_key,
         state.active_editor.doc_revision,
         &source,
         editor_text_rect(pane),
@@ -1269,7 +1279,7 @@ pub fn wysiwyg_drop_line(
     }
     let source_text = state.source_text();
     let layout = layout_cache.get_or_layout_with_images(
-        state.active_doc_index,
+        state.active_doc_key,
         state.active_editor.doc_revision,
         &source_text,
         editor_text_rect(pane),
@@ -1368,7 +1378,7 @@ fn draw_layout(
                 pl_theme::with_font_scale(CHAT_MARKDOWN_FONT_SCALE, || {
                     let mut hasher = DefaultHasher::new();
                     text.hash(&mut hasher);
-                    let doc_index = state.docs.len() + 1_000_000 + index;
+                    let doc_index = pl_core::CHAT_DOC_KEY_BASE + index;
                     let layout = layout_cache.get_or_layout_with_images(
                         doc_index,
                         hasher.finish(),
@@ -1756,7 +1766,10 @@ mod tests {
     fn split_scroll_syncs_by_source_content() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.active_editor.lines = (0..60).map(|index| format!("## Heading {index}")).collect();
+        state.active_editor.lines = (0..60)
+            .map(|index| format!("## Heading {index}"))
+            .collect::<Vec<_>>()
+            .into();
         state.active_editor.doc_revision += 1;
         state.set_mode(ViewMode::Split);
         let cache = MarkdownCache::new();
@@ -1802,7 +1815,7 @@ mod tests {
             lines.push(format!("## Heading {index}"));
             lines.push(String::new());
         }
-        state.active_editor.lines = lines;
+        state.active_editor.lines = lines.into();
         state.active_editor.doc_revision += 1;
         state.set_mode(ViewMode::Split);
         let cache = MarkdownCache::new();
@@ -2316,7 +2329,7 @@ mod tests {
     fn source_first_baseline_matches_wysiwyg() {
         let mut state = AppState::default();
         state.resize(1112, 647);
-        state.active_editor.lines = vec!["hello".to_owned()];
+        state.active_editor.lines = vec!["hello".to_owned()].into();
         state.active_editor.doc_revision += 1;
         state.set_mode(ViewMode::Source);
         let source_baseline = panes(&state).0.y + pl_theme::SOURCE_TOP_PADDING;
@@ -2326,7 +2339,7 @@ mod tests {
         let source_text = state.source_text();
         let cache = MarkdownCache::new();
         let doc = cache.doc(
-            state.active_doc_index,
+            state.active_doc_key,
             state.active_editor.doc_revision,
             &source_text,
         );
@@ -2352,7 +2365,7 @@ mod tests {
         use pl_ui::primitives::approx_text_width;
 
         let mut state = AppState::default();
-        state.active_editor.lines = vec!["a b".to_owned()];
+        state.active_editor.lines = vec!["a b".to_owned()].into();
         state.set_mode(ViewMode::Source);
         let (source, _) = panes(&state);
         let text_x = editor_text_rect(source).x + pl_theme::SOURCE_GUTTER_WIDTH;
@@ -2567,7 +2580,7 @@ mod tests {
         let mut state = AppState::default();
         state.resize(1112, 647);
         state.set_mode(ViewMode::Source);
-        state.active_editor.lines = vec!["short".to_owned()];
+        state.active_editor.lines = vec!["short".to_owned()].into();
 
         let cache = MarkdownCache::new();
         let layout_cache = wysiwyg::LayoutCache::new();
@@ -2595,7 +2608,10 @@ mod tests {
             .iter()
             .any(|region| region.id == ids::DOC_SCROLL));
 
-        state.active_editor.lines = (0..200).map(|index| format!("line {index}")).collect();
+        state.active_editor.lines = (0..200)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .into();
         state.active_editor.doc_revision += 1;
         let mut frame = Frame::new();
         let mut scratch = Frame::new();
@@ -2623,7 +2639,7 @@ mod tests {
         let mut state = AppState::default();
         state.resize(1112, 647);
         state.set_mode(ViewMode::Wysiwyg);
-        state.active_editor.lines = vec!["[document](https://example.com/a)".to_owned()];
+        state.active_editor.lines = vec!["[document](https://example.com/a)".to_owned()].into();
 
         let cache = MarkdownCache::new();
         let layout_cache = wysiwyg::LayoutCache::new();
@@ -2632,7 +2648,7 @@ mod tests {
         let text_rect = editor_text_rect(pane);
         let source = state.source_text();
         let layout = layout_cache.get_or_layout_with_images(
-            state.active_doc_index,
+            state.active_doc_key,
             state.active_editor.doc_revision,
             &source,
             text_rect,
@@ -2688,7 +2704,7 @@ mod tests {
         let mut state = AppState::default();
         state.resize(1112, 647);
         state.set_mode(ViewMode::Wysiwyg);
-        state.active_editor.lines = vec!["hello".to_owned(), "world".to_owned()];
+        state.active_editor.lines = vec!["hello".to_owned(), "world".to_owned()].into();
         state.active_editor.doc_revision += 1;
         let (_, pane) = panes(&state);
         state.pointer = (pane.x + 120, pane.y + 40);
@@ -2706,7 +2722,7 @@ mod tests {
         let mut state = AppState::default();
         state.resize(1112, 647);
         state.set_mode(ViewMode::Wysiwyg);
-        state.active_editor.lines = vec!["first".to_owned(), "second".to_owned()];
+        state.active_editor.lines = vec!["first".to_owned(), "second".to_owned()].into();
         state.active_editor.doc_revision += 1;
         let cache = MarkdownCache::new();
         let layout_cache = wysiwyg::LayoutCache::new();

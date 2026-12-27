@@ -75,13 +75,13 @@ fn line_col(source: &str, offset: usize) -> (usize, usize) {
 /// Searches all documents for a keyword, matching both filenames and bodies.
 ///
 /// The content being edited in the active document exists only in `active_source`
-/// (`AppState::source_text()`); `docs[active_doc_index].content` may be stale, so the
+/// (`AppState::source_text()`); `docs[active_doc_key].content` may be stale, so the
 /// former is used explicitly for the active document.
 /// Hits in the active document come first; within a document, filename hits take priority
 /// over content hits to make locating by filename easier.
 pub fn search_docs(
     docs: &[Doc],
-    active_doc_index: usize,
+    active_doc_key: usize,
     active_source: &str,
     query: &str,
     case_sensitive: bool,
@@ -91,14 +91,14 @@ pub fn search_docs(
         return Vec::new();
     }
     let mut order: Vec<usize> = (0..docs.len()).collect();
-    if active_doc_index < docs.len() {
-        order.retain(|index| *index != active_doc_index);
-        order.insert(0, active_doc_index);
+    if active_doc_key < docs.len() {
+        order.retain(|index| *index != active_doc_key);
+        order.insert(0, active_doc_key);
     }
     let mut hits = Vec::new();
     for doc_index in order {
         let doc = &docs[doc_index];
-        let source: &str = if doc_index == active_doc_index {
+        let source: &str = if doc_index == active_doc_key {
             active_source
         } else {
             &doc.content
@@ -107,7 +107,7 @@ pub fn search_docs(
         for (byte_start, byte_end) in find_matches(&doc.title, query, case_sensitive) {
             let (_, col) = line_col(&doc.title, byte_start);
             hits.push(SearchHit {
-                doc_index,
+                doc_id: Some(doc.id),
                 kind: SearchHitKind::Filename,
                 byte_start,
                 byte_end,
@@ -122,7 +122,7 @@ pub fn search_docs(
         for (byte_start, byte_end) in find_matches(source, query, case_sensitive) {
             let (line, col) = line_col(source, byte_start);
             hits.push(SearchHit {
-                doc_index,
+                doc_id: Some(doc.id),
                 kind: SearchHitKind::Content,
                 byte_start,
                 byte_end,
@@ -150,11 +150,13 @@ mod tests {
     fn docs() -> Vec<Doc> {
         vec![
             Doc {
+                id: pl_core::DocId(0),
                 title: "Alpha".to_owned(),
                 content: "Review the week\nnotes".to_owned(),
                 path: None,
             },
             Doc {
+                id: pl_core::DocId(1),
                 title: "Beta".to_owned(),
                 content: "A short review of notes.".to_owned(),
                 path: None,
@@ -167,10 +169,10 @@ mod tests {
         let docs = docs();
         let hits = search_docs(&docs, 1, "A short review of notes.", "REVIEW", false, 100);
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].doc_index, 1);
+        assert_eq!(hits[0].doc_id, Some(pl_core::DocId(1)));
         assert_eq!(hits[0].byte_start, 8);
         assert_eq!(hits[0].line, 0);
-        assert_eq!(hits[1].doc_index, 0);
+        assert_eq!(hits[1].doc_id, Some(pl_core::DocId(0)));
     }
 
     #[test]
@@ -178,10 +180,10 @@ mod tests {
         let docs = docs();
         let hits = search_docs(&docs, 0, "Review the week\nnotes", "Review", true, 100);
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].doc_index, 0);
+        assert_eq!(hits[0].doc_id, Some(pl_core::DocId(0)));
         let lowercase = search_docs(&docs, 0, "Review the week\nnotes", "review", true, 100);
         assert_eq!(lowercase.len(), 1);
-        assert_eq!(lowercase[0].doc_index, 1);
+        assert_eq!(lowercase[0].doc_id, Some(pl_core::DocId(1)));
         assert_eq!(lowercase[0].byte_start, 8);
     }
 
@@ -198,7 +200,7 @@ mod tests {
             .iter()
             .find(|hit| hit.kind == SearchHitKind::Filename)
             .expect("title should match");
-        assert_eq!(filename_hit.doc_index, 0);
+        assert_eq!(filename_hit.doc_id, Some(pl_core::DocId(0)));
         assert_eq!((filename_hit.byte_start, filename_hit.byte_end), (0, 5));
         assert_eq!(filename_hit.line, 0);
         assert_eq!(filename_hit.col, 0);
@@ -227,6 +229,7 @@ mod tests {
     #[test]
     fn limit_caps_result_count() {
         let docs = vec![Doc {
+            id: pl_core::DocId(2),
             title: "Repeat".to_owned(),
             content: "note note note note".to_owned(),
             path: None,
@@ -247,11 +250,13 @@ mod tests {
     fn filename_matches_are_returned_before_content_matches() {
         let docs = vec![
             Doc {
+                id: pl_core::DocId(3),
                 title: "Review notes".to_owned(),
                 content: "nothing here".to_owned(),
                 path: None,
             },
             Doc {
+                id: pl_core::DocId(4),
                 title: "Alpha".to_owned(),
                 content: "a review in the body".to_owned(),
                 path: None,
@@ -259,19 +264,20 @@ mod tests {
         ];
         let hits = search_docs(&docs, 0, "nothing here", "review", false, 100);
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].doc_index, 0);
+        assert_eq!(hits[0].doc_id, Some(docs[0].id));
         assert_eq!(hits[0].kind, SearchHitKind::Filename);
         assert_eq!(
             &"Review notes"[hits[0].byte_start..hits[0].byte_end],
             "Review"
         );
-        assert_eq!(hits[1].doc_index, 1);
+        assert_eq!(hits[1].doc_id, Some(docs[1].id));
         assert_eq!(hits[1].kind, SearchHitKind::Content);
     }
 
     #[test]
     fn filename_search_honors_case_sensitivity() {
         let docs = vec![Doc {
+            id: pl_core::DocId(5),
             title: "Meeting Notes".to_owned(),
             content: String::new(),
             path: None,
