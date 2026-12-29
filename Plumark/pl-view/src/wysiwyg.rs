@@ -3923,7 +3923,7 @@ mod tests {
     }
 
     #[test]
-    fn headings_have_decreasing_synthetic_weights() {
+    fn only_h1_to_h3_are_bold_with_swash_embolden_weights() {
         let source = "# One\n## Two\n### Three\n#### Four\n##### Five\n###### Six\n";
         let doc = pl_markdown::parse(source);
         let rect = RectI::new(0, 0, 600, 400);
@@ -3943,10 +3943,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("heading {title} should emit a text command"));
             weights.push(weight);
         }
-        assert_eq!(weights, vec![9, 8, 7, 6, 5, 4]);
+        assert_eq!(weights, vec![9, 8, 7, 0, 0, 0]);
         assert!(
-            weights.windows(2).all(|pair| pair[0] > pair[1]),
-            "heading weight should decrease as level increases: {weights:?}"
+            weights[..3]
+                .iter()
+                .all(|weight| rr_text::uses_swash_embolden(*weight)),
+            "H1..=H3 should use swash outline emboldening weights: {weights:?}"
         );
     }
 

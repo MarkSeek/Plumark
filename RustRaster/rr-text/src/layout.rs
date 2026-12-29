@@ -75,7 +75,7 @@ pub fn draw_shaped(
     atlas: &mut GlyphAtlas,
 ) -> Result<()> {
     let size_px = shaped.font_size.round().max(1.0) as u32;
-    let blend = atlas.blend();
+    let blend = atlas.blend_for_weight(weight);
     for glyph in &shaped.glyphs {
         let key = GlyphKey {
             font_id: glyph.font_id,

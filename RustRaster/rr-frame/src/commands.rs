@@ -53,7 +53,7 @@ pub enum DrawCommand {
         color: Color,
         font_id: Option<FontId>,
         /// Synthetic font weight (0 = regular, 1..=9 = progressively thicker) applied during rasterization
-        /// without changing the advance or measured width.
+        /// without changing the advance or measured width; weights 7..=9 use swash outline emboldening.
         weight: u8,
         /// Synthetic italic: horizontally shears the glyph relative to the baseline without changing the advance or measured width.
         italic: bool,

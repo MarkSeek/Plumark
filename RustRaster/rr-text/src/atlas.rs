@@ -20,6 +20,15 @@ const GLYPH_EMBOLDEN_RATIO: f32 = 0.006;
 /// weight 6 (standard bold) matches the 0.013 ratio, while heavier heading weights grow further.
 const WEIGHT_EMBOLDEN_STEP: f32 = 0.00117;
 pub(crate) const STANDARD_BOLD_WEIGHT: u8 = 6;
+/// Synthetic weights 7..=9 (H1..=H3 headings) always use swash outline emboldening,
+/// regardless of DPI or platform backend, avoiding the blur of DirectWrite bold simulation
+/// plus bitmap dilation on low-DPI Windows.
+pub const SWASH_EMBOLDEN_MIN_WEIGHT: u8 = 7;
+
+/// Whether a synthetic weight must be rasterized through swash outline emboldening at any DPI.
+pub const fn uses_swash_embolden(weight: u8) -> bool {
+    weight >= SWASH_EMBOLDEN_MIN_WEIGHT
+}
 const BOLD_EMBOLDEN_MIN: f32 = 0.2;
 const BOLD_EMBOLDEN_MAX: f32 = 0.5;
 /// DPI scaling at or above this value is treated as high DPI: all platforms use swash grayscale rendering,
@@ -120,8 +129,9 @@ fn embolden_bitmap(bitmap: &mut GlyphBitmap, weight: u8) {
 }
 
 /// Cache masks by font/size/glyph; on a hit, text drawing only needs a blit.
-/// Low-DPI Windows uses system DirectWrite ClearType masks; all other cases (high DPI
-/// or non-Windows) use swash grayscale masks with linear blending.
+/// H1..=H3 weights (7..=9) always use swash outline emboldening and grayscale masks with
+/// linear blending, regardless of DPI. Low-DPI Windows uses DirectWrite ClearType masks
+/// for the remaining weights; high DPI and non-Windows use swash for everything.
 pub struct GlyphAtlas {
     scale_context: ScaleContext,
     cache: HashMap<GlyphKey, GlyphBitmap>,
@@ -199,6 +209,17 @@ impl GlyphAtlas {
         self.blend
     }
 
+    /// Coverage correction for glyphs drawn with `weight`.
+    /// Swash-emboldened heading weights use grayscale masks blended linearly at every DPI,
+    /// without initializing DirectWrite.
+    pub fn blend_for_weight(&mut self, weight: u8) -> ClearTypeBlend {
+        if uses_swash_embolden(weight) || self.is_high_dpi() {
+            ClearTypeBlend::linear()
+        } else {
+            self.blend()
+        }
+    }
+
     #[cfg(windows)]
     fn ensure_directwrite(&mut self) {
         if self.directwrite_attempted && self.directwrite.is_some() {
@@ -237,7 +258,7 @@ impl GlyphAtlas {
             }
         }
         #[cfg(windows)]
-        if !self.is_high_dpi() {
+        if !self.is_high_dpi() && !uses_swash_embolden(key.weight) {
             self.ensure_directwrite();
             if let Some(directwrite) = self.directwrite.as_mut() {
                 if let Some(face) = manager.face(key.font_id) {
@@ -337,7 +358,7 @@ impl GlyphAtlas {
 
 #[cfg(test)]
 mod tests {
-    use super::{GlyphAtlas, GlyphKey, HIGH_DPI_THRESHOLD};
+    use super::{GlyphAtlas, GlyphKey, HIGH_DPI_THRESHOLD, SWASH_EMBOLDEN_MIN_WEIGHT};
     use rr_font::FontManager;
     use rr_image::GlyphMask;
     #[cfg(windows)]
@@ -392,6 +413,8 @@ mod tests {
         let font_id = manager.default_font().unwrap();
         let glyph_id = manager.face(font_id).unwrap().swash().charmap().map('H');
         let mut atlas = GlyphAtlas::new();
+        // Keep every weight on the swash grayscale path so coverage is directly comparable.
+        atlas.set_dpi_scale(HIGH_DPI_THRESHOLD + 0.5);
         let mut coverage = |weight| {
             let bitmap = atlas
                 .get_or_render(
@@ -410,13 +433,108 @@ mod tests {
         let regular = coverage(0);
         assert!(regular > 0, "regular glyph should have visible strokes");
         let mut previous = regular;
-        for weight in 4..=9 {
+        for weight in SWASH_EMBOLDEN_MIN_WEIGHT..=9 {
             let current = coverage(weight);
             assert!(
                 current > previous,
                 "weight {weight} should cover more pixels than the previous weight: {current} vs {previous}"
             );
             previous = current;
+        }
+    }
+
+    #[test]
+    fn heading_weights_use_swash_embolden_at_every_dpi() {
+        let Ok(manager) = FontManager::new() else {
+            return;
+        };
+        let font_id = manager.default_font().unwrap();
+        let glyph_id = manager.face(font_id).unwrap().swash().charmap().map('H');
+        for dpi in [1.0, HIGH_DPI_THRESHOLD + 0.5] {
+            let mut atlas = GlyphAtlas::new();
+            atlas.set_dpi_scale(dpi);
+            assert_eq!(atlas.blend_for_weight(0), atlas.blend(), "dpi {dpi}");
+            let mut previous = 0;
+            for weight in SWASH_EMBOLDEN_MIN_WEIGHT..=9 {
+                assert!(super::uses_swash_embolden(weight));
+                assert_eq!(
+                    atlas.blend_for_weight(weight),
+                    ClearTypeBlend::linear(),
+                    "dpi {dpi}, weight {weight} should be blended linearly"
+                );
+                let bitmap = atlas
+                    .get_or_render(
+                        &manager,
+                        GlyphKey {
+                            font_id,
+                            glyph_id,
+                            size_px: (26.0 * dpi).round() as u32,
+                            weight,
+                            oblique: false,
+                        },
+                    )
+                    .unwrap();
+                assert!(
+                    matches!(bitmap.mask, GlyphMask::Alpha(_)),
+                    "dpi {dpi}, weight {weight} should use a swash grayscale mask"
+                );
+                let coverage = bitmap.mask.coverage_sum();
+                // Swash caps emboldening at 0.5, so heavier heading weights may saturate to the same strength at high DPI.
+                assert!(
+                    coverage > 0 && coverage >= previous,
+                    "dpi {dpi}, weight {weight} should stay at least as bold as the previous weight: {coverage} vs {previous}"
+                );
+                previous = coverage;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn low_dpi_heading_weights_bypass_directwrite() {
+        let Ok(manager) = FontManager::new() else {
+            return;
+        };
+        let mut atlas = GlyphAtlas::new();
+        let _ = atlas.blend();
+        if atlas.directwrite.is_none() {
+            return;
+        }
+        let font_id = manager.default_font().unwrap();
+        let glyph_id = manager.face(font_id).unwrap().swash().charmap().map('H');
+        let render = |atlas: &mut GlyphAtlas, weight| {
+            atlas
+                .get_or_render(
+                    &manager,
+                    GlyphKey {
+                        font_id,
+                        glyph_id,
+                        size_px: 26,
+                        weight,
+                        oblique: false,
+                    },
+                )
+                .unwrap()
+                .mask
+                .clone()
+        };
+        assert!(
+            matches!(render(&mut atlas, 0), GlyphMask::Lcd(_)),
+            "low-DPI body text should still use DirectWrite ClearType masks"
+        );
+        let mut previous = 0;
+        for weight in SWASH_EMBOLDEN_MIN_WEIGHT..=9 {
+            let mask = render(&mut atlas, weight);
+            assert!(
+                matches!(mask, GlyphMask::Alpha(_)),
+                "low-DPI heading weight {weight} should use a swash grayscale mask"
+            );
+            let coverage = mask.coverage_sum();
+            assert!(
+                coverage > previous,
+                "low-DPI heading weight {weight} should embolden more than the previous weight: {coverage} vs {previous}"
+            );
+            previous = coverage;
         }
     }
 

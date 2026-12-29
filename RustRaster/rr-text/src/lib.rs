@@ -9,7 +9,10 @@ pub mod layout;
 pub mod measure;
 pub mod shaper;
 
-pub use atlas::{GlyphAtlas, GlyphBitmap, GlyphKey, HIGH_DPI_THRESHOLD};
+pub use atlas::{
+    uses_swash_embolden, GlyphAtlas, GlyphBitmap, GlyphKey, HIGH_DPI_THRESHOLD,
+    SWASH_EMBOLDEN_MIN_WEIGHT,
+};
 pub use layout::{draw_shaped, wrap, ItalicMode};
 pub use measure::{ApproxMeasurer, MathGlyphInk, ShaperMeasurer, TextMeasurer};
 pub use shaper::{ShapedGlyph, ShapedText, ShaperCache};
