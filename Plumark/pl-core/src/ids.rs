@@ -68,7 +68,7 @@ pub const SETTINGS_SEARCH_INPUT: WidgetId = WidgetId::new(1110);
 pub const SETTINGS_CLOSE: WidgetId = WidgetId::new(1111);
 pub const SETTINGS_SCROLL: WidgetId = WidgetId::new(1170);
 /// Chat page inline history view: search box, list scrollbar, and session entries.
-/// Id ranges avoid search results (1200-1400), Related documents (1400-1600), and chat messages (2100-3100).
+/// Id ranges avoid search results (1200000-1210000), Related documents (1400-1600), and chat messages (2100-3100).
 pub const CHAT_HISTORY_SEARCH_INPUT: WidgetId = WidgetId::new(3200);
 pub const CHAT_HISTORY_SCROLL: WidgetId = WidgetId::new(3201);
 const CHAT_HISTORY_ENTRY_BASE: u64 = 3210;
@@ -280,8 +280,8 @@ const SETTINGS_ROW_BASE: u64 = 1120;
 const SETTINGS_STEP_MINUS_BASE: u64 = 1140;
 const SETTINGS_STEP_PLUS_BASE: u64 = 1150;
 /// Id range for search-result items, in the same order as `SearchState::hits`.
-const SEARCH_RESULT_BASE: u64 = 1200;
-const SEARCH_RESULT_END: u64 = 1400;
+const SEARCH_RESULT_BASE: u64 = 1_200_000;
+const SEARCH_RESULT_END: u64 = 1_210_000;
 /// Id range for calendar date cells, in the same order as `CalendarLayout::cells`.
 const CALENDAR_DAY_BASE: u64 = 520;
 const CALENDAR_DAY_END: u64 = 570;
@@ -358,7 +358,10 @@ pub fn tab_menu(index: usize) -> WidgetId {
 }
 
 pub fn search_result(index: usize) -> WidgetId {
-    WidgetId::new(SEARCH_RESULT_BASE + index as u64)
+    WidgetId::new(
+        SEARCH_RESULT_BASE
+            + index.min((SEARCH_RESULT_END - SEARCH_RESULT_BASE - 1) as usize) as u64,
+    )
 }
 
 pub fn emoji_item(index: usize) -> WidgetId {
@@ -701,6 +704,8 @@ mod tests {
         assert_eq!(tab_context_menu_index(EDITOR), None);
         assert_eq!(related_detail_row_index(TAB_CONTEXT_MENU_COPY_PATH), None);
         assert_eq!(search_result_index(search_result(11)), Some(11));
+        assert_eq!(search_result_index(search_result(500)), Some(500));
+        assert_eq!(search_result_index(search_result(10_000)), Some(9_999));
         assert_eq!(search_result_index(SEARCH_INPUT), None);
         assert_eq!(calendar_day_index(calendar_day(20)), Some(20));
         assert_eq!(calendar_day_index(CALENDAR_TODAY), None);

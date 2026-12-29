@@ -40,25 +40,28 @@ const AGENT_POLL_INTERVAL: Duration = Duration::from_millis(120);
 
 /// Delay after the last search query change before dispatching a background search pass.
 const SEARCH_DEBOUNCE_DELAY: Duration = Duration::from_millis(90);
-/// Maximum number of results returned by one search pass (matches the fixed WidgetId range).
-const SEARCH_RESULT_LIMIT: usize = 200;
+/// Maximum number of results returned by one search pass (within the search-result WidgetId range).
+const SEARCH_RESULT_LIMIT: usize = 2000;
 
-/// Result of one background search pass; applied on the main thread only when its generation is current.
+/// One incrementally delivered chunk of a background search pass. Only chunks whose
+/// generation is current are applied on the main thread; `done` closes the pass.
 struct SearchOutcome {
     generation: u64,
     results: Vec<pl_core::SearchResult>,
+    /// File tree snapshot, attached to the first outcome of a pass only.
     file_tree: Option<Vec<pl_core::vault::FileNode>>,
+    done: bool,
 }
 
 /// Run one search pass in a background thread: refresh the file tree on disk, then stream
-/// files one by one so the UI thread never waits for vault I/O or full-text matching.
+/// result chunks as files are scanned so the UI shows matches before the pass completes.
 fn spawn_search_worker(
     mut request: pl_search::SearchRequest,
     cancel: pl_search::SearchCancel,
     tx: Sender<SearchOutcome>,
 ) {
     std::thread::spawn(move || {
-        let file_tree = if request.vault_root.as_os_str().is_empty() {
+        let mut file_tree = if request.vault_root.as_os_str().is_empty() {
             None
         } else {
             let tree = pl_vault::scan_tree(&request.vault_root);
@@ -67,11 +70,20 @@ fn spawn_search_worker(
             request.files = files;
             Some(tree)
         };
-        let results = pl_search::search_stream(&request, &cancel);
+        pl_search::search_stream_with(&request, &cancel, |results| {
+            let _ = tx.send(SearchOutcome {
+                generation: request.generation,
+                results,
+                file_tree: file_tree.take(),
+                done: false,
+            });
+            pl_view::request_redraw();
+        });
         let _ = tx.send(SearchOutcome {
             generation: request.generation,
-            results,
-            file_tree,
+            results: Vec::new(),
+            file_tree: file_tree.take(),
+            done: true,
         });
         pl_view::request_redraw();
     });
@@ -155,6 +167,8 @@ struct PlumarkApp {
     search_rx: Receiver<SearchOutcome>,
     /// Generation of the newest scheduled search; older outcomes are discarded.
     search_generation: u64,
+    /// Generation whose result chunks are currently accumulated in `state.search.hits`.
+    search_result_generation: u64,
     /// Shared cancellation signal checked by background passes.
     search_cancel: pl_search::SearchCancel,
     /// Debounce deadline before dispatching the scheduled search.
@@ -4198,42 +4212,73 @@ impl PlumarkApp {
         }
     }
 
-    /// Dispatch the due debounced search; keep at most one worker alive, replacing its pending request.
-    fn dispatch_search(&mut self) {
-        self.search_deadline = None;
-        let request = self.build_search_request(self.search_generation);
-        if self.search_worker_running {
-            self.search_pending = Some(request);
-            return;
-        }
+    /// Clear previously displayed results before starting a new search generation.
+    fn begin_search_results(&mut self, generation: u64) {
+        self.state.search.hits.clear();
+        self.state.search.selected = 0;
+        self.state.search.scroll_y = 0;
+        self.state.search.searching = true;
+        self.state.search.truncated = false;
+        self.search_result_generation = generation;
+    }
+
+    /// Launch the worker for a dispatchable request.
+    fn launch_search_worker(&mut self, request: pl_search::SearchRequest) {
         self.search_worker_running = true;
         spawn_search_worker(request, self.search_cancel.handle(), self.search_tx.clone());
     }
 
-    /// Collect completed background search passes and apply only the newest generation.
+    /// Dispatch the due debounced search; keep at most one worker alive, replacing its pending request.
+    fn dispatch_search(&mut self) {
+        self.search_deadline = None;
+        let request = self.build_search_request(self.search_generation);
+        self.begin_search_results(self.search_generation);
+        if self.search_worker_running {
+            self.search_pending = Some(request);
+            return;
+        }
+        self.launch_search_worker(request);
+    }
+
+    /// Collect streamed result chunks and apply only the newest generation as they arrive.
     fn drain_search_results(&mut self) -> bool {
         let mut changed = false;
         loop {
             match self.search_rx.try_recv() {
                 Ok(outcome) => {
-                    self.search_worker_running = false;
                     if outcome.generation == self.search_generation {
-                        self.state.search.hits = outcome.results;
-                        self.state.search.select_hit(0);
-                        self.state.search.scroll_y = 0;
+                        if self.search_result_generation != outcome.generation {
+                            self.begin_search_results(outcome.generation);
+                        }
+                        if !outcome.results.is_empty() {
+                            self.state.search.hits.extend(outcome.results);
+                            changed = true;
+                        }
                         if let Some(tree) = outcome.file_tree {
                             self.state.refresh_file_tree(tree);
+                            changed = true;
                         }
-                        changed = true;
+                        if outcome.done {
+                            self.state.search.searching = false;
+                            self.state.search.truncated =
+                                self.state.search.hits.len() >= SEARCH_RESULT_LIMIT;
+                            changed = true;
+                        }
+                    }
+                    if outcome.done {
+                        self.search_worker_running = false;
                     }
                 }
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
         }
-        if let Some(pending) = self.search_pending.take() {
-            if pending.generation == self.search_generation {
-                self.search_worker_running = true;
-                spawn_search_worker(pending, self.search_cancel.handle(), self.search_tx.clone());
+        if !self.search_worker_running {
+            if let Some(pending) = self.search_pending.take() {
+                if pending.generation == self.search_generation {
+                    self.begin_search_results(pending.generation);
+                    self.launch_search_worker(pending);
+                    changed = true;
+                }
             }
         }
         changed
@@ -4928,6 +4973,7 @@ fn main() -> Result<()> {
         search_tx,
         search_rx,
         search_generation: 0,
+        search_result_generation: 0,
         search_cancel: pl_search::SearchCancel::new(),
         search_deadline: None,
         search_worker_running: false,
@@ -5025,6 +5071,7 @@ mod tests {
             search_tx,
             search_rx,
             search_generation: 0,
+            search_result_generation: 0,
             search_cancel: pl_search::SearchCancel::new(),
             search_deadline: None,
             search_worker_running: false,
@@ -5192,6 +5239,7 @@ mod tests {
             search_tx,
             search_rx,
             search_generation: 0,
+            search_result_generation: 0,
             search_cancel: pl_search::SearchCancel::new(),
             search_deadline: None,
             search_worker_running: false,
@@ -6571,12 +6619,71 @@ mod tests {
                 generation: 6,
                 results: Vec::new(),
                 file_tree: None,
+                done: true,
             })
             .unwrap();
         assert!(!app.drain_search_results());
         assert_eq!(app.state.search.hits, previous);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn streamed_search_chunks_accumulate_incrementally() {
+        let mut app = test_app();
+        app.search_generation = 1;
+        app.begin_search_results(1);
+        app.search_worker_running = true;
+
+        let make_result = |name: &str| pl_core::SearchResult {
+            hit: pl_core::SearchHit {
+                doc_id: None,
+                kind: pl_core::SearchHitKind::Filename,
+                byte_start: 0,
+                byte_end: 4,
+                line: 0,
+                col: 0,
+            },
+            title: name.to_owned(),
+            path: PathBuf::from(name),
+            snippet: pl_core::SearchSnippet::default(),
+        };
+
+        app.search_tx
+            .send(SearchOutcome {
+                generation: 1,
+                results: vec![make_result("a.md"), make_result("b.md")],
+                file_tree: None,
+                done: false,
+            })
+            .unwrap();
+        assert!(app.drain_search_results());
+        assert_eq!(app.state.search.hits.len(), 2);
+        assert!(app.state.search.searching);
+        app.state.search.select_hit(1);
+
+        // A stale chunk must not alter the current result list.
+        app.search_tx
+            .send(SearchOutcome {
+                generation: 0,
+                results: vec![make_result("stale.md")],
+                file_tree: None,
+                done: false,
+            })
+            .unwrap();
+        app.search_tx
+            .send(SearchOutcome {
+                generation: 1,
+                results: vec![make_result("c.md")],
+                file_tree: None,
+                done: true,
+            })
+            .unwrap();
+        assert!(app.drain_search_results());
+        assert_eq!(app.state.search.hits.len(), 3);
+        assert_eq!(app.state.search.selected, 1);
+        assert!(!app.state.search.searching);
+        assert!(!app.search_worker_running);
     }
 
     #[test]

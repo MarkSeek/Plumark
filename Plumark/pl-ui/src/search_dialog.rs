@@ -255,6 +255,10 @@ pub fn draw_search_dialog(
     );
     let count = if state.search.showing_recent() {
         pl_i18n::tr1("{} recent files", state.recent_rows().len())
+    } else if state.search.searching {
+        pl_i18n::tr("Searching…")
+    } else if state.search.truncated {
+        pl_i18n::tr1("{} results", format!("{}+", state.search.hits.len()))
     } else {
         pl_i18n::tr1("{} results", state.search.hits.len())
     };
@@ -390,6 +394,15 @@ pub fn draw_search_dialog(
                 );
             }
         }
+    } else if state.search.searching && state.search.hits.is_empty() {
+        text(
+            frame,
+            list.x + 12,
+            list.y + 30,
+            pl_i18n::tr("Searching…"),
+            pl_theme::FONT_HINT,
+            pl_theme::TEXT_MUTED,
+        );
     } else if state.search.hits.is_empty() {
         text(
             frame,

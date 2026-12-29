@@ -7,7 +7,9 @@
 use pl_core::{mock::Doc, SearchHit, SearchHitKind};
 
 pub mod stream;
-pub use stream::{search_stream, ActiveSearchDoc, InMemoryDoc, SearchCancel, SearchRequest};
+pub use stream::{
+    search_stream, search_stream_with, ActiveSearchDoc, InMemoryDoc, SearchCancel, SearchRequest,
+};
 
 /// Folds the original text to lowercase while recording, for each folded byte, the
 /// corresponding character range in the original.
@@ -43,6 +45,16 @@ pub(crate) fn find_matches(source: &str, query: &str, case_sensitive: bool) -> V
         return source
             .match_indices(query)
             .map(|(start, _)| (start, start + query.len()))
+            .collect();
+    }
+    // ASCII case folding preserves byte offsets one-to-one, so it avoids building the
+    // per-byte offset map used for Unicode case folding.
+    if source.is_ascii() && query.is_ascii() {
+        let needle = query.to_ascii_lowercase();
+        return source
+            .to_ascii_lowercase()
+            .match_indices(&needle)
+            .map(|(start, _)| (start, start + needle.len()))
             .collect();
     }
     let needle = query.to_lowercase();
@@ -236,6 +248,20 @@ mod tests {
         }];
         let hits = search_docs(&docs, 0, "note note note note", "note", false, 2);
         assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn ascii_case_folding_matches_unicode_path_offsets() {
+        let source = "Review the REVIEW\nİstanbul café";
+        assert_eq!(
+            find_matches(source, "review", false),
+            find_matches(source, "REVIEW", false)
+        );
+        assert_eq!(
+            find_matches("Review REVIEW", "review", false),
+            vec![(0, 6), (7, 13)]
+        );
+        assert_eq!(find_matches("İstanbul café", "CAFÉ", false), vec![(10, 15)]);
     }
 
     #[test]

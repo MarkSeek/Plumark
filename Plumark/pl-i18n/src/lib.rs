@@ -243,6 +243,7 @@ fn lookup(source: &str) -> Option<&'static str> {
         "Enter a keyword to search all documents…" => "输入关键词，搜索所有文档…",
         "No recently opened files" => "暂无最近打开的文件",
         "No matching filenames or document content" => "未找到匹配的文件名或文档内容",
+        "Searching…" => "正在搜索…",
         "Filename" => "文件名",
         "↑↓ Select   Enter Open   Esc Close" => "↑↓ 选择   Enter 跳转   Esc 关闭",
         "{} recent files" => "{} 个最近文件",

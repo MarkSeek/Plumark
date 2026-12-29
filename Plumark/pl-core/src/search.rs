@@ -71,6 +71,10 @@ pub struct SearchState {
     pub input: TextInput,
     pub case_sensitive: bool,
     pub hits: Vec<SearchResult>,
+    /// Whether a background search pass is still delivering result chunks.
+    pub searching: bool,
+    /// Whether the last pass stopped after hitting the result limit.
+    pub truncated: bool,
     /// Index of the currently selected result.
     pub selected: usize,
     /// Scroll offset of the results list, in logical pixels.
