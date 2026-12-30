@@ -2721,15 +2721,15 @@ struct LineHitBounds {
     right: i32,
     start: usize,
     end: usize,
+    /// Last zero-width caret anchor on a line without text, used for blank-line hits.
+    anchor: Option<usize>,
 }
 
 /// Merge spans of the same visual line, providing clamping bounds for clicks beyond the end or start of a line.
+/// Zero-width caret anchors share their line's bounds or form a hittable line of their own for blank lines.
 fn line_hit_bounds(layout: &DocLayout) -> Vec<LineHitBounds> {
     let mut lines: Vec<LineHitBounds> = Vec::new();
     for span in &layout.spans {
-        if span.width <= 0.0 || span.text.is_empty() {
-            continue;
-        }
         let bounds = CaretBounds::new(span.font_size);
         let right = span
             .chars
@@ -2744,26 +2744,104 @@ fn line_hit_bounds(layout: &DocLayout) -> Vec<LineHitBounds> {
                 baseline: span.baseline,
                 top: i32::MAX,
                 bottom: i32::MIN,
-                left: span.x,
-                right: span.x,
+                left: i32::MAX,
+                right: i32::MIN,
                 start: usize::MAX,
                 end: 0,
+                anchor: None,
             });
             lines.last_mut().expect("line pushed")
         };
         line.top = line.top.min(span.baseline + bounds.top - 1);
         line.bottom = line.bottom.max(span.baseline + bounds.bottom + 1);
-        line.left = line.left.min(span.x);
-        line.right = line.right.max(right);
+        if span.width > 0.0 && !span.text.is_empty() {
+            line.left = line.left.min(span.x);
+            line.right = line.right.max(right);
+            for character in &span.chars {
+                if character.width <= 0.0 {
+                    continue;
+                }
+                line.start = line.start.min(character.source.start);
+                line.end = line.end.max(character.source.end);
+            }
+        }
+        for character in &span.chars {
+            if character.width > 0.0 || character.source.start != character.source.end {
+                continue;
+            }
+            let x = span.x + character.x.round() as i32;
+            line.left = line.left.min(x);
+            line.right = line.right.max(x);
+            // A hidden separator anchor and the visible paragraph anchor can share a baseline;
+            // the later anchor represents the paragraph being hit, matching `offset_to_point`.
+            line.anchor = Some(character.source.start);
+        }
+    }
+    for line in &mut lines {
+        if line.left == i32::MAX {
+            line.left = 0;
+            line.right = 0;
+        }
+        if line.start == usize::MAX {
+            let offset = line.anchor.unwrap_or(0);
+            line.start = offset;
+            line.end = offset;
+        }
+    }
+    lines
+}
+
+/// Resolve a y coordinate to the closest visual line, so the gap between two lines maps
+/// monotonically to the adjacent line instead of falling through to a coarse block boundary.
+fn line_at_y(lines: &[LineHitBounds], y: i32) -> Option<&LineHitBounds> {
+    lines.iter().min_by_key(|line| {
+        let outside = if y < line.top {
+            line.top - y
+        } else if y > line.bottom {
+            y - line.bottom
+        } else {
+            0
+        };
+        (outside, (y - line.baseline).abs())
+    })
+}
+
+/// Map an x coordinate within a visual line to the closest character boundary.
+fn line_offset_at_x(
+    layout: &DocLayout,
+    source: &str,
+    line: &LineHitBounds,
+    x: i32,
+) -> Option<usize> {
+    if x <= line.left {
+        return Some(line.start.min(source.len()));
+    }
+    if x >= line.right {
+        return Some(line.end.min(source.len()));
+    }
+    for span in &layout.spans {
+        if span.baseline != line.baseline || span.width <= 0.0 || span.text.is_empty() {
+            continue;
+        }
         for character in &span.chars {
             if character.width <= 0.0 {
                 continue;
             }
-            line.start = line.start.min(character.source.start);
-            line.end = line.end.max(character.source.end);
+            let x1 = span.x + character.x.round() as i32;
+            let x2 = span.x + (character.x + character.width).round() as i32;
+            if x < x1 || x > x2 {
+                continue;
+            }
+            let ratio = ((x - x1) as f32 / (x2 - x1).max(1) as f32).clamp(0.0, 1.0);
+            let mut offset = character.source.start
+                + ((character.source.end - character.source.start) as f32 * ratio).round() as usize;
+            while offset > character.source.start && !source.is_char_boundary(offset) {
+                offset -= 1;
+            }
+            return Some(offset.min(source.len()));
         }
     }
-    lines
+    Some(line.end.min(source.len()))
 }
 
 /// Map clicks inside a table cell (including whitespace outside the text) to that cell's source offset.
@@ -2864,54 +2942,19 @@ pub fn hit_to_offset(layout: &DocLayout, source: &str, point: (i32, i32)) -> Opt
             }
         }
     }
-    if let Some(line) = line_hit_bounds(layout)
-        .into_iter()
-        .find(|line| point.1 >= line.top && point.1 <= line.bottom)
-    {
-        if point.0 <= line.left {
-            return Some(line.start.min(source.len()));
-        }
-        if point.0 >= line.right {
-            return Some(line.end.min(source.len()));
-        }
-        for span in &layout.spans {
-            if span.baseline != line.baseline || span.width <= 0.0 || span.text.is_empty() {
-                continue;
-            }
-            for character in &span.chars {
-                if character.width <= 0.0 {
-                    continue;
-                }
-                let x1 = span.x + character.x.round() as i32;
-                let x2 = span.x + (character.x + character.width).round() as i32;
-                if point.0 < x1 || point.0 > x2 {
-                    continue;
-                }
-                let ratio = ((point.0 - x1) as f32 / (x2 - x1).max(1) as f32).clamp(0.0, 1.0);
-                let mut offset = character.source.start
-                    + ((character.source.end - character.source.start) as f32 * ratio).round()
-                        as usize;
-                while offset > character.source.start && !source.is_char_boundary(offset) {
-                    offset -= 1;
-                }
-                return Some(offset.min(source.len()));
-            }
-        }
-    }
-    // An empty quote line has only a zero-width anchor and no hittable text line; hitting its dedicated region maps to just after `> `.
-    layout
+    // Empty headings and empty quote lines have dedicated regions for their zero-width anchors; keep them ahead of nearest-line resolution.
+    if let Some(hit) = layout
         .empty_line_hits
         .iter()
         .find(|hit| point.1 >= hit.y && point.1 < hit.y + hit.height)
-        .map(|hit| hit.offset)
-        .or_else(|| {
-            layout
-                .blocks
-                .iter()
-                .find(|block| point.1 < block.y + block.height)
-                .map(|block| block.source.end)
-        })
-        .or_else(|| layout.blocks.last().map(|block| block.source.end))
+    {
+        return Some(hit.offset);
+    }
+    let lines = line_hit_bounds(layout);
+    if let Some(line) = line_at_y(&lines, point.1) {
+        return line_offset_at_x(layout, source, line, point.0);
+    }
+    layout.blocks.last().map(|block| block.source.end)
 }
 
 /// Map a source byte offset to a draw position and font size, used for the caret and pre-edit text.
@@ -5199,6 +5242,38 @@ mod tests {
                 Some(content_start),
                 "clicking an empty heading should land after its marker for {source:?}"
             );
+        }
+    }
+
+    #[test]
+    fn drag_down_between_lines_never_overshoots_the_next_line() {
+        let source = "first line\nsecond line";
+        let laid = laid(source);
+        let first = laid
+            .spans
+            .iter()
+            .find(|span| span.text.contains("first line"))
+            .expect("first line span");
+        let second = laid
+            .spans
+            .iter()
+            .find(|span| span.text.contains("second line"))
+            .expect("second line span");
+        let x = second.x + 1;
+        let cursor_line_offset =
+            hit_to_offset(&laid, source, (x, second.baseline)).expect("offset on the second line");
+        let mut previous = 0;
+        for y in first.baseline..=second.baseline {
+            let offset = hit_to_offset(&laid, source, (x, y)).expect("offset along the drag");
+            assert!(
+                offset >= previous,
+                "drag selection moved backwards at y={y}: {offset} < {previous}"
+            );
+            assert!(
+                offset <= cursor_line_offset,
+                "drag selection overshot the cursor line at y={y}: {offset} > {cursor_line_offset}"
+            );
+            previous = offset;
         }
     }
 }
