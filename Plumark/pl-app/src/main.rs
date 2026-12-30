@@ -19,7 +19,7 @@ use pl_core::{
 use pl_markdown::MarkdownCache;
 use pl_view::source_editor::SourceLayoutCache;
 use pl_view::wysiwyg::LayoutCache;
-use rr_core::{Result, WidgetId};
+use rr_core::{scrollbar_click_scroll_y, Result, WidgetId};
 use rr_frame::Frame;
 use rr_input::{CursorKind, Event, FocusState};
 use rr_shell::{
@@ -2852,19 +2852,8 @@ impl PlumarkApp {
         };
 
         let travel = geometry.travel();
-        if design_y < geometry.thumb_y || design_y >= geometry.thumb_y + geometry.thumb_height {
-            let scroll_y = if travel > 0 {
-                ((design_y - geometry.track_top - geometry.thumb_height / 2) as f32
-                    * geometry.max_scroll as f32
-                    / travel as f32)
-                    .round() as i32
-            } else {
-                0
-            };
-            self.state.scroll_to(target, scroll_y, geometry.max_scroll);
-        } else {
-            self.state.scroll_to(target, current, geometry.max_scroll);
-        }
+        let scroll_y = scrollbar_click_scroll_y(geometry, design_y).unwrap_or(current);
+        self.state.scroll_to(target, scroll_y, geometry.max_scroll);
         self.sync_split_scroll(target, measurer);
         self.state.begin_scroll_drag(target, design_y, travel);
     }

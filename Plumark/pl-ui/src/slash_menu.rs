@@ -6,10 +6,10 @@
 
 use crate::icons::{self, Icon};
 use rr_widget::{
-    draw_menu_shell, draw_scrollbar, ensure_visible, place_popup, PopupPlacement, ScrollbarStyle,
+    draw_menu_shell, draw_scrollbar_with_hit, ensure_visible, place_popup, PopupPlacement,
 };
 
-use crate::primitives::{approx_text_width, hline, text};
+use crate::primitives::{approx_text_width, canvas_rect, hline, text, STANDARD_SCROLLBAR};
 use pl_core::{
     slash_badge, AppState, ScrollbarGeometry, SlashBadge, SlashBlockKind, SlashSection, SLASH_ITEMS,
 };
@@ -124,7 +124,7 @@ pub fn ensure_selected_visible(state: &mut AppState) {
 /// Popup rectangle near the caret, flipped above or clamped inside the canvas when needed.
 pub fn menu_rect(state: &AppState) -> RectI {
     place_popup(
-        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
+        canvas_rect(state),
         state.slash_menu_anchor.get(),
         (MENU_WIDTH, MENU_HEIGHT),
         PopupPlacement::BelowOrAbove {
@@ -385,17 +385,11 @@ pub fn draw(frame: &mut Frame, state: &AppState, rect: RectI) {
 
     if let Some(geometry) = scrollbar_geometry(state) {
         let track_x = rect.right() - 8;
-        draw_scrollbar(
+        draw_scrollbar_with_hit(
             frame,
             track_x,
             geometry,
-            &ScrollbarStyle {
-                track: pl_theme::SCROLL_TRACK,
-                thumb: pl_theme::SCROLL_THUMB,
-                thin: false,
-            },
-        );
-        frame.hit_rect(
+            &STANDARD_SCROLLBAR,
             pl_core::ids::SLASH_MENU_SCROLL,
             RectI::new(
                 rect.right() - SCROLL_HIT_WIDTH,

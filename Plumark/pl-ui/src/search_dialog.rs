@@ -3,15 +3,16 @@
 //! Like the context menu, it is drawn in logical pixel coordinates, with hit regions registered last to keep it above all panels.
 
 use crate::primitives::{
-    approx_text_width, file_icon, hline, rich_text_measured, search_icon, text,
+    approx_text_width, canvas_rect, dialog_style, draw_close_button, file_icon, hline, input_style,
+    rich_text_measured, search_icon, text, STANDARD_SCROLLBAR,
 };
 use pl_core::{ids, scrollbar_geometry, AppState, SearchHitKind, SearchResult, SearchSnippet};
 use rr_core::{Color, RectI};
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
 use rr_widget::{
-    draw_dialog_shell, draw_scrollbar, hit_text_input_or_measure, outlined_text_input, DialogStyle,
-    OutlinedInputStyle, ScrollbarStyle, TextInputMode, TextInputStyle,
+    draw_dialog_shell, draw_scrollbar_with_hit, outlined_text_input, OutlinedInputStyle,
+    TextInputStyle,
 };
 
 const DIALOG_WIDTH: i32 = 660;
@@ -26,13 +27,9 @@ const SCROLL_GUTTER: i32 = 12;
 
 /// Position of the search dialog on the canvas: horizontally centered and near the top to leave room for context.
 pub fn dialog_rect(state: &AppState) -> RectI {
-    let canvas_width = state.canvas_width();
-    let canvas_height = state.canvas_height();
-    let width = DIALOG_WIDTH.min(canvas_width - 48).max(240);
-    let height = DIALOG_HEIGHT.min(canvas_height - 48).max(200);
-    let x = ((canvas_width - width) / 2).max(0);
-    let y = ((canvas_height - height) / 4).max(0);
-    RectI::new(x, y, width, height)
+    let width = DIALOG_WIDTH.min(state.canvas_width() - 48).max(240);
+    let height = DIALOG_HEIGHT.min(state.canvas_height() - 48).max(200);
+    rr_widget::place_dialog(canvas_rect(state), (width, height), 4)
 }
 
 /// Query input rectangle.
@@ -122,18 +119,10 @@ fn close_rect(dialog: RectI) -> RectI {
     RectI::new(dialog.right() - 42, dialog.y + 12, 26, 25)
 }
 
-/// Clamp a byte offset to the nearest UTF-8 character boundary for safe slicing during segment coloring.
-fn clamp_boundary(value: &str, mut offset: usize) -> usize {
-    while offset > 0 && !value.is_char_boundary(offset) {
-        offset -= 1;
-    }
-    offset
-}
-
 /// Split a piece of text into three segments by byte range — "prefix / match / suffix" — for segment coloring.
 fn highlight_range(value: &str, start: usize, end: usize, base: Color) -> Vec<(String, Color)> {
-    let start = clamp_boundary(value, start.min(value.len()));
-    let end = clamp_boundary(value, end.min(value.len())).max(start);
+    let start = rr_core::text::clamp_char_boundary(value, start);
+    let end = rr_core::text::clamp_char_boundary(value, end).max(start);
     vec![
         (value[..start].to_owned(), base),
         (value[start..end].to_owned(), pl_theme::ACCENT),
@@ -191,31 +180,25 @@ fn snippet_segments(snippet: &SearchSnippet) -> Vec<(String, Color)> {
 
 /// Visual style of the Ctrl+P search box.
 fn search_style() -> TextInputStyle {
-    TextInputStyle {
-        font_size: pl_theme::FONT_HINT,
-        line_height: 19,
-        padding: 10,
-        radius: 0,
-        mode: TextInputMode::SingleLine,
-        secret: false,
-        placeholder: Some(pl_i18n::tr("Enter a keyword to search all documents…")),
-        fill: None,
-        border: None,
-        text_color: pl_theme::TEXT,
-        selection_color: pl_theme::SELECTION_DIM,
-        selection_text_color: pl_theme::TEXT,
-        caret_color: pl_theme::CURSOR,
-        placeholder_color: pl_theme::TEXT_MUTED,
-        baseline_offset: Some(19),
-        left_inset: 25,
-        right_inset: 6,
-    }
+    input_style(
+        pl_theme::FONT_HINT,
+        19,
+        10,
+        Some(19),
+        Some(pl_i18n::tr("Enter a keyword to search all documents…")),
+        25,
+    )
 }
 
-/// Byte offset in the Ctrl+P search box for a click in design coordinates.
-pub fn cursor_at(state: &AppState, point: (i32, i32), measurer: &mut dyn TextMeasurer) -> usize {
-    let input = search_input_rect(dialog_rect(state));
-    hit_text_input_or_measure(&state.search.input, &search_style(), input, point, measurer)
+/// Shared text-input binding of the Ctrl+P search box, used by drawing and hit testing.
+pub(crate) fn input_binding(
+    state: &AppState,
+) -> (&rr_core::text::TextInput, TextInputStyle, RectI) {
+    (
+        &state.search.input,
+        search_style(),
+        search_input_rect(dialog_rect(state)),
+    )
 }
 
 /// Draw the search dialog. The caller should draw it after menus so it stays on top.
@@ -230,17 +213,9 @@ pub fn draw_search_dialog(
     // the input, buttons, and result rows registered afterwards are higher in the hit order and remain clickable.
     draw_dialog_shell(
         frame,
-        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
+        canvas_rect(state),
         dialog,
-        &DialogStyle {
-            scrim: pl_theme::SCRIM,
-            shadow: Color::rgba(0, 0, 0, 110),
-            shadow_offset: (3, 4),
-            radius: 10,
-            fill: pl_theme::ELEVATED,
-            border: pl_theme::BORDER,
-            shell_hit: Some(ids::SEARCH_DIALOG),
-        },
+        &dialog_style(Some(ids::SEARCH_DIALOG)),
     );
 
     // Title row: magnifying glass, title, case toggle, and close button.
@@ -295,17 +270,12 @@ pub fn draw_search_dialog(
     );
     frame.hit_rect(ids::SEARCH_CASE_TOGGLE, case_rect);
 
-    let close = close_rect(dialog);
-    frame.round_rect(close, 5, pl_theme::HOVER);
-    text(
+    draw_close_button(
         frame,
-        close.x + 8,
-        close.y + 18,
-        "×",
+        close_rect(dialog),
+        ids::SEARCH_CLOSE,
         pl_theme::FONT_SUBTITLE,
-        pl_theme::TEXT_SECONDARY,
     );
-    frame.hit_rect(ids::SEARCH_CLOSE, close);
 
     // Query input uses the shared RustRaster text-input widget.
     let input = search_input_rect(dialog);
@@ -475,18 +445,15 @@ pub fn draw_search_dialog(
         let content_height = visible_row_count(state) as i32 * RESULT_HEIGHT;
         let geometry =
             scrollbar_geometry(list.y, list.height, content_height, state.search.scroll_y);
-        draw_scrollbar(
+        // Register after the result rows so hit testing selects the scrollbar rather than the rows it covers.
+        draw_scrollbar_with_hit(
             frame,
             list.right() - 8,
             geometry,
-            &ScrollbarStyle {
-                track: pl_theme::SCROLL_TRACK,
-                thumb: pl_theme::SCROLL_THUMB,
-                thin: false,
-            },
+            &STANDARD_SCROLLBAR,
+            ids::SEARCH_SCROLL,
+            scroll_track_rect(dialog),
         );
-        // Register after the result rows so hit testing selects the scrollbar rather than the rows it covers.
-        frame.hit_rect(ids::SEARCH_SCROLL, scroll_track_rect(dialog));
     }
 
     text(

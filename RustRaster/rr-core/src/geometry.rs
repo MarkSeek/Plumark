@@ -165,6 +165,11 @@ impl RectI {
         self.y.saturating_add(self.height)
     }
 
+    /// Whether `point` lies inside the half-open rectangle `[x, right) × [y, bottom)`.
+    pub fn contains(self, point: (i32, i32)) -> bool {
+        point.0 >= self.x && point.0 < self.right() && point.1 >= self.y && point.1 < self.bottom()
+    }
+
     pub fn intersects(self, other: Self) -> bool {
         self.x < other.right()
             && other.x < self.right()
@@ -233,5 +238,20 @@ impl EdgeInsets {
 
     pub fn vertical(self) -> f32 {
         self.top + self.bottom
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_i_contains_uses_half_open_bounds() {
+        let rect = RectI::new(10, 20, 30, 40);
+        assert!(rect.contains((10, 20)));
+        assert!(rect.contains((39, 59)));
+        assert!(!rect.contains((40, 59)));
+        assert!(!rect.contains((39, 60)));
+        assert!(!rect.contains((9, 20)));
     }
 }

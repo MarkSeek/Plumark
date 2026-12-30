@@ -3,14 +3,14 @@
 //! It is drawn inside the Chat panel rather than covering the whole window; the hit entry index refers to the filtered list.
 
 use crate::icons::{self, Icon};
-use crate::primitives::{approx_text_width, hline, text};
+use crate::primitives::{approx_text_width, hline, input_style, text};
 use pl_core::{ids, scrollbar_geometry, AppState, CHAT_LIST_HEADER_HEIGHT};
 use rr_core::RectI;
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
 use rr_widget::{
-    draw_scrollbar, ellipsize_text, hit_text_input_or_measure, outlined_text_input,
-    OutlinedInputStyle, ScrollbarStyle, TextInputMode, TextInputStyle,
+    draw_scrollbar_with_hit, ellipsize_text, outlined_text_input, OutlinedInputStyle,
+    ScrollbarStyle, TextInputStyle,
 };
 
 const SEARCH_HEIGHT: i32 = 42;
@@ -123,40 +123,27 @@ pub fn row_rect(state: &AppState, panel: RectI, filtered: usize) -> Option<RectI
 /// Visual style of the inline history search box.
 fn search_style() -> TextInputStyle {
     TextInputStyle {
-        font_size: META_FONT_SIZE,
-        line_height: 21,
-        padding: 11,
-        radius: 0,
-        mode: TextInputMode::SingleLine,
-        secret: false,
-        placeholder: Some("Search history conversations".to_owned()),
-        fill: None,
-        border: None,
-        text_color: pl_theme::TEXT,
-        selection_color: pl_theme::SELECTION_DIM,
-        selection_text_color: pl_theme::TEXT,
         caret_color: pl_theme::ACCENT,
-        placeholder_color: pl_theme::TEXT_MUTED,
-        baseline_offset: Some(16),
-        left_inset: SEARCH_TEXT_X_OFFSET - 11,
-        right_inset: 6,
+        ..input_style(
+            META_FONT_SIZE,
+            21,
+            11,
+            Some(16),
+            Some("Search history conversations".to_owned()),
+            SEARCH_TEXT_X_OFFSET - 11,
+        )
     }
 }
 
-/// Locate the caret from the search box's shared text layout.
-pub fn search_cursor_at(
+/// Shared text-input binding of the history search box, used by drawing and hit testing.
+pub(crate) fn search_binding(
     state: &AppState,
     panel: RectI,
-    point: (i32, i32),
-    measurer: &mut dyn TextMeasurer,
-) -> usize {
-    let search = search_rect(panel);
-    hit_text_input_or_measure(
+) -> (&rr_core::text::TextInput, TextInputStyle, RectI) {
+    (
         &state.chat_history.input,
-        &search_style(),
-        search,
-        point,
-        measurer,
+        search_style(),
+        search_rect(panel),
     )
 }
 
@@ -227,7 +214,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, panel: RectI, measurer: &mut dy
             content_height(state),
             state.chat_history.scroll_y,
         );
-        draw_scrollbar(
+        draw_scrollbar_with_hit(
             frame,
             track.x,
             geometry,
@@ -236,8 +223,9 @@ pub fn draw(frame: &mut Frame, state: &AppState, panel: RectI, measurer: &mut dy
                 thumb: pl_theme::BORDER,
                 thin: false,
             },
+            ids::CHAT_HISTORY_SCROLL,
+            track,
         );
-        frame.hit_rect(ids::CHAT_HISTORY_SCROLL, track);
     }
 }
 

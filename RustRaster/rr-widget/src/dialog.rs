@@ -41,6 +41,18 @@ pub fn draw_dialog_shell(frame: &mut Frame, canvas: RectI, rect: RectI, style: &
     }
 }
 
+/// Place a dialog of `size` centered horizontally and at `1 / vertical_divisor` of `canvas` height.
+pub fn place_dialog(canvas: RectI, size: (i32, i32), vertical_divisor: i32) -> RectI {
+    let width = size.0.clamp(0, canvas.width);
+    let height = size.1.clamp(0, canvas.height);
+    RectI::new(
+        canvas.x + (canvas.width - width) / 2,
+        canvas.y + (canvas.height - height) / vertical_divisor.max(1),
+        width,
+        height,
+    )
+}
+
 /// Canvas-edge placement strategy for a popup anchored to a point or rectangle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupPlacement {
@@ -79,40 +91,42 @@ pub fn place_popup(
     };
     let right_edge = canvas.width;
     let bottom_edge = canvas.height;
+    let anchor_x = anchor.0 - canvas.x;
+    let anchor_y = anchor.1 - canvas.y;
 
     match placement {
         PopupPlacement::FlipXY => {
-            let x = if anchor.0 + width <= right_edge {
-                anchor.0
+            let x = if anchor_x + width <= right_edge {
+                anchor_x
             } else {
-                anchor.0 - width
+                anchor_x - width
             };
-            let y = if anchor.1 + height <= bottom_edge {
-                anchor.1
+            let y = if anchor_y + height <= bottom_edge {
+                anchor_y
             } else {
-                anchor.1 - height
+                anchor_y - height
             };
             clamp(x, y)
         }
         PopupPlacement::FlipX { gap } => {
-            let right = anchor.0 + gap;
+            let right = anchor_x + gap;
             let x = if right + width <= right_edge {
                 right
             } else {
-                anchor.0 - gap - width
+                anchor_x - gap - width
             };
-            clamp(x, anchor.1)
+            clamp(x, anchor_y)
         }
         PopupPlacement::AboveOrBelow {
             above_gap,
             below_gap,
         } => {
-            let x = anchor.0 - width / 2;
-            let above = anchor.1 - height - above_gap;
+            let x = anchor_x - width / 2;
+            let above = anchor_y - height - above_gap;
             let y = if above >= 0 {
                 above
             } else {
-                anchor.1 + below_gap
+                anchor_y + below_gap
             };
             clamp(x, y)
         }
@@ -121,13 +135,13 @@ pub fn place_popup(
             below_gap,
             above_gap,
         } => {
-            let mut x = anchor.0 + x_offset;
+            let mut x = anchor_x + x_offset;
             if x + width > right_edge {
                 x = right_edge - width;
             }
-            let mut y = anchor.1 + below_gap;
+            let mut y = anchor_y + below_gap;
             if y + height > bottom_edge {
-                let above = anchor.1 - height - above_gap;
+                let above = anchor_y - height - above_gap;
                 y = if above >= 0 {
                     above
                 } else {
@@ -212,6 +226,33 @@ mod tests {
         assert_eq!(slash.y, 600 - 344 - 24);
         assert_eq!(slash.x, 288);
         assert!(slash.bottom() <= 647);
+    }
+
+    #[test]
+    fn place_dialog_centers_horizontally_and_scales_vertical_anchor() {
+        let canvas = RectI::new(0, 0, 1112, 647);
+        assert_eq!(
+            place_dialog(canvas, (660, 448), 4),
+            RectI::new(226, 49, 660, 448)
+        );
+        assert_eq!(
+            place_dialog(canvas, (420, 208), 3),
+            RectI::new(346, 146, 420, 208)
+        );
+        let clamped = place_dialog(canvas, (2000, 2000), 2);
+        assert_eq!(clamped.width, 1112);
+        assert_eq!(clamped.height, 647);
+    }
+
+    #[test]
+    fn place_popup_respects_canvas_origin() {
+        let canvas = RectI::new(100, 50, 400, 300);
+        let anchored = place_popup(canvas, (120, 70), (100, 40), PopupPlacement::FlipXY);
+        assert_eq!(anchored, RectI::new(120, 70, 100, 40));
+        let flipped = place_popup(canvas, (480, 330), (100, 40), PopupPlacement::FlipXY);
+        assert_eq!(flipped, RectI::new(380, 290, 100, 40));
+        let clamped = place_popup(canvas, (500, 340), (100, 40), PopupPlacement::FlipXY);
+        assert!(clamped.right() <= canvas.right() && clamped.bottom() <= canvas.bottom());
     }
 
     #[test]

@@ -10,11 +10,9 @@ use pl_highlight::source_line_colors;
 use rr_core::{Color, RectI};
 use rr_frame::Frame;
 
-use pl_ui::primitives::text;
+use pl_ui::primitives::{text, STANDARD_SCROLLBAR};
 use rr_text::TextMeasurer;
-use rr_widget::{
-    caret_with_ime, draw_scrollbar, paint_line_highlights, HighlightRange, ScrollbarStyle,
-};
+use rr_widget::{caret_with_ime, draw_scrollbar, paint_line_highlights, HighlightRange};
 
 /// A visual line produced by wrapping a source line, recording its byte range within the line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -533,16 +531,7 @@ pub fn draw_source(
     if geometry.max_scroll <= 0 {
         return;
     }
-    draw_scrollbar(
-        frame,
-        rect.right() - 6,
-        geometry,
-        &ScrollbarStyle {
-            track: pl_theme::SCROLL_TRACK,
-            thumb: pl_theme::SCROLL_THUMB,
-            thin: false,
-        },
-    );
+    draw_scrollbar(frame, rect.right() - 6, geometry, &STANDARD_SCROLLBAR);
 }
 
 /// Split the text of a visual line by token color; uncolored bytes keep the line's base color.

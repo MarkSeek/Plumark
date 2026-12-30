@@ -5,10 +5,9 @@ use rr_core::RectI;
 use rr_frame::Frame;
 
 use crate::icons::{self, Icon};
-use crate::primitives::{menu_style, text};
+use crate::primitives::{menu_style, popup_rect, text};
 use rr_widget::{
-    draw_button, draw_menu, menu_height as widget_menu_height, place_popup, ButtonStyle, MenuItem,
-    PopupPlacement,
+    draw_button, draw_menu, menu_height as widget_menu_height, ButtonStyle, MenuItem, MenuStyle,
 };
 
 /// Common languages offered by the code-block language selector.
@@ -38,22 +37,18 @@ pub fn menu_height() -> i32 {
     widget_menu_height(&style(), LANGUAGES.len(), 0)
 }
 
-fn style() -> rr_widget::MenuStyle {
-    let mut style = menu_style(ITEM_HEIGHT, 0, ITEM_HEIGHT - 8);
-    style.padding = MENU_PADDING;
-    style.item_inset = MENU_PADDING;
-    style.label_x = 10;
-    style
+fn style() -> MenuStyle {
+    MenuStyle {
+        padding: MENU_PADDING,
+        item_inset: MENU_PADDING,
+        label_x: 10,
+        ..menu_style(ITEM_HEIGHT, 0, ITEM_HEIGHT - 8)
+    }
 }
 
 /// Logical-pixel rectangle of the language menu; flips near the canvas edges and clamps inside it.
 pub fn language_menu_rect(state: &AppState, anchor: (i32, i32)) -> RectI {
-    place_popup(
-        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
-        anchor,
-        (MENU_WIDTH, menu_height()),
-        PopupPlacement::FlipXY,
-    )
+    popup_rect(state, anchor, (MENU_WIDTH, menu_height()))
 }
 
 fn button_style(fill: rr_core::Color, hover_fill: rr_core::Color) -> ButtonStyle {

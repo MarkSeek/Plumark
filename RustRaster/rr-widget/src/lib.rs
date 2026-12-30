@@ -14,7 +14,7 @@ pub mod text_input;
 
 pub use button::{button, draw_button, paint_hover_background, ButtonStyle};
 pub use context::WidgetCtx;
-pub use dialog::{draw_dialog_shell, place_popup, DialogStyle, PopupPlacement};
+pub use dialog::{draw_dialog_shell, place_dialog, place_popup, DialogStyle, PopupPlacement};
 pub use label::label;
 pub use menu::{
     draw_menu, draw_menu_shell, menu_height, menu_item_baseline, MenuItem, MenuItemTrailing,
@@ -30,8 +30,9 @@ pub use rr_core::text::{
     TextBuffer, TextInput, TextInputLayout, TextInputLayoutCache, TextPointerState,
 };
 pub use scroll::{
-    begin_scroll, draw_scrollbar, end_scroll, ensure_visible, scrollbar_geometry,
-    visible_row_range, ScrollbarGeometry, ScrollbarStyle,
+    begin_scroll, draw_scrollbar, draw_scrollbar_for_viewport, draw_scrollbar_with_hit, end_scroll,
+    ensure_visible, scrollbar_click_scroll_y, scrollbar_drag_scroll_y, scrollbar_geometry,
+    scrollbar_hit, visible_row_range, ScrollbarGeometry, ScrollbarStyle,
 };
 pub use text_input::{
     apply_text_click, approx_measurer, approx_text_width, approx_wrap_text, caret_with_ime,

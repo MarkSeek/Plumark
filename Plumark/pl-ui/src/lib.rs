@@ -20,9 +20,10 @@ pub mod sidebar;
 pub mod slash_menu;
 pub mod tree_menu;
 
-use pl_core::{ids, AppState, PANEL_INSET, SIDEBAR_X};
-use rr_core::{RectI, WidgetId};
+use pl_core::{ids, AppState, LinkEditField, SettingId, PANEL_INSET, SIDEBAR_X};
+use rr_core::{text::TextInput, RectI, WidgetId};
 use rr_text::TextMeasurer;
+use rr_widget::{hit_text_input_or_measure, TextInputStyle};
 
 /// Logical-pixel rectangle of the left column.
 pub fn sidebar_rect(state: &AppState) -> RectI {
@@ -45,56 +46,55 @@ pub fn chat_panel_rect(state: &AppState) -> RectI {
     )
 }
 
-/// Byte offset in a shared [`TextInput`] for a click in design coordinates.
+/// Shared text buffer, style, and rectangle of a [`TextInput`] identified by `id`.
 ///
-/// Uses the same style and layout helpers as drawing, so caret placement, double-click word
-/// selection, and drag selection stay aligned with the rendered glyphs.
+/// Drawing and pointer hit testing derive from the same geometry and style, so caret placement,
+/// double-click word selection, and drag selection stay aligned with the rendered glyphs.
+pub fn input_binding(
+    state: &AppState,
+    id: WidgetId,
+) -> Option<(&TextInput, TextInputStyle, RectI)> {
+    match id {
+        ids::SEARCH_INPUT => Some(search_dialog::input_binding(state)),
+        ids::SETTINGS_SEARCH_INPUT => Some(settings_dialog::search_binding(state)),
+        ids::SETTINGS_LLM_BASE_URL => {
+            settings_dialog::llm_input_binding(state, SettingId::LlmBaseUrl)
+        }
+        ids::SETTINGS_LLM_API_KEY => {
+            settings_dialog::llm_input_binding(state, SettingId::LlmApiKey)
+        }
+        ids::SETTINGS_LLM_MODEL => settings_dialog::llm_input_binding(state, SettingId::LlmModel),
+        ids::EMOJI_SEARCH_INPUT => Some(emoji_picker::input_binding(state)),
+        ids::CHAT_HISTORY_SEARCH_INPUT => {
+            Some(chat_history::search_binding(state, chat_panel_rect(state)))
+        }
+        ids::LINK_DIALOG_LABEL_INPUT => link::field_binding(state, LinkEditField::Label),
+        ids::LINK_DIALOG_DESTINATION_INPUT => {
+            link::field_binding(state, LinkEditField::Destination)
+        }
+        _ => None,
+    }
+}
+
+/// Byte offset in a shared [`TextInput`] for a click in design coordinates.
 pub fn input_cursor_at(
     state: &AppState,
     id: WidgetId,
     point: (i32, i32),
     measurer: &mut dyn TextMeasurer,
 ) -> usize {
-    match id {
-        ids::SEARCH_INPUT => search_dialog::cursor_at(state, point, measurer),
-        ids::SETTINGS_SEARCH_INPUT => settings_dialog::search_cursor_at(state, point, measurer),
-        ids::SETTINGS_LLM_BASE_URL => settings_dialog::llm_input_offset_at(
-            state,
-            pl_core::SettingId::LlmBaseUrl,
-            point,
-            measurer,
-        ),
-        ids::SETTINGS_LLM_API_KEY => settings_dialog::llm_input_offset_at(
-            state,
-            pl_core::SettingId::LlmApiKey,
-            point,
-            measurer,
-        ),
-        ids::SETTINGS_LLM_MODEL => settings_dialog::llm_input_offset_at(
-            state,
-            pl_core::SettingId::LlmModel,
-            point,
-            measurer,
-        ),
-        ids::EMOJI_SEARCH_INPUT => emoji_picker::cursor_at(state, point, measurer),
-        ids::CHAT_HISTORY_SEARCH_INPUT => {
-            chat_history::search_cursor_at(state, chat_panel_rect(state), point, measurer)
-        }
-        ids::LINK_DIALOG_LABEL_INPUT => {
-            link::field_cursor_at(state, pl_core::LinkEditField::Label, point, measurer)
-        }
-        ids::LINK_DIALOG_DESTINATION_INPUT => {
-            link::field_cursor_at(state, pl_core::LinkEditField::Destination, point, measurer)
-        }
-        ids::TREE_EDIT => sidebar::tree_edit_cursor_at(
+    if id == ids::TREE_EDIT {
+        return sidebar::tree_edit_cursor_at(
             state,
             sidebar::tree_viewport(sidebar_rect(state), state),
             measurer,
             point.0,
         )
-        .unwrap_or(0),
-        _ => 0,
+        .unwrap_or(0);
     }
+    input_binding(state, id).map_or(0, |(input, style, rect)| {
+        hit_text_input_or_measure(input, &style, rect, point, measurer)
+    })
 }
 
 pub use chat::{
@@ -104,7 +104,7 @@ pub use chat::{
 };
 pub use chat_history::{
     draw as draw_chat_history, max_scroll as max_chat_history_scroll,
-    scroll_track_rect as chat_history_scroll_track_rect, search_cursor_at,
+    scroll_track_rect as chat_history_scroll_track_rect,
 };
 pub use chrome::{
     draw_tab_bar, draw_tab_context_menu, draw_tab_menu, draw_window_controls,

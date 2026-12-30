@@ -6,14 +6,14 @@ use rr_frame::Frame;
 
 use rr_widget::{
     centered_text_x, draw_button, draw_menu, ellipsize_text, ink_baseline,
-    menu_height as widget_menu_height, paint_hover_background, place_popup, ButtonStyle, MenuItem,
-    MenuItemTrailing, PopupPlacement,
+    menu_height as widget_menu_height, paint_hover_background, ButtonStyle, MenuItem,
+    MenuItemTrailing, MenuStyle,
 };
 
 use crate::icons::{self, Icon};
 use crate::primitives::{
-    approx_text_width, panel, sidebar_toggle_rect, text, tool_button, top_bar_y, vline,
-    TOOL_BUTTON_SIZE, TOOL_ICON_SIZE,
+    approx_text_width, panel, popup_rect, sidebar_toggle_rect, text, tool_button,
+    toolbar_button_style, top_bar_y, vline, TOOL_BUTTON_SIZE, TOOL_ICON_SIZE,
 };
 
 /// The tab background pill and the top-bar mode button share a unified height, spacing, and minimum clickable width.
@@ -138,13 +138,11 @@ pub fn draw_window_controls(frame: &mut Frame, rect: RectI, state: &AppState, ma
         };
         let style = ButtonStyle {
             radius: 0,
-            fill: Color::TRANSPARENT,
+            fill: rr_core::Color::TRANSPARENT,
             hover_fill: background,
             pressed_fill: background,
             text_color: pl_theme::ICON,
-            hover_text_color: pl_theme::TEXT,
-            pressed_text_color: pl_theme::TEXT,
-            font_size: pl_theme::FONT_META,
+            ..toolbar_button_style(pl_theme::FONT_META)
         };
         draw_button(
             frame,
@@ -283,14 +281,15 @@ fn fit_tab_label(value: &str, max_width: f32) -> String {
     ellipsize_text(value, max_width, pl_theme::FONT_TAB)
 }
 
-fn menu_style() -> rr_widget::MenuStyle {
-    let mut style = crate::primitives::menu_style(
-        TAB_MENU_ITEM_HEIGHT,
-        7,
-        TAB_MENU_ITEM_HEIGHT / 2 + MENU_TEXT_BASELINE_OFFSET,
-    );
-    style.label_x = 10;
-    style
+fn menu_style() -> MenuStyle {
+    MenuStyle {
+        label_x: 10,
+        ..crate::primitives::menu_style(
+            TAB_MENU_ITEM_HEIGHT,
+            7,
+            TAB_MENU_ITEM_HEIGHT / 2 + MENU_TEXT_BASELINE_OFFSET,
+        )
+    }
 }
 
 /// Overall height of the tab bar "more" menu.
@@ -298,19 +297,9 @@ pub fn tab_menu_height(state: &AppState) -> i32 {
     widget_menu_height(&menu_style(), state.tabs.len(), 0)
 }
 
-/// Flip the popup menu left/up and clamp it within the canvas when it overflows the canvas edges.
-fn popup_rect(state: &AppState, anchor: (i32, i32), width: i32, height: i32) -> RectI {
-    place_popup(
-        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
-        anchor,
-        (width, height),
-        PopupPlacement::FlipXY,
-    )
-}
-
 /// Flip the tab bar "more" menu left/up and clamp it within the canvas when it overflows the canvas edges.
 pub fn tab_menu_rect(state: &AppState, anchor: (i32, i32)) -> RectI {
-    popup_rect(state, anchor, TAB_MENU_WIDTH, tab_menu_height(state))
+    popup_rect(state, anchor, (TAB_MENU_WIDTH, tab_menu_height(state)))
 }
 
 /// Overall height of the tab context menu.
@@ -327,8 +316,7 @@ pub fn tab_context_menu_rect(state: &AppState, anchor: (i32, i32)) -> RectI {
     popup_rect(
         state,
         anchor,
-        TAB_CONTEXT_MENU_WIDTH,
-        tab_context_menu_height(),
+        (TAB_CONTEXT_MENU_WIDTH, tab_context_menu_height()),
     )
 }
 

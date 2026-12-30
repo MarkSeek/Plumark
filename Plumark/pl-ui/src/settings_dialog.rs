@@ -5,16 +5,18 @@
 //! regions last so they cover the panels below.
 
 use crate::icons::Icon;
-use crate::primitives::{approx_text_width, hline, search_icon, text, vline};
+use crate::primitives::{
+    approx_text_width, canvas_rect, dialog_style, hline, input_style, search_icon, text, vline,
+    STANDARD_SCROLLBAR,
+};
 use pl_core::settings::{group_rows, visible_rows, SettingControl, SettingRow};
 use pl_core::{ids, scrollbar_geometry, AppState, SettingId, SettingsCategory};
-use rr_core::{Color, RectI};
+use rr_core::RectI;
 use rr_frame::Frame;
 use rr_text::measure::TextMeasurer;
 use rr_widget::{
-    draw_button, draw_dialog_shell, draw_scrollbar, ellipsize_text, hit_text_input_or_measure,
-    outlined_text_input, ButtonStyle, DialogStyle, OutlinedInputStyle, ScrollbarStyle,
-    TextInputMode, TextInputStyle,
+    draw_button, draw_dialog_shell, draw_scrollbar_with_hit, ellipsize_text, outlined_text_input,
+    ButtonStyle, OutlinedInputStyle, TextInputStyle,
 };
 
 const DIALOG_MAX_WIDTH: i32 = 1000;
@@ -43,47 +45,21 @@ const LLM_INPUT_PADDING: i32 = 8;
 
 /// Visual style of the settings search box.
 fn settings_search_style() -> TextInputStyle {
-    TextInputStyle {
-        font_size: pl_theme::FONT_HINT,
-        line_height: 19,
-        padding: 9,
-        radius: 0,
-        mode: TextInputMode::SingleLine,
-        secret: false,
-        placeholder: Some(pl_i18n::tr("Search settings")),
-        fill: None,
-        border: None,
-        text_color: pl_theme::TEXT,
-        selection_color: pl_theme::SELECTION_DIM,
-        selection_text_color: pl_theme::TEXT,
-        caret_color: pl_theme::CURSOR,
-        placeholder_color: pl_theme::TEXT_MUTED,
-        baseline_offset: Some(18),
-        left_inset: 25,
-        right_inset: 6,
-    }
+    input_style(
+        pl_theme::FONT_HINT,
+        19,
+        9,
+        Some(18),
+        Some(pl_i18n::tr("Search settings")),
+        25,
+    )
 }
 
 /// Visual style of an AI settings text field.
 fn llm_input_style(secret: bool) -> TextInputStyle {
     TextInputStyle {
-        font_size: pl_theme::FONT_HINT,
-        line_height: 20,
-        padding: 2,
-        radius: 0,
-        mode: TextInputMode::SingleLine,
         secret,
-        placeholder: None,
-        fill: None,
-        border: None,
-        text_color: pl_theme::TEXT,
-        selection_color: pl_theme::SELECTION_DIM,
-        selection_text_color: pl_theme::TEXT,
-        caret_color: pl_theme::CURSOR,
-        placeholder_color: pl_theme::TEXT_MUTED,
-        baseline_offset: None,
-        left_inset: 6,
-        right_inset: 6,
+        ..input_style(pl_theme::FONT_HINT, 20, 2, None, None, 6)
     }
 }
 
@@ -117,39 +93,28 @@ pub fn llm_input_rect(state: &AppState, field: SettingId) -> Option<RectI> {
     None
 }
 
-/// Byte offset in the committed text for a pointer position inside an AI settings input.
-pub fn llm_input_offset_at(
+/// Shared text-input binding of an AI settings text field, used by drawing and hit testing.
+pub(crate) fn llm_input_binding(
     state: &AppState,
     field: SettingId,
-    point: (i32, i32),
-    measurer: &mut dyn TextMeasurer,
-) -> usize {
-    let Some(input) = llm_input_rect(state, field) else {
-        return 0;
-    };
-    let Some(row) = visible_rows(state).into_iter().find(|row| row.id == field) else {
-        return 0;
-    };
+) -> Option<(&rr_core::text::TextInput, TextInputStyle, RectI)> {
+    let input = llm_input_rect(state, field)?;
+    let row = visible_rows(state)
+        .into_iter()
+        .find(|row| row.id == field)?;
     let secret = matches!(row.control, SettingControl::Text { secret: true });
-    let Some(text_field) = state.settings.text_field(field) else {
-        return 0;
-    };
-    hit_text_input_or_measure(text_field, &llm_input_style(secret), input, point, measurer)
+    let text_field = state.settings.text_field(field)?;
+    Some((text_field, llm_input_style(secret), input))
 }
 
-/// Byte offset in the settings search box for a click in design coordinates.
-pub fn search_cursor_at(
+/// Shared text-input binding of the settings search box, used by drawing and hit testing.
+pub(crate) fn search_binding(
     state: &AppState,
-    point: (i32, i32),
-    measurer: &mut dyn TextMeasurer,
-) -> usize {
-    let input = search_input_rect(dialog_rect(state));
-    hit_text_input_or_measure(
+) -> (&rr_core::text::TextInput, TextInputStyle, RectI) {
+    (
         &state.settings.input,
-        &settings_search_style(),
-        input,
-        point,
-        measurer,
+        settings_search_style(),
+        search_input_rect(dialog_rect(state)),
     )
 }
 
@@ -157,12 +122,7 @@ pub fn search_cursor_at(
 pub fn dialog_rect(state: &AppState) -> RectI {
     let width = (state.canvas_width() - 32).min(DIALOG_MAX_WIDTH).max(320);
     let height = (state.canvas_height() - 32).min(DIALOG_MAX_HEIGHT).max(280);
-    RectI::new(
-        ((state.canvas_width() - width) / 2).max(0),
-        ((state.canvas_height() - height) / 2).max(0),
-        width,
-        height,
-    )
+    rr_widget::place_dialog(canvas_rect(state), (width, height), 2)
 }
 
 fn nav_width(dialog: RectI) -> i32 {
@@ -275,20 +235,7 @@ pub fn draw_settings_dialog(
     measurer: &mut dyn TextMeasurer,
 ) {
     let dialog = dialog_rect(state);
-    draw_dialog_shell(
-        frame,
-        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
-        dialog,
-        &DialogStyle {
-            scrim: pl_theme::SCRIM,
-            shadow: Color::rgba(0, 0, 0, 110),
-            shadow_offset: (3, 5),
-            radius: 10,
-            fill: pl_theme::ELEVATED,
-            border: pl_theme::BORDER,
-            shell_hit: None,
-        },
-    );
+    draw_dialog_shell(frame, canvas_rect(state), dialog, &dialog_style(None));
 
     let nav_width = nav_width(dialog);
     frame.rect(
@@ -529,17 +476,11 @@ fn draw_content(
     if max_scroll > 0 {
         let geometry =
             scrollbar_geometry(content.y, content.height, content_height(state), scroll_y);
-        draw_scrollbar(
+        draw_scrollbar_with_hit(
             frame,
             content.right() - 8,
             geometry,
-            &ScrollbarStyle {
-                track: pl_theme::SCROLL_TRACK,
-                thumb: pl_theme::SCROLL_THUMB,
-                thin: false,
-            },
-        );
-        frame.hit_rect(
+            &STANDARD_SCROLLBAR,
             ids::SETTINGS_SCROLL,
             RectI::new(content.right() - 14, content.y, 12, content.height),
         );
@@ -796,15 +737,15 @@ mod tests {
         state.settings.sync_llm_fields();
         let mut measurer = rr_text::ApproxMeasurer;
         let input = llm_input_rect(&state, SettingId::LlmModel).expect("model input rect");
-        let start = llm_input_offset_at(
+        let start = crate::input_cursor_at(
             &state,
-            SettingId::LlmModel,
+            ids::SETTINGS_LLM_MODEL,
             (input.x + LLM_INPUT_PADDING, input.y + 14),
             &mut measurer,
         );
-        let end = llm_input_offset_at(
+        let end = crate::input_cursor_at(
             &state,
-            SettingId::LlmModel,
+            ids::SETTINGS_LLM_MODEL,
             (input.right() - 4, input.y + 14),
             &mut measurer,
         );

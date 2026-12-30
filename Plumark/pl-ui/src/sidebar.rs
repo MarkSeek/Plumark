@@ -5,15 +5,15 @@ use rr_core::{Color, RectI, WidgetId};
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
 use rr_widget::{
-    draw_scrollbar, draw_text_input, ellipsize_text, ellipsize_text_measured,
-    hit_text_input_or_measure, paint_hover_background, ScrollbarStyle, TextInputMode,
-    TextInputStyle,
+    draw_scrollbar_with_hit, draw_text_input, ellipsize_text, ellipsize_text_measured,
+    hit_text_input_or_measure, paint_hover_background, ScrollbarStyle, TextInputStyle,
 };
 
 use crate::icons::{self, Icon};
 use crate::primitives::{
-    approx_text_width, chevron, file_icon, folder_icon, outlined_panel, panel, sidebar_toggle_rect,
-    text, tool_button, tree_file_icon, wrap_text, ROW_ICON_X, TREE_FILE_ICON_Y_OFFSET,
+    approx_text_width, chevron, file_icon, folder_icon, input_style, outlined_panel, panel,
+    sidebar_toggle_rect, text, tool_button, tree_file_icon, wrap_text, ROW_ICON_X,
+    TREE_FILE_ICON_Y_OFFSET,
 };
 
 /// Offset of the MEMORY heading relative to the top of the sidebar.
@@ -201,23 +201,16 @@ fn tree_edit_text_x(state: &AppState, viewport: RectI) -> Option<i32> {
 /// Visual style of the in-place file-tree rename box.
 fn tree_edit_style(editor: RectI, text_x: i32) -> TextInputStyle {
     TextInputStyle {
-        font_size: pl_theme::FONT_NAV,
-        line_height: editor.height - 8,
-        padding: 4,
-        radius: 0,
-        mode: TextInputMode::SingleLine,
-        secret: false,
-        placeholder: None,
-        fill: None,
-        border: None,
-        text_color: pl_theme::TEXT,
         selection_color: pl_theme::SELECTION,
-        selection_text_color: pl_theme::TEXT,
-        caret_color: pl_theme::CURSOR,
-        placeholder_color: pl_theme::TEXT_MUTED,
-        baseline_offset: Some(tree_text_baseline(editor.y) - (editor.y + 4)),
-        left_inset: (text_x - editor.x - 4).max(0),
         right_inset: 4,
+        ..input_style(
+            pl_theme::FONT_NAV,
+            editor.height - 8,
+            4,
+            Some(tree_text_baseline(editor.y) - (editor.y + 4)),
+            None,
+            (text_x - editor.x - 4).max(0),
+        )
     }
 }
 
@@ -421,7 +414,7 @@ fn draw_file_tree(
         let hit_width = (rect.right() - viewport.right()).max(1);
         let hit = RectI::new(viewport.right(), viewport.y, hit_width, viewport.height);
         // The track hugs the right edge of the hit region, near the sidebar's right edge; the hit region occupies only the right padding of the background, without covering row backgrounds or entering the middle column.
-        draw_scrollbar(
+        draw_scrollbar_with_hit(
             frame,
             hit.right() - 2,
             geometry,
@@ -430,8 +423,9 @@ fn draw_file_tree(
                 thumb: pl_theme::TREE_SCROLL_THUMB,
                 thin: true,
             },
+            ids::TREE_SCROLL,
+            hit,
         );
-        frame.hit_rect(ids::TREE_SCROLL, hit);
     }
 }
 

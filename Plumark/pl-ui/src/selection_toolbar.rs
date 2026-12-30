@@ -3,12 +3,12 @@
 //! The toolbar is drawn in logical pixels, with hit regions registered last to ensure it covers text hit regions in the editing area.
 
 use crate::icons::{self, Icon};
-use crate::primitives::{approx_text_width, outlined_panel, text, vline};
+use crate::primitives::{approx_text_width, outlined_panel, text, toolbar_button_style, vline};
 use pl_core::ids;
 use pl_core::{AppState, TextTarget};
-use rr_core::{Color, RectI};
+use rr_core::RectI;
 use rr_frame::Frame;
-use rr_widget::{centered_text_x, draw_button, ink_baseline, ButtonStyle};
+use rr_widget::{centered_text_x, draw_button, ink_baseline};
 
 const BUTTON_SIZE: i32 = 30;
 const BUTTON_GAP: i32 = 3;
@@ -76,16 +76,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, rect: RectI, target: TextTarget
     let buttons = button_rects(rect);
     for (index, button) in buttons.iter().enumerate() {
         let id = ids::SELECTION_TOOL_ITEMS[index];
-        let style = ButtonStyle {
-            radius: 5,
-            fill: Color::TRANSPARENT,
-            hover_fill: pl_theme::ACTIVE,
-            pressed_fill: pl_theme::ACTIVE,
-            text_color: pl_theme::TEXT_SECONDARY,
-            hover_text_color: pl_theme::TEXT,
-            pressed_text_color: pl_theme::TEXT,
-            font_size: pl_theme::FONT_HINT,
-        };
+        let style = toolbar_button_style(pl_theme::FONT_HINT);
         draw_button(
             frame,
             Some(id),

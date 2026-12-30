@@ -34,12 +34,7 @@ impl HitMap {
         self.regions
             .iter()
             .enumerate()
-            .filter(|(_, region)| {
-                x >= region.rect.x
-                    && x < region.rect.right()
-                    && y >= region.rect.y
-                    && y < region.rect.bottom()
-            })
+            .filter(|(_, region)| region.rect.contains((x, y)))
             .max_by_key(|(index, region)| (region.layer, *index))
             .map(|(_, region)| region.id)
     }

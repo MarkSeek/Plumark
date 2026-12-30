@@ -13,17 +13,16 @@ use pl_core::{
 use rr_core::{RectI, WidgetId};
 use rr_frame::Frame;
 use rr_widget::{
-    draw_menu, draw_scrollbar, ellipsize_text, menu_height as widget_menu_height,
-    paint_highlight_spans, paint_hover_background, paint_text_input, place_popup,
-    scrollbar_geometry, HighlightRange, HighlightSpan, MenuItem, PopupPlacement, ScrollbarStyle,
-    TextInputMode, TextInputStyle,
+    draw_menu, draw_scrollbar_for_viewport, ellipsize_text, menu_height as widget_menu_height,
+    paint_highlight_spans, paint_hover_background, paint_text_input, HighlightRange, HighlightSpan,
+    MenuItem, MenuStyle, TextInputMode, TextInputStyle,
 };
 
 use crate::chrome::draw_window_controls;
 use crate::icons::{self, Icon};
 use crate::primitives::{
-    approx_text_width, chat_icon, menu_style, outlined_panel, panel, related_icon, send_icon, text,
-    top_bar_y,
+    approx_text_width, chat_icon, input_style, menu_style, outlined_panel, panel, popup_rect,
+    related_icon, send_icon, text, top_bar_y, STANDARD_SCROLLBAR,
 };
 
 /// Icon sizes and baseline compensation for the top Chat/Related tabs: the visible center of the glyphs is about 5px above the baseline.
@@ -120,23 +119,17 @@ pub fn chat_input_visible_lines(rect: RectI, height: i32) -> i32 {
 /// Shared visual style of the Chat composer, used for both drawing and pointer hit testing.
 pub fn chat_input_style(placeholder: String) -> TextInputStyle {
     TextInputStyle {
-        font_size: pl_theme::FONT_HINT,
-        line_height: CHAT_INPUT_LINE_HEIGHT,
-        padding: 0,
-        radius: 0,
         mode: TextInputMode::Wrapped,
-        secret: false,
-        placeholder: Some(placeholder),
-        fill: None,
-        border: None,
-        text_color: pl_theme::TEXT,
-        selection_color: pl_theme::SELECTION_DIM,
         selection_text_color: pl_theme::SELECTION_TEXT,
-        caret_color: pl_theme::CURSOR,
-        placeholder_color: pl_theme::TEXT_MUTED,
-        baseline_offset: Some(17),
-        left_inset: 0,
         right_inset: 0,
+        ..input_style(
+            pl_theme::FONT_HINT,
+            CHAT_INPUT_LINE_HEIGHT,
+            0,
+            Some(17),
+            Some(placeholder),
+            0,
+        )
     }
 }
 
@@ -154,14 +147,15 @@ pub fn chat_input_resize_rect(rect: RectI, height: i32) -> RectI {
 const CHAT_MODE_MENU_WIDTH: i32 = 112;
 const CHAT_MODE_MENU_ITEM_HEIGHT: i32 = 30;
 
-fn chat_mode_menu_style() -> rr_widget::MenuStyle {
-    let mut style = menu_style(
-        CHAT_MODE_MENU_ITEM_HEIGHT,
-        0,
-        CHAT_MODE_MENU_ITEM_HEIGHT - 9,
-    );
-    style.label_x = 30;
-    style
+fn chat_mode_menu_style() -> MenuStyle {
+    MenuStyle {
+        label_x: 30,
+        ..menu_style(
+            CHAT_MODE_MENU_ITEM_HEIGHT,
+            0,
+            CHAT_MODE_MENU_ITEM_HEIGHT - 9,
+        )
+    }
 }
 
 pub fn chat_mode_menu_height() -> i32 {
@@ -170,11 +164,10 @@ pub fn chat_mode_menu_height() -> i32 {
 
 /// Logical-pixel rectangle of the chat mode selection menu; flips left/up and clamps within the canvas when near the right/bottom edge.
 pub fn chat_mode_menu_rect(state: &AppState, anchor: (i32, i32)) -> RectI {
-    place_popup(
-        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
+    popup_rect(
+        state,
         anchor,
         (CHAT_MODE_MENU_WIDTH, chat_mode_menu_height()),
-        PopupPlacement::FlipXY,
     )
 }
 
@@ -747,21 +740,13 @@ fn draw_chat_content(
 
         let max_scroll = state.max_chat_scroll();
         if max_scroll > 0 {
-            let geometry = scrollbar_geometry(
-                list_top,
-                list_rect.height,
+            draw_scrollbar_for_viewport(
+                frame,
+                RectI::new(list_rect.x, list_top, list_rect.width, list_rect.height),
                 list_top + list_rect.height + max_scroll,
                 state.chat_scroll_y,
-            );
-            draw_scrollbar(
-                frame,
                 chat_scrollbar_rect(rect, input_height).right() - 8,
-                geometry,
-                &ScrollbarStyle {
-                    track: pl_theme::SCROLL_TRACK,
-                    thumb: pl_theme::SCROLL_THUMB,
-                    thin: false,
-                },
+                &STANDARD_SCROLLBAR,
             );
         }
     }

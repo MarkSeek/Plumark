@@ -24,6 +24,7 @@ use std::{
 
 use journals::{JournalDate, JournalState};
 use ropey::Rope;
+use rr_core::scrollbar_drag_scroll_y;
 use vault::{FileNode, TreeRow};
 
 pub(crate) use rr_core::text::{
@@ -3284,10 +3285,13 @@ impl AppState {
         let Some(drag) = self.scroll_drag else {
             return;
         };
-        let max_scroll = max_scroll.max(0);
-        let start = drag.start_scroll.clamp(0, max_scroll);
-        let delta = (design_y - drag.start_y) * max_scroll / drag.travel;
-        let scroll = (start + delta).clamp(0, max_scroll);
+        let scroll = scrollbar_drag_scroll_y(
+            drag.start_scroll,
+            drag.start_y,
+            design_y,
+            drag.travel,
+            max_scroll,
+        );
         match drag.target {
             ScrollTarget::Doc => self.active_editor.doc_scroll_y = scroll,
             ScrollTarget::Wysiwyg => self.active_editor.wysiwyg_scroll_y = scroll,

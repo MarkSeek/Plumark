@@ -5,7 +5,10 @@ use crate::primitives::{scrollbar, thin_scrollbar};
 use rr_core::{Color, RectI, WidgetId};
 use rr_frame::Frame;
 
-pub use rr_core::scroll::{ensure_visible, scrollbar_geometry, ScrollbarGeometry};
+pub use rr_core::scroll::{
+    ensure_visible, scrollbar_click_scroll_y, scrollbar_drag_scroll_y, scrollbar_geometry,
+    ScrollbarGeometry,
+};
 
 /// Visual style of a vertical scrollbar.
 #[derive(Debug, Clone, Copy)]
@@ -92,6 +95,20 @@ pub fn scrollbar_hit(frame: &mut Frame, id: WidgetId, rect: RectI) {
     frame.hit_rect(id, rect);
 }
 
+/// Draw a scrollbar and register its hit region in one call, keeping the scrollbar above the
+/// content rows it overlaps.
+pub fn draw_scrollbar_with_hit(
+    frame: &mut Frame,
+    x: i32,
+    geometry: ScrollbarGeometry,
+    style: &ScrollbarStyle,
+    hit_id: WidgetId,
+    hit_rect: RectI,
+) {
+    draw_scrollbar(frame, x, geometry, style);
+    scrollbar_hit(frame, hit_id, hit_rect);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +140,27 @@ mod tests {
         assert_eq!(geometry.max_scroll, 200);
         assert_eq!(frame.commands.len(), 2);
         assert!(frame.hits.regions().is_empty());
+    }
+
+    #[test]
+    fn draw_scrollbar_with_hit_registers_scrollbar_region() {
+        let mut frame = Frame::new();
+        frame.begin();
+        let geometry = scrollbar_geometry(0, 100, 300, 0);
+        draw_scrollbar_with_hit(
+            &mut frame,
+            96,
+            geometry,
+            &ScrollbarStyle {
+                track: Color::WHITE,
+                thumb: Color::BLACK,
+                thin: false,
+            },
+            WidgetId::new(9),
+            RectI::new(90, 0, 12, 100),
+        );
+        assert_eq!(frame.commands.len(), 2);
+        assert_eq!(frame.hits.regions().len(), 1);
+        assert_eq!(frame.hits.regions()[0].id, WidgetId::new(9));
     }
 }

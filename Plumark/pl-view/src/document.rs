@@ -3,10 +3,11 @@
 use pl_core::{ids, scrollbar_geometry, AppState};
 use pl_markdown::MarkdownCache;
 use pl_ui::icons::{self, Icon};
+use pl_ui::primitives::STANDARD_SCROLLBAR;
 use rr_core::RectI;
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
-use rr_widget::{draw_scrollbar, ScrollbarStyle};
+use rr_widget::draw_scrollbar;
 
 use crate::wysiwyg::{self, LayoutCache};
 
@@ -306,16 +307,7 @@ pub fn draw_document(
     if geometry.max_scroll <= 0 {
         return;
     }
-    draw_scrollbar(
-        frame,
-        rect.right() - 6,
-        geometry,
-        &ScrollbarStyle {
-            track: pl_theme::SCROLL_TRACK,
-            thumb: pl_theme::SCROLL_THUMB,
-            thin: false,
-        },
-    );
+    draw_scrollbar(frame, rect.right() - 6, geometry, &STANDARD_SCROLLBAR);
 }
 
 /// Query the rendered height of the current document, used as the scroll-wheel limit.

@@ -395,7 +395,7 @@ fn resize_handles(state: &AppState) -> Vec<(rr_core::WidgetId, RectI)> {
 pub fn selection_toolbar_rect(state: &AppState) -> Option<RectI> {
     let toolbar = state.selection_toolbar()?;
     Some(place_popup(
-        canvas(state),
+        pl_ui::primitives::canvas_rect(state),
         toolbar.anchor,
         (
             pl_ui::selection_toolbar::TOOLBAR_WIDTH,
@@ -412,7 +412,7 @@ pub fn selection_toolbar_rect(state: &AppState) -> Option<RectI> {
 pub fn link_toolbar_rect(state: &AppState) -> Option<RectI> {
     let toolbar = state.link_toolbar()?;
     Some(place_popup(
-        canvas(state),
+        pl_ui::primitives::canvas_rect(state),
         toolbar.anchor,
         (pl_ui::link_toolbar_width(), pl_ui::LINK_TOOLBAR_HEIGHT),
         PopupPlacement::AboveOrBelow {
@@ -425,19 +425,14 @@ pub fn link_toolbar_rect(state: &AppState) -> Option<RectI> {
 /// Logical-pixel rectangle of the context menu; flip left/up near the right/bottom edge and clamp inside the canvas.
 pub fn context_menu_rect(state: &AppState) -> Option<RectI> {
     let anchor = state.context_menu()?.anchor;
-    Some(place_popup(
-        canvas(state),
+    Some(pl_ui::primitives::popup_rect(
+        state,
         anchor,
         (
             pl_ui::context_menu::MENU_WIDTH,
             pl_ui::context_menu::menu_height(),
         ),
-        PopupPlacement::FlipXY,
     ))
-}
-
-fn canvas(state: &AppState) -> RectI {
-    RectI::new(0, 0, state.canvas_width(), state.canvas_height())
 }
 
 /// Logical-pixel rectangle of the slash-command menu, placed below the caret and flipped
@@ -479,14 +474,13 @@ pub fn wysiwyg_caret_anchor(
 /// Logical-pixel rectangle of the block-handle menu; flip near the right/bottom edge and clamp inside the canvas.
 pub fn block_menu_rect(state: &AppState) -> Option<RectI> {
     let menu = state.block_menu()?;
-    Some(place_popup(
-        canvas(state),
+    Some(pl_ui::primitives::popup_rect(
+        state,
         menu.anchor,
         (
             pl_ui::block_handle::MENU_WIDTH,
             pl_ui::block_handle::menu_height(),
         ),
-        PopupPlacement::FlipXY,
     ))
 }
 
@@ -498,7 +492,7 @@ pub fn block_convert_menu_rect(state: &AppState) -> Option<RectI> {
     }
     let main = block_menu_rect(state)?;
     Some(place_popup(
-        canvas(state),
+        pl_ui::primitives::canvas_rect(state),
         (main.right(), main.y),
         (
             pl_ui::block_handle::CONVERT_MENU_WIDTH,
@@ -577,11 +571,7 @@ pub fn chat_panel_rect(state: &AppState) -> RectI {
 
 /// Whether a logical-pixel coordinate falls inside the right-hand Chat panel.
 pub fn is_chat_design_point(state: &AppState, point: (i32, i32)) -> bool {
-    !state.chat_collapsed && rect_contains(panel_rects(state).1, point)
-}
-
-fn rect_contains(rect: RectI, point: (i32, i32)) -> bool {
-    point.0 >= rect.x && point.0 < rect.right() && point.1 >= rect.y && point.1 < rect.bottom()
+    !state.chat_collapsed && panel_rects(state).1.contains(point)
 }
 
 /// Visible area of the file tree below the MEMORY heading in the sidebar.
@@ -596,7 +586,7 @@ pub fn sidebar_tree_max_scroll(state: &AppState) -> i32 {
 
 /// Whether a logical-pixel coordinate falls on the sidebar file tree, used to route wheel events.
 pub fn is_sidebar_tree_design_point(state: &AppState, point: (i32, i32)) -> bool {
-    !state.sidebar_collapsed && rect_contains(sidebar_tree_rect(state), point)
+    !state.sidebar_collapsed && sidebar_tree_rect(state).contains(point)
 }
 
 /// Rectangle of the tab bar at the top of the center column, reused when translating drag-drop positions.
@@ -670,22 +660,22 @@ pub fn editor_text_rect(pane: RectI) -> RectI {
 
 /// Whether a logical-pixel coordinate falls inside the WYSIWYG editing area.
 pub fn is_wysiwyg_design_point(state: &AppState, point: (i32, i32)) -> bool {
-    rect_contains(panes(state).1, point)
+    panes(state).1.contains(point)
 }
 
 /// Whether a logical-pixel coordinate falls inside the source editing area.
 pub fn is_source_design_point(state: &AppState, point: (i32, i32)) -> bool {
-    rect_contains(panes(state).0, point)
+    panes(state).0.contains(point)
 }
 
 /// Whether a logical-pixel coordinate falls inside the Journals virtual page content area.
 pub fn is_journals_design_point(state: &AppState, point: (i32, i32)) -> bool {
-    state.is_journals_active() && rect_contains(content_rect(state), point)
+    state.is_journals_active() && content_rect(state).contains(point)
 }
 
 /// Whether a logical-pixel coordinate falls inside the Calendar virtual page content area.
 pub fn is_calendar_design_point(state: &AppState, point: (i32, i32)) -> bool {
-    state.is_calendar_active() && rect_contains(content_rect(state), point)
+    state.is_calendar_active() && content_rect(state).contains(point)
 }
 
 /// Estimate the line and column position in the source editor from a logical-pixel coordinate.
@@ -696,7 +686,7 @@ pub fn editor_position_to_cursor(
     point: (i32, i32),
 ) -> Option<(usize, usize)> {
     let (source, _) = panes(state);
-    if !rect_contains(source, point) {
+    if !source.contains(point) {
         return None;
     }
     if point.1 < source.y || point.1 >= source.bottom() - 2 {
@@ -755,7 +745,7 @@ pub fn wysiwyg_hit_offset(
     point: (i32, i32),
 ) -> Option<usize> {
     let (_, pane) = panes(state);
-    if !rect_contains(pane, point) {
+    if !pane.contains(point) {
         return None;
     }
     let source = state.source_text();
@@ -1274,7 +1264,7 @@ pub fn wysiwyg_drop_line(
     point: (i32, i32),
 ) -> Option<usize> {
     let (_, pane) = panes(state);
-    if !rect_contains(pane, point) {
+    if !pane.contains(point) {
         return None;
     }
     let source_text = state.source_text();

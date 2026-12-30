@@ -8,12 +8,11 @@ use rr_core::RectI;
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
 use rr_widget::{
-    draw_dialog_shell, draw_scrollbar, ensure_visible, hit_text_input_or_measure,
-    outlined_text_input, DialogStyle, OutlinedInputStyle, ScrollbarStyle, TextInputMode,
+    draw_dialog_shell, draw_scrollbar, ensure_visible, outlined_text_input, OutlinedInputStyle,
     TextInputStyle,
 };
 
-use crate::primitives::text;
+use crate::primitives::{canvas_rect, dialog_style, draw_close_button, input_style, text};
 
 /// Dialog dimensions and grid cell size.
 const DIALOG_WIDTH: i32 = 460;
@@ -30,9 +29,7 @@ const SCROLL_TRACK_WIDTH: i32 = 12;
 pub fn dialog_rect(state: &AppState) -> RectI {
     let width = DIALOG_WIDTH.min(state.canvas_width() - 32).max(260);
     let height = DIALOG_HEIGHT.min(state.canvas_height() - 32).max(240);
-    let x = ((state.canvas_width() - width) / 2).max(0);
-    let y = ((state.canvas_height() - height) / 4).max(0);
-    RectI::new(x, y, width, height)
+    rr_widget::place_dialog(canvas_rect(state), (width, height), 4)
 }
 
 /// Query input rectangle.
@@ -111,35 +108,19 @@ pub fn reveal_selected(state: &mut AppState) {
 /// Visual style of the emoji search box.
 fn search_style() -> TextInputStyle {
     TextInputStyle {
-        font_size: pl_theme::FONT_BODY,
-        line_height: 20,
-        padding: 9,
-        radius: 0,
-        mode: TextInputMode::SingleLine,
-        secret: false,
-        placeholder: None,
-        fill: None,
-        border: None,
-        text_color: pl_theme::TEXT,
-        selection_color: pl_theme::SELECTION_DIM,
-        selection_text_color: pl_theme::TEXT,
         caret_color: pl_theme::ACCENT,
-        placeholder_color: pl_theme::TEXT_MUTED,
-        baseline_offset: Some(16),
-        left_inset: 1,
-        right_inset: 6,
+        ..input_style(pl_theme::FONT_BODY, 20, 9, Some(16), None, 1)
     }
 }
 
-/// Byte offset in the emoji search box for a click in design coordinates.
-pub fn cursor_at(state: &AppState, point: (i32, i32), measurer: &mut dyn TextMeasurer) -> usize {
-    let input = search_input_rect(dialog_rect(state));
-    hit_text_input_or_measure(
+/// Shared text-input binding of the emoji search box, used by drawing and hit testing.
+pub(crate) fn input_binding(
+    state: &AppState,
+) -> (&rr_core::text::TextInput, TextInputStyle, RectI) {
+    (
         &state.emoji_picker.input,
-        &search_style(),
-        input,
-        point,
-        measurer,
+        search_style(),
+        search_input_rect(dialog_rect(state)),
     )
 }
 
@@ -153,17 +134,9 @@ pub fn draw(
     let dialog = dialog_rect(state);
     draw_dialog_shell(
         frame,
-        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
+        canvas_rect(state),
         dialog,
-        &DialogStyle {
-            scrim: pl_theme::SCRIM,
-            shadow: rr_core::Color::rgba(0, 0, 0, 110),
-            shadow_offset: (3, 4),
-            radius: 10,
-            fill: pl_theme::ELEVATED,
-            border: pl_theme::BORDER,
-            shell_hit: Some(ids::EMOJI_DIALOG),
-        },
+        &dialog_style(Some(ids::EMOJI_DIALOG)),
     );
 
     text(
@@ -174,17 +147,12 @@ pub fn draw(
         pl_theme::FONT_SUBTITLE,
         pl_theme::TEXT,
     );
-    let close = close_rect(dialog);
-    frame.round_rect(close, 5, pl_theme::HOVER);
-    text(
+    draw_close_button(
         frame,
-        close.x + 8,
-        close.y + 18,
-        "×",
+        close_rect(dialog),
+        ids::EMOJI_CLOSE,
         pl_theme::FONT_BODY,
-        pl_theme::TEXT_SECONDARY,
     );
-    frame.hit_rect(ids::EMOJI_CLOSE, close);
 
     let input = search_input_rect(dialog);
     outlined_text_input(
@@ -233,7 +201,7 @@ pub fn draw(
             frame,
             grid.right() - 5,
             geometry,
-            &ScrollbarStyle {
+            &rr_widget::ScrollbarStyle {
                 track: pl_theme::BORDER,
                 thumb: pl_theme::TEXT_FAINT,
                 thin: false,

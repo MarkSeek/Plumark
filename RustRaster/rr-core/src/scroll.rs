@@ -67,6 +67,39 @@ pub fn scrollbar_geometry(
     }
 }
 
+/// Scroll offset for a pointer press on the scrollbar at `pointer_y`.
+///
+/// Returns `None` when the pointer lands on the thumb, indicating that a thumb drag should start.
+pub fn scrollbar_click_scroll_y(geometry: ScrollbarGeometry, pointer_y: i32) -> Option<i32> {
+    if pointer_y >= geometry.thumb_y && pointer_y < geometry.thumb_y + geometry.thumb_height {
+        return None;
+    }
+    let travel = geometry.travel();
+    let scroll_y = if travel > 0 {
+        ((pointer_y - geometry.track_top - geometry.thumb_height / 2) as f32
+            * geometry.max_scroll as f32
+            / travel as f32)
+            .round() as i32
+    } else {
+        0
+    };
+    Some(scroll_y.clamp(0, geometry.max_scroll))
+}
+
+/// Scroll offset while dragging the thumb from `(start_y, start_scroll)` to `pointer_y`.
+pub fn scrollbar_drag_scroll_y(
+    start_scroll: i32,
+    start_y: i32,
+    pointer_y: i32,
+    travel: i32,
+    max_scroll: i32,
+) -> i32 {
+    let max_scroll = max_scroll.max(0);
+    let start = start_scroll.clamp(0, max_scroll);
+    let delta = (pointer_y - start_y) * max_scroll / travel.max(1);
+    (start + delta).clamp(0, max_scroll)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +129,25 @@ mod tests {
         assert_eq!(tiny.track_top, 3);
         assert_eq!(tiny.track_height, 0);
         assert_eq!(tiny.thumb_y, 3);
+    }
+
+    #[test]
+    fn scrollbar_click_and_drag_share_geometry() {
+        let geometry = scrollbar_geometry(20, 100, 300, 0);
+        assert_eq!(
+            scrollbar_click_scroll_y(geometry, geometry.thumb_y + 2),
+            None
+        );
+        assert!(
+            scrollbar_click_scroll_y(geometry, geometry.thumb_y + geometry.thumb_height + 1)
+                .is_some_and(|scroll| scroll > 0 && scroll < geometry.max_scroll)
+        );
+        assert_eq!(
+            scrollbar_click_scroll_y(geometry, geometry.track_top + geometry.track_height - 1),
+            Some(geometry.max_scroll)
+        );
+        assert_eq!(scrollbar_drag_scroll_y(50, 10, 9999, 20, 100), 100);
+        assert_eq!(scrollbar_drag_scroll_y(50, 10, 0, 20, 100), 0);
     }
 
     #[test]

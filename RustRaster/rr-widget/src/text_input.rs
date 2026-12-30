@@ -98,9 +98,7 @@ impl TextInputStyle {
     /// band keeps the text vertically centered in its highlight regardless of `baseline_offset`.
     pub fn text_band(&self, line_top: i32) -> (i32, i32) {
         let baseline = line_top + self.line_baseline_offset();
-        let height = (self.font_size * 1.25).round().max(1.0) as i32;
-        let center = baseline - (self.font_size * 0.35).round() as i32;
-        (center - height / 2, height)
+        crate::primitives::text_band_for_baseline(self.font_size, baseline)
     }
 }
 
@@ -201,9 +199,7 @@ pub fn caret_with_ime(
 }
 
 /// Draw a caret line without setting the IME anchor.
-pub fn caret(frame: &mut Frame, x: i32, top: i32, bottom: i32, color: Color) {
-    frame.line(x, top, x, bottom, 1, color);
-}
+pub use crate::primitives::caret;
 
 /// Compute the displayed text, real glyph advances, wrap/truncation, selection coordinates, and caret.
 pub fn layout_text_input(

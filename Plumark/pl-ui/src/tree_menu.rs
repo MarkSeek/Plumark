@@ -1,12 +1,10 @@
 //! File tree context menu: drawing and hit regions for New File, Rename, and Delete items.
 
-use crate::primitives::menu_style;
+use crate::primitives::{menu_style, popup_rect};
 use pl_core::{ids, AppState};
 use rr_core::RectI;
 use rr_frame::Frame;
-use rr_widget::{
-    draw_menu, menu_height as widget_menu_height, place_popup, MenuItem, PopupPlacement,
-};
+use rr_widget::{draw_menu, menu_height as widget_menu_height, MenuItem, MenuStyle};
 
 /// Menu item order matches `pl_core::ids::TREE_MENU_ITEMS`.
 pub const LABELS: [&str; 4] = ["New File", "New Folder", "Rename", "Delete"];
@@ -21,24 +19,20 @@ pub fn menu_height() -> i32 {
     widget_menu_height(&style(), LABELS.len(), 1)
 }
 
-fn style() -> rr_widget::MenuStyle {
-    let mut style = menu_style(
-        ITEM_HEIGHT,
-        SEPARATOR_HEIGHT,
-        ITEM_HEIGHT / 2 + MENU_TEXT_BASELINE_OFFSET,
-    );
-    style.label_x = 10;
-    style
+fn style() -> MenuStyle {
+    MenuStyle {
+        label_x: 10,
+        ..menu_style(
+            ITEM_HEIGHT,
+            SEPARATOR_HEIGHT,
+            ITEM_HEIGHT / 2 + MENU_TEXT_BASELINE_OFFSET,
+        )
+    }
 }
 
 /// Flip the menu left/up and clamp it within the canvas when it overflows the canvas edges.
 pub fn menu_rect(state: &AppState, anchor: (i32, i32)) -> RectI {
-    place_popup(
-        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
-        anchor,
-        (MENU_WIDTH, menu_height()),
-        PopupPlacement::FlipXY,
-    )
+    popup_rect(state, anchor, (MENU_WIDTH, menu_height()))
 }
 
 /// The root directory cannot be renamed or deleted.

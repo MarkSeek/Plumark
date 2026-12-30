@@ -8,13 +8,15 @@ use rr_core::WidgetId;
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
 use rr_widget::{
-    draw_button as widget_button, draw_dialog_shell, hit_text_input_or_measure,
-    outlined_text_input, ButtonStyle, DialogStyle, OutlinedInputStyle, TextInputMode,
-    TextInputStyle,
+    draw_button as widget_button, draw_dialog_shell, outlined_text_input, ButtonStyle,
+    OutlinedInputStyle, TextInputStyle,
 };
 
 use crate::icons::{self, Icon};
-use crate::primitives::{approx_text_width, outlined_panel, text, vline};
+use crate::primitives::{
+    approx_text_width, canvas_rect, dialog_style, input_style, outlined_panel, text,
+    toolbar_button_style, vline,
+};
 
 const DIALOG_WIDTH: i32 = 420;
 const DIALOG_HEIGHT: i32 = 208;
@@ -65,12 +67,7 @@ pub fn button_rects(rect: RectI) -> [RectI; ICONS.len()] {
 pub fn dialog_rect(state: &AppState) -> RectI {
     let width = DIALOG_WIDTH.min((state.canvas_width() - 24).max(0));
     let height = DIALOG_HEIGHT.min((state.canvas_height() - 24).max(0));
-    RectI::new(
-        (state.canvas_width() - width) / 2,
-        (state.canvas_height() - height) / 3,
-        width,
-        height,
-    )
+    rr_widget::place_dialog(canvas_rect(state), (width, height), 3)
 }
 
 pub fn label_input_rect(dialog: RectI) -> RectI {
@@ -118,16 +115,7 @@ pub fn draw_link_toolbar(frame: &mut Frame, state: &AppState, rect: RectI) {
     );
     for (index, button) in buttons.into_iter().enumerate() {
         let id = ids::LINK_TOOLBAR_ITEMS[index];
-        let style = ButtonStyle {
-            radius: 5,
-            fill: rr_core::Color::TRANSPARENT,
-            hover_fill: pl_theme::ACTIVE,
-            pressed_fill: pl_theme::ACTIVE,
-            text_color: pl_theme::TEXT_SECONDARY,
-            hover_text_color: pl_theme::TEXT,
-            pressed_text_color: pl_theme::TEXT,
-            font_size: FONT,
-        };
+        let style = toolbar_button_style(FONT);
         widget_button(
             frame,
             Some(id),
@@ -144,47 +132,21 @@ pub fn draw_link_toolbar(frame: &mut Frame, state: &AppState, rect: RectI) {
 
 /// Visual style of a link dialog input field.
 fn field_style(rect: RectI) -> TextInputStyle {
-    TextInputStyle {
-        font_size: FONT,
-        line_height: rect.height - 16,
-        padding: 8,
-        radius: 0,
-        mode: TextInputMode::SingleLine,
-        secret: false,
-        placeholder: None,
-        fill: None,
-        border: None,
-        text_color: pl_theme::TEXT,
-        selection_color: pl_theme::SELECTION_DIM,
-        selection_text_color: pl_theme::TEXT,
-        caret_color: pl_theme::CURSOR,
-        placeholder_color: pl_theme::TEXT_MUTED,
-        baseline_offset: Some(15),
-        left_inset: 2,
-        right_inset: 6,
-    }
+    input_style(FONT, rect.height - 16, 8, Some(15), None, 2)
 }
 
-/// Byte offset in a link dialog field for a click in design coordinates.
-pub fn field_cursor_at(
+/// Shared text-input binding of a link dialog field, used by drawing and hit testing.
+pub(crate) fn field_binding(
     state: &AppState,
     field: LinkEditField,
-    point: (i32, i32),
-    measurer: &mut dyn TextMeasurer,
-) -> usize {
-    let Some(edit) = state.link_edit() else {
-        return 0;
-    };
+) -> Option<(&rr_core::text::TextInput, TextInputStyle, RectI)> {
+    let edit = state.link_edit()?;
     let dialog = dialog_rect(state);
-    let input = match field {
-        LinkEditField::Label => &edit.label,
-        LinkEditField::Destination => &edit.destination,
+    let (input, rect) = match field {
+        LinkEditField::Label => (&edit.label, label_input_rect(dialog)),
+        LinkEditField::Destination => (&edit.destination, destination_input_rect(dialog)),
     };
-    let rect = match field {
-        LinkEditField::Label => label_input_rect(dialog),
-        LinkEditField::Destination => destination_input_rect(dialog),
-    };
-    hit_text_input_or_measure(input, &field_style(rect), rect, point, measurer)
+    Some((input, field_style(rect), rect))
 }
 
 /// Draw the edit link dialog; the caller should ensure it sits above other overlays.
@@ -200,17 +162,9 @@ pub fn draw_link_dialog(
     let dialog = dialog_rect(state);
     draw_dialog_shell(
         frame,
-        RectI::new(0, 0, state.canvas_width(), state.canvas_height()),
+        canvas_rect(state),
         dialog,
-        &DialogStyle {
-            scrim: pl_theme::SCRIM,
-            shadow: pl_theme::SCRIM,
-            shadow_offset: (3, 4),
-            radius: 10,
-            fill: pl_theme::ELEVATED,
-            border: pl_theme::BORDER,
-            shell_hit: Some(ids::LINK_DIALOG),
-        },
+        &dialog_style(Some(ids::LINK_DIALOG)),
     );
 
     text(
