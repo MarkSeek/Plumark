@@ -489,6 +489,9 @@ where
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Redraw => {
+                // Background workers only post a wake-up; drain completed tasks into app
+                // state before the resulting RedrawRequested draws the next frame.
+                self.runner.app.tick(Instant::now());
                 if let Some(window) = &self.runner.window {
                     window.request_redraw();
                 }

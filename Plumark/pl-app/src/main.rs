@@ -6687,6 +6687,40 @@ mod tests {
     }
 
     #[test]
+    fn redraw_wakeup_drains_streamed_search_results() {
+        let mut app = test_app();
+        app.search_generation = 1;
+        app.begin_search_results(1);
+        app.search_worker_running = true;
+        app.search_tx
+            .send(SearchOutcome {
+                generation: 1,
+                results: vec![pl_core::SearchResult {
+                    hit: pl_core::SearchHit {
+                        doc_id: None,
+                        kind: pl_core::SearchHitKind::Filename,
+                        byte_start: 0,
+                        byte_end: 4,
+                        line: 0,
+                        col: 0,
+                    },
+                    title: "wakeup.md".to_owned(),
+                    path: PathBuf::from("wakeup.md"),
+                    snippet: pl_core::SearchSnippet::default(),
+                }],
+                file_tree: None,
+                done: true,
+            })
+            .unwrap();
+
+        // rr-shell's UserEvent::Redraw handler calls tick() before requesting a draw.
+        assert!(app.tick(Instant::now()));
+        assert_eq!(app.state.search.hits.len(), 1);
+        assert_eq!(app.state.search.hits[0].title, "wakeup.md");
+        assert!(!app.state.search.searching);
+    }
+
+    #[test]
     fn background_search_discovers_new_files_without_loading_vault() {
         let (mut app, root) = temp_vault_app();
         let docs_before = app.state.docs.len();
