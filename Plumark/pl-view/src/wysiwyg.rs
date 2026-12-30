@@ -2715,6 +2715,9 @@ pub fn draw(
 #[derive(Debug, Clone, Copy)]
 struct LineHitBounds {
     baseline: i32,
+    min_baseline: i32,
+    max_baseline: i32,
+    font_size: f32,
     top: i32,
     bottom: i32,
     left: i32,
@@ -2726,6 +2729,8 @@ struct LineHitBounds {
 }
 
 /// Merge spans of the same visual line, providing clamping bounds for clicks beyond the end or start of a line.
+/// Inline `<sub>`/`<sup>` shift the baseline by up to ~0.3 × font size; grouping spans within
+/// 0.6 × the line's font size keeps them on one visual line, while adjacent lines are farther apart.
 /// Zero-width caret anchors share their line's bounds or form a hittable line of their own for blank lines.
 fn line_hit_bounds(layout: &DocLayout) -> Vec<LineHitBounds> {
     let mut lines: Vec<LineHitBounds> = Vec::new();
@@ -2736,12 +2741,17 @@ fn line_hit_bounds(layout: &DocLayout) -> Vec<LineHitBounds> {
             .last()
             .map(|character| span.x + (character.x + character.width).round() as i32)
             .unwrap_or(span.x);
-        let line = if let Some(line) = lines.iter_mut().find(|line| line.baseline == span.baseline)
-        {
+        let line = if let Some(line) = lines.iter_mut().rev().find(|line| {
+            let tolerance = (line.font_size.max(span.font_size) * 0.6).round().max(4.0) as i32;
+            (span.baseline - line.baseline).abs() <= tolerance
+        }) {
             line
         } else {
             lines.push(LineHitBounds {
                 baseline: span.baseline,
+                min_baseline: span.baseline,
+                max_baseline: span.baseline,
+                font_size: span.font_size,
                 top: i32::MAX,
                 bottom: i32::MIN,
                 left: i32::MAX,
@@ -2752,6 +2762,9 @@ fn line_hit_bounds(layout: &DocLayout) -> Vec<LineHitBounds> {
             });
             lines.last_mut().expect("line pushed")
         };
+        line.font_size = line.font_size.max(span.font_size);
+        line.min_baseline = line.min_baseline.min(span.baseline);
+        line.max_baseline = line.max_baseline.max(span.baseline);
         line.top = line.top.min(span.baseline + bounds.top - 1);
         line.bottom = line.bottom.max(span.baseline + bounds.bottom + 1);
         if span.width > 0.0 && !span.text.is_empty() {
@@ -2820,7 +2833,11 @@ fn line_offset_at_x(
         return Some(line.end.min(source.len()));
     }
     for span in &layout.spans {
-        if span.baseline != line.baseline || span.width <= 0.0 || span.text.is_empty() {
+        if span.baseline < line.min_baseline
+            || span.baseline > line.max_baseline
+            || span.width <= 0.0
+            || span.text.is_empty()
+        {
             continue;
         }
         for character in &span.chars {
@@ -5242,6 +5259,34 @@ mod tests {
                 Some(content_start),
                 "clicking an empty heading should land after its marker for {source:?}"
             );
+        }
+    }
+
+    #[test]
+    fn sub_and_sup_spans_stay_clickable_with_their_visual_line() {
+        let source = "H<sub>2</sub>O E = mc<sup>2</sup>";
+        let laid = laid(source);
+        for span in &laid.spans {
+            if span.hidden || span.width <= 0.0 || span.text.is_empty() {
+                continue;
+            }
+            for character in &span.chars {
+                if character.width <= 0.0 || character.source.start == character.source.end {
+                    continue;
+                }
+                let x = span.x + (character.x + character.width / 2.0).round() as i32;
+                for dy in [-8, -4, 0, 2, 4] {
+                    let y = span.baseline + dy;
+                    let offset =
+                        hit_to_offset(&laid, source, (x, y)).expect("offset within a visual line");
+                    assert!(
+                        offset >= character.source.start && offset <= character.source.end,
+                        "clicking {:?} in {source:?} at ({x},{y}) landed at {offset}, expected {:?}",
+                        span.text,
+                        character.source
+                    );
+                }
+            }
         }
     }
 
