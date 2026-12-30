@@ -96,6 +96,17 @@ impl CaretBounds {
         Self { top, bottom }
     }
 
+    /// Vertical band shared by the caret and the text background (selection and search highlights):
+    /// the glyph ink bounds padded symmetrically by `SELECTION_PADDING_Y`.
+    fn text_band(font_size: f32) -> Self {
+        let ink = Self::new(font_size);
+        let pad = pl_theme::SELECTION_PADDING_Y;
+        Self {
+            top: ink.top - pad,
+            bottom: ink.bottom + pad,
+        }
+    }
+
     fn height(self) -> i32 {
         self.bottom - self.top
     }
@@ -2303,7 +2314,7 @@ fn highlight_ranges(
         if baseline < visible_top || baseline > visible_bottom {
             continue;
         }
-        let bounds = CaretBounds::new(span.font_size);
+        let bounds = CaretBounds::text_band(span.font_size);
         if span.width <= 0.0 {
             // A blank line is a zero-width anchor: when the range covers that offset, draw a space-wide background so the selection is visible.
             let width = (span.font_size * 0.5).round().max(4.0) as i32;
@@ -2323,9 +2334,9 @@ fn highlight_ranges(
                 frame.rect(
                     RectI::new(
                         span.x + character.x.round() as i32,
-                        baseline + bounds.top - pl_theme::SELECTION_PADDING_Y,
+                        baseline + bounds.top,
                         width,
-                        bounds.height() + pl_theme::SELECTION_PADDING_Y * 2,
+                        bounds.height(),
                     ),
                     color,
                 );
@@ -2348,10 +2359,7 @@ fn highlight_ranges(
                 end: character.source.end,
             })
             .collect();
-        let band = (
-            baseline + bounds.top - pl_theme::SELECTION_PADDING_Y,
-            bounds.height() + pl_theme::SELECTION_PADDING_Y * 2,
-        );
+        let band = (baseline + bounds.top, bounds.height());
         if let Some((_, group)) = bands
             .iter_mut()
             .find(|((y, height), _)| (*y, *height) == band)
@@ -2560,10 +2568,14 @@ pub fn draw(
         if span.text.is_empty() || baseline < visible_top || baseline > visible_bottom {
             continue;
         }
-        let top = baseline - (span.font_size * 0.86).round() as i32;
-        let height = (span.font_size * 1.12).round().max(1.0) as i32;
+        let bounds = CaretBounds::text_band(span.font_size);
         frame.rect(
-            RectI::new(span.x, top, span.width.round().max(1.0) as i32, height),
+            RectI::new(
+                span.x,
+                baseline + bounds.top,
+                span.width.round().max(1.0) as i32,
+                bounds.height(),
+            ),
             Color::new(background.r, background.g, background.b, background.a),
         );
     }
@@ -2686,7 +2698,7 @@ pub fn draw(
                     None,
                 );
             }
-            let bounds = CaretBounds::new(point.font_size);
+            let bounds = CaretBounds::text_band(point.font_size);
             let caret_top = baseline + bounds.top;
             caret_with_ime(
                 frame,
@@ -3175,11 +3187,9 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let bounds = CaretBounds::new(anchor.font_size);
+        let bounds = CaretBounds::text_band(anchor.font_size);
         assert!(selection_rects.iter().any(|rect| {
-            rect.x == anchor.x
-                && rect.width >= 4
-                && rect.y == anchor.baseline + bounds.top - pl_theme::SELECTION_PADDING_Y
+            rect.x == anchor.x && rect.width >= 4 && rect.y == anchor.baseline + bounds.top
         }));
     }
 
@@ -3205,8 +3215,7 @@ mod tests {
             .iter()
             .find(|span| !span.hidden && !span.text.is_empty())
             .expect("text span");
-        let band_y =
-            first.baseline + CaretBounds::new(first.font_size).top - pl_theme::SELECTION_PADDING_Y;
+        let band_y = first.baseline + CaretBounds::text_band(first.font_size).top;
         let rects: Vec<_> = frame
             .commands
             .iter()
@@ -3267,11 +3276,9 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let bounds = CaretBounds::new(anchor.font_size);
+        let bounds = CaretBounds::text_band(anchor.font_size);
         assert!(selection_rects.iter().any(|rect| {
-            rect.x == anchor.x
-                && rect.width >= 4
-                && rect.y == anchor.baseline + bounds.top - pl_theme::SELECTION_PADDING_Y
+            rect.x == anchor.x && rect.width >= 4 && rect.y == anchor.baseline + bounds.top
         }));
     }
 
@@ -3748,6 +3755,100 @@ mod tests {
         assert!(heading.height() > body.height());
         assert!(heading.top < body.top);
         assert!(heading.bottom > body.bottom);
+    }
+
+    #[test]
+    fn caret_height_matches_selection_background() {
+        for (source, offset, selection, font_size) in [
+            ("Body text\n", 2, (0, 4), pl_theme::body_font_size()),
+            ("# Heading\n", 2, (2, 9), HEADING_1_FONT_SIZE),
+        ] {
+            let doc = pl_markdown::parse(source);
+            let mut measurer = rr_text::ApproxMeasurer;
+            let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+            let mut frame = Frame::new();
+            draw(
+                &mut frame,
+                &laid,
+                RectI::new(0, 0, 600, 400),
+                0,
+                Some(offset),
+                "",
+                Some(selection),
+                &[],
+            );
+            let background = frame
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    DrawCommand::FillRect { rect, color } if *color == pl_theme::SELECTION_DIM => {
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .expect("selection background");
+            let caret = frame
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    DrawCommand::FillRect { rect, color } if *color == pl_theme::CURSOR => {
+                        Some(*rect)
+                    }
+                    _ => None,
+                })
+                .expect("caret rect");
+            assert_eq!(
+                (caret.y, caret.height),
+                (background.y, background.height),
+                "caret must match the {font_size}px text background"
+            );
+            let ime = frame.ime_cursor.expect("IME anchor");
+            assert_eq!(ime.y, background.y);
+            assert_eq!(ime.height, background.height);
+        }
+    }
+
+    #[test]
+    fn html_inline_background_matches_caret_band() {
+        let source = "<span style=\"background-color: yellow;\">yellow text</span>\n";
+        let doc = pl_markdown::parse(source);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, RectI::new(0, 0, 600, 400), 0, &mut measurer);
+        let offset = source.find("yellow text").expect("inline text");
+        let mut frame = Frame::new();
+        draw(
+            &mut frame,
+            &laid,
+            RectI::new(0, 0, 600, 400),
+            0,
+            Some(offset),
+            "",
+            None,
+            &[],
+        );
+        let background = frame
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::FillRect { rect, color } if *color == Color::rgb(255, 255, 0) => {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("HTML inline background");
+        let caret = frame
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::FillRect { rect, color } if *color == pl_theme::CURSOR => Some(*rect),
+                _ => None,
+            })
+            .expect("caret rect");
+        assert_eq!((caret.y, caret.height), (background.y, background.height));
+        assert_eq!(
+            frame.ime_cursor,
+            Some(RectI::new(caret.x, background.y, 1, background.height))
+        );
     }
 
     #[test]

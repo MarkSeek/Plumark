@@ -7076,7 +7076,7 @@ mod tests {
         );
         assert!(frame.commands.iter().any(|command| matches!(
             command,
-            rr_frame::DrawCommand::Line { color, .. } if *color == pl_theme::CURSOR
+            rr_frame::DrawCommand::FillRect { color, .. } if *color == pl_theme::CURSOR
         )));
     }
 

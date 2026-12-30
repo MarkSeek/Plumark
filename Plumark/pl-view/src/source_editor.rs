@@ -106,6 +106,13 @@ const SOURCE_CACHE_LIMIT: usize = 6;
 const SOURCE_ASCENT: i32 = 16;
 const SOURCE_DESCENT: i32 = 4;
 
+/// `(top, height)` of the band shared by the caret and the text background (selection and search highlights).
+fn text_band(baseline: i32) -> (i32, i32) {
+    let top = baseline - SOURCE_ASCENT - pl_theme::SELECTION_PADDING_Y;
+    let height = SOURCE_ASCENT + SOURCE_DESCENT + pl_theme::SELECTION_PADDING_Y * 2;
+    (top, height)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SourceLayoutKey {
     doc_index: usize,
@@ -451,14 +458,15 @@ pub fn draw_source(
                 None
             }
         };
+        let (band_top, band_height) = text_band(baseline);
         paint_line_highlights(
             frame,
             hl_start,
             hl_end,
             &ranges,
             x_at,
-            baseline - SOURCE_ASCENT - pl_theme::SELECTION_PADDING_Y,
-            SOURCE_ASCENT + SOURCE_DESCENT + pl_theme::SELECTION_PADDING_Y * 2,
+            band_top,
+            band_height,
             blank_selection_width,
         );
 
@@ -506,13 +514,12 @@ pub fn draw_source(
             }
             if focused {
                 let caret_x = text_x + advance as i32;
-                let caret_top = baseline - SOURCE_ASCENT;
                 caret_with_ime(
                     frame,
                     caret_x,
-                    caret_top,
-                    baseline + SOURCE_DESCENT,
-                    SOURCE_ASCENT + SOURCE_DESCENT,
+                    band_top,
+                    band_top + band_height,
+                    band_height,
                     pl_theme::CURSOR,
                 );
             }
@@ -718,6 +725,46 @@ mod tests {
             selection_rects[0].height,
             SOURCE_ASCENT + SOURCE_DESCENT + pl_theme::SELECTION_PADDING_Y * 2
         );
+    }
+
+    #[test]
+    fn caret_height_matches_selection_background() {
+        let mut state = AppState::default();
+        state.resize(1112, 647);
+        state.active_editor.lines = vec!["first".to_owned(), "second".to_owned()].into();
+        state.set_mode(pl_core::ViewMode::Source);
+        let start = state.byte_from_line_col(1, 1);
+        state.select_document_range(start, start + 3);
+
+        let (source, _) = crate::panes(&state);
+        let cache = SourceLayoutCache::new();
+        let mut measurer = ApproxMeasurer;
+        let mut frame = Frame::new();
+        frame.begin();
+        draw_source(&mut frame, source, &state, true, &cache, &mut measurer);
+
+        let background = frame
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::FillRect { rect, color } if *color == pl_theme::SELECTION_DIM => {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("selection background");
+        let caret = frame
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::FillRect { rect, color } if *color == pl_theme::CURSOR => Some(*rect),
+                _ => None,
+            })
+            .expect("caret rect");
+        assert_eq!((caret.y, caret.height), (background.y, background.height));
+        let ime = frame.ime_cursor.expect("IME anchor");
+        assert_eq!(ime.y, background.y);
+        assert_eq!(ime.height, background.height);
     }
 
     #[test]

@@ -137,9 +137,9 @@ pub fn thin_scrollbar(
     frame.round_rect(RectI::new(x - 1, thumb_y, 3, thumb_height), 1, thumb);
 }
 
-/// Text insertion caret.
+/// Text insertion caret, drawn as a 1px-wide rect over `[top, bottom)` to match text backgrounds.
 pub fn caret(frame: &mut Frame, x: i32, top: i32, bottom: i32, color: Color) {
-    frame.line(x, top, x, bottom, 1, color);
+    frame.rect(RectI::new(x, top, 1, (bottom - top).max(1)), color);
 }
 
 /// Baseline that vertically centers a font's line box inside `[y, y + height)`.
@@ -500,7 +500,7 @@ mod tests {
         caret(&mut frame, 5, 10, 20, Color::WHITE);
         assert!(matches!(
             frame.commands[0],
-            rr_frame::DrawCommand::Line { .. }
+            rr_frame::DrawCommand::FillRect { .. }
         ));
         assert!(frame.hits.hit_test(5, 15).is_none());
     }

@@ -186,6 +186,10 @@ pub fn handle_text_key(
 }
 
 /// Draw a caret and register the IME candidate anchor at the same position.
+///
+/// The caret is a filled 1px-wide rect over `[top, bottom)` rather than a stroked line,
+/// so it shares the exact geometry of the selection highlight at every DPI scale
+/// without line caps protruding beyond the text background.
 pub fn caret_with_ime(
     frame: &mut Frame,
     x: i32,
@@ -194,7 +198,7 @@ pub fn caret_with_ime(
     ime_height: i32,
     color: Color,
 ) {
-    frame.line(x, top, x, bottom, 1, color);
+    frame.rect(RectI::new(x, top, 1, (bottom - top).max(1)), color);
     frame.set_ime_cursor(RectI::new(x, top, 1, ime_height.max(1)));
 }
 
@@ -867,25 +871,25 @@ mod tests {
             .commands
             .iter()
             .find_map(|command| match command {
-                rr_frame::DrawCommand::Line {
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    color,
-                    ..
-                } if *color == style.caret_color => Some((*x0, *y0, *x1, *y1)),
+                rr_frame::DrawCommand::FillRect { rect, color } if *color == style.caret_color => {
+                    Some(*rect)
+                }
                 _ => None,
             })
-            .expect("caret line on empty focused input");
+            .expect("caret rect on empty focused input");
         let (band_top, band_height) = style.text_band(rect.y + style.padding);
-        assert_eq!(caret.0, rect.x + style.padding + style.left_inset);
-        assert_eq!(caret.1, band_top);
-        assert_eq!(caret.2, caret.0);
-        assert_eq!(caret.3, band_top + band_height);
+        assert_eq!(
+            caret,
+            RectI::new(
+                rect.x + style.padding + style.left_inset,
+                band_top,
+                1,
+                band_height
+            )
+        );
         assert_eq!(
             frame.ime_cursor,
-            Some(RectI::new(caret.0, band_top, 1, band_height))
+            Some(RectI::new(caret.x, band_top, 1, band_height))
         );
     }
 
