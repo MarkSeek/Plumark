@@ -785,13 +785,33 @@ impl EditorLines {
     }
 
     /// Replace a byte range in the rope and refresh the derived contiguous views.
+    ///
+    /// Only the lines overlapping the edited byte range are rebuilt; re-splitting the
+    /// whole document on every keystroke made long notes visibly laggy. The line
+    /// containing the region's end keeps the unchanged trailing content, so it is
+    /// included identically in both the removed and rebuilt ranges.
     fn replace_range(&mut self, start: usize, end: usize, replacement: &str) {
+        if start == end && replacement.is_empty() {
+            return;
+        }
+        let first_line = self.rope.byte_to_line(start);
+        let old_last_line = self
+            .rope
+            .byte_to_line(if end > start { end } else { start });
         let start_char = self.rope.byte_to_char(start);
         let end_char = self.rope.byte_to_char(end);
         self.rope.remove(start_char..end_char);
         self.rope.insert(start_char, replacement);
         self.source.replace_range(start..end, replacement);
-        self.lines = split_lines(&self.source);
+        let region_end = start + replacement.len();
+        let new_last_line = self.rope.byte_to_line(region_end);
+        let mut rebuilt = Vec::with_capacity(new_last_line - first_line + 1);
+        for line in first_line..=new_last_line {
+            let line_start = self.rope.line_to_byte(line);
+            let line_end = self.line_content_end(line);
+            rebuilt.push(self.rope.byte_slice(line_start..line_end).to_string());
+        }
+        self.lines.splice(first_line..=old_last_line, rebuilt);
     }
 }
 
@@ -6072,6 +6092,51 @@ mod tests {
         );
         assert_eq!(editor.line_col_from_byte(8), (1, 2));
         assert_eq!(editor.byte_from_line_col(1, 2), 8);
+    }
+
+    #[test]
+    fn editor_lines_replace_range_matches_full_split() {
+        fn offset_of(lines: &EditorLines, needle: &str) -> usize {
+            lines.source().find(needle).expect("needle present")
+        }
+        fn verify(lines: &EditorLines) {
+            let joined = lines.lines.join("\n");
+            assert_eq!(lines.source(), joined);
+            assert_eq!(lines.lines, split_lines(&joined));
+            assert_eq!(lines.rope.len_bytes(), joined.len());
+        }
+
+        let mut lines = EditorLines::new(split_lines("first\nsecond\nthird\nfourth"));
+        verify(&lines);
+
+        // Mid-line insert.
+        let point = offset_of(&lines, "second");
+        lines.replace_range(point, point, "•");
+        verify(&lines);
+        // Newline insert splitting a line.
+        let point = offset_of(&lines, "•second");
+        lines.replace_range(point, point, "\n");
+        verify(&lines);
+        // Multi-line replacement with an extra trailing newline.
+        let start = offset_of(&lines, "third");
+        let end = start + "third\n".len();
+        lines.replace_range(start, end, "THREE\nMORE\n");
+        verify(&lines);
+        // Delete one full line including its terminator.
+        let start = offset_of(&lines, "second\n");
+        lines.replace_range(start, start + "second\n".len(), "");
+        verify(&lines);
+        // Insert at end of source.
+        let end = lines.source().len();
+        lines.replace_range(end, end, "!");
+        verify(&lines);
+        // Delete the whole document, then insert into the empty state.
+        let end = lines.source().len();
+        lines.replace_range(0, end, "");
+        verify(&lines);
+        lines.replace_range(0, 0, "rebuilt");
+        verify(&lines);
+        assert_eq!(lines.source(), "rebuilt");
     }
 
     #[test]

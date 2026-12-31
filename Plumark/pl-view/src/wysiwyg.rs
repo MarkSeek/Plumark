@@ -319,21 +319,17 @@ impl LayoutCache {
         if let Some(layout) = self.lookup(key.clone()) {
             return layout;
         }
-        let base = self
-            .entries
-            .borrow()
-            .iter()
-            .rev()
-            .find(|entry| entry.compatible_with(&key))
-            .map(|entry| {
-                (
-                    entry.source.clone(),
-                    Rc::clone(&entry.doc),
-                    Rc::clone(&entry.layout),
-                )
-            });
+        // Take the compatible previous entry out of the cache so its layout can be
+        // edited in place; cloning it made every keystroke rebuild the whole document.
+        let base_entry = {
+            let mut entries = self.entries.borrow_mut();
+            entries
+                .iter()
+                .rposition(|entry| entry.compatible_with(&key))
+                .map(|index| entries.remove(index))
+        };
         let laid = markdown.with_doc(doc_index, revision, source, |doc| {
-            if let Some((previous_source, previous_doc, previous_layout)) = base {
+            if let Some(entry) = base_entry {
                 let request = IncrementalLayoutRequest {
                     doc,
                     source,
@@ -342,13 +338,36 @@ impl LayoutCache {
                     allow_remote,
                     collapsed,
                 };
-                let base = IncrementalLayoutBase {
-                    source: &previous_source,
-                    doc: &previous_doc,
-                    layout: &previous_layout,
-                };
-                if let Some(composed) = incremental_layout(base, request, measurer) {
-                    return composed;
+                match Rc::try_unwrap(entry.layout) {
+                    Ok(mut owned) => {
+                        if incremental_layout_in_place(
+                            &entry.source,
+                            &entry.doc,
+                            &mut owned,
+                            &request,
+                            measurer,
+                        ) {
+                            return owned;
+                        }
+                        let base = IncrementalLayoutBase {
+                            source: &entry.source,
+                            doc: &entry.doc,
+                            layout: &owned,
+                        };
+                        if let Some(composed) = incremental_layout(base, request, measurer) {
+                            return composed;
+                        }
+                    }
+                    Err(shared) => {
+                        let base = IncrementalLayoutBase {
+                            source: &entry.source,
+                            doc: &entry.doc,
+                            layout: &shared,
+                        };
+                        if let Some(composed) = incremental_layout(base, request, measurer) {
+                            return composed;
+                        }
+                    }
                 }
             }
             layout_with_images(
@@ -458,35 +477,10 @@ impl LayoutPart {
     }
 
     fn rebase(&mut self, source_shift: isize, y_shift: i32) {
-        if source_shift == 0 && y_shift == 0 {
-            return;
-        }
-        for span in &mut self.spans {
-            span.source = shift_layout_range(span.source.clone(), source_shift);
-            span.baseline += y_shift;
-            if let Some(target) = &mut span.style.footnote_target {
-                *target = shift_layout_value(*target, source_shift);
-            }
-            for character in &mut span.chars {
-                character.source = shift_layout_range(character.source.clone(), source_shift);
-            }
-        }
-        for checkbox in &mut self.checkboxes {
-            checkbox.source = shift_layout_value(checkbox.source, source_shift);
-            checkbox.rect.y += y_shift;
-        }
-        for block in &mut self.blocks {
-            block.source = shift_layout_range(block.source.clone(), source_shift);
-            block.y += y_shift;
-            for cell in &mut block.cells {
-                cell.source = shift_layout_range(cell.source.clone(), source_shift);
-                cell.rect.y += y_shift;
-            }
-        }
-        for hit in &mut self.empty_line_hits {
-            hit.offset = shift_layout_value(hit.offset, source_shift);
-            hit.y += y_shift;
-        }
+        rebase_span_slice(&mut self.spans, source_shift, y_shift);
+        rebase_checkbox_slice(&mut self.checkboxes, source_shift, y_shift);
+        rebase_block_slice(&mut self.blocks, source_shift, y_shift);
+        rebase_hit_slice(&mut self.empty_line_hits, source_shift, y_shift);
     }
 
     fn extend_into(self, out: &mut DocLayout) {
@@ -523,6 +517,56 @@ fn shift_layout_y(layout: &mut DocLayout, y_shift: i32) {
     }
 }
 
+fn rebase_span_slice(spans: &mut [LaidSpan], source_shift: isize, y_shift: i32) {
+    if source_shift == 0 && y_shift == 0 {
+        return;
+    }
+    for span in spans {
+        span.source = shift_layout_range(span.source.clone(), source_shift);
+        span.baseline += y_shift;
+        if let Some(target) = &mut span.style.footnote_target {
+            *target = shift_layout_value(*target, source_shift);
+        }
+        for character in &mut span.chars {
+            character.source = shift_layout_range(character.source.clone(), source_shift);
+        }
+    }
+}
+
+fn rebase_checkbox_slice(checkboxes: &mut [LaidCheckbox], source_shift: isize, y_shift: i32) {
+    if source_shift == 0 && y_shift == 0 {
+        return;
+    }
+    for checkbox in checkboxes {
+        checkbox.source = shift_layout_value(checkbox.source, source_shift);
+        checkbox.rect.y += y_shift;
+    }
+}
+
+fn rebase_block_slice(blocks: &mut [LaidBlock], source_shift: isize, y_shift: i32) {
+    if source_shift == 0 && y_shift == 0 {
+        return;
+    }
+    for block in blocks {
+        block.source = shift_layout_range(block.source.clone(), source_shift);
+        block.y += y_shift;
+        for cell in &mut block.cells {
+            cell.source = shift_layout_range(cell.source.clone(), source_shift);
+            cell.rect.y += y_shift;
+        }
+    }
+}
+
+fn rebase_hit_slice(hits: &mut [EmptyLineHit], source_shift: isize, y_shift: i32) {
+    if source_shift == 0 && y_shift == 0 {
+        return;
+    }
+    for hit in hits {
+        hit.offset = shift_layout_value(hit.offset, source_shift);
+        hit.y += y_shift;
+    }
+}
+
 fn blocks_compatible(
     old: &RenderBlock,
     old_source: &str,
@@ -538,27 +582,42 @@ fn blocks_compatible(
         && old_source.get(old.source.clone()) == new_source.get(new.source.clone())
 }
 
-fn incremental_layout(
-    base: IncrementalLayoutBase<'_>,
-    req: IncrementalLayoutRequest<'_>,
-    measurer: &mut dyn TextMeasurer,
-) -> Option<DocLayout> {
-    if !pl_markdown::incremental_safe(base.source)
-        || !pl_markdown::incremental_safe(req.source)
-        || base.layout.y_end < 0
-    {
+/// Validated decomposition of an edit into reusable prefix/suffix geometry and a
+/// relaid-out middle, shared by the clone-based and in-place incremental layouts.
+struct IncrementalPlan {
+    prefix: usize,
+    suffix: usize,
+    old_mid_start: usize,
+    old_suffix_start: usize,
+    new_suffix_start: usize,
+    old_y_at_mid: i32,
+    old_y_at_suffix: i32,
+    base_y_end: i32,
+}
+
+fn plan_incremental_edit(
+    base_source: &str,
+    base_doc: &RenderDoc,
+    base_layout: &DocLayout,
+    source: &str,
+    doc: &RenderDoc,
+) -> Option<IncrementalPlan> {
+    if !pl_markdown::incremental_safe(base_source) || !pl_markdown::incremental_safe(source) {
         return None;
     }
-    let old_blocks = &base.doc.blocks;
-    let new_blocks = &req.doc.blocks;
+    if base_layout.y_end < 0 {
+        return None;
+    }
+    let old_blocks = &base_doc.blocks;
+    let new_blocks = &doc.blocks;
     let mut prefix = 0usize;
     while prefix < old_blocks.len()
         && prefix < new_blocks.len()
         && blocks_compatible(
             &old_blocks[prefix],
-            base.source,
+            base_source,
             &new_blocks[prefix],
-            req.source,
+            source,
         )
     {
         prefix += 1;
@@ -568,9 +627,9 @@ fn incremental_layout(
         && suffix < new_blocks.len() - prefix
         && blocks_compatible(
             &old_blocks[old_blocks.len() - 1 - suffix],
-            base.source,
+            base_source,
             &new_blocks[new_blocks.len() - 1 - suffix],
-            req.source,
+            source,
         )
     {
         suffix += 1;
@@ -587,33 +646,30 @@ fn incremental_layout(
     }
     let old_mid_start = old_blocks
         .get(prefix)
-        .map_or(base.source.len(), |block| block.source.start);
-    let new_mid_start = new_blocks
-        .get(prefix)
-        .map_or(req.source.len(), |block| block.source.start);
-    let old_suffix_start = suffix.checked_sub(1).map_or(base.source.len(), |index| {
+        .map_or(base_source.len(), |block| block.source.start);
+    let old_suffix_start = suffix.checked_sub(1).map_or(base_source.len(), |index| {
         old_blocks[old_blocks.len() - 1 - index].source.start
     });
-    let new_suffix_start = suffix.checked_sub(1).map_or(req.source.len(), |index| {
+    let new_suffix_start = suffix.checked_sub(1).map_or(source.len(), |index| {
         new_blocks[new_blocks.len() - 1 - index].source.start
     });
-    if old_mid_start > old_suffix_start || new_mid_start > new_suffix_start {
+    if old_mid_start > old_suffix_start {
         return None;
     }
     let old_y_at_suffix = match suffix.checked_sub(1) {
         Some(index) => {
-            let source = old_blocks[old_blocks.len() - 1 - index].source.clone();
-            base.layout
+            let block_source = old_blocks[old_blocks.len() - 1 - index].source.clone();
+            base_layout
                 .blocks
                 .iter()
-                .find(|block| block.source == source)?
+                .find(|block| block.source == block_source)?
                 .y
         }
-        None => base.layout.y_end,
+        None => base_layout.y_end,
     };
     let old_y_at_mid = if prefix < old_blocks.len() {
         let mid_source = old_blocks[prefix].source.clone();
-        base.layout
+        base_layout
             .blocks
             .iter()
             .find(|block| block.source == mid_source)?
@@ -621,16 +677,30 @@ fn incremental_layout(
     } else {
         old_y_at_suffix
     };
-    if old_y_at_mid > old_y_at_suffix || old_y_at_suffix > base.layout.y_end {
+    if old_y_at_mid > old_y_at_suffix || old_y_at_suffix > base_layout.y_end {
         return None;
     }
+    Some(IncrementalPlan {
+        prefix,
+        suffix,
+        old_mid_start,
+        old_suffix_start,
+        new_suffix_start,
+        old_y_at_mid,
+        old_y_at_suffix,
+        base_y_end: base_layout.y_end,
+    })
+}
 
-    let (prefix_part, _) = LayoutPart::split_at(base.layout, old_mid_start);
-    let (_, mut suffix_part) = LayoutPart::split_at(base.layout, old_suffix_start);
-
+/// Relayout the middle blocks of a plan; geometry is relative to `old_y_at_mid`.
+fn layout_plan_middle(
+    plan: &IncrementalPlan,
+    req: &IncrementalLayoutRequest<'_>,
+    measurer: &mut dyn TextMeasurer,
+) -> DocLayout {
     let middle_blanks = blank_line_offsets(req.doc, req.source)
         .into_iter()
-        .filter(|blank| blank.offset >= old_mid_start && blank.offset < new_suffix_start)
+        .filter(|blank| blank.offset >= plan.old_mid_start && blank.offset < plan.new_suffix_start)
         .collect::<Vec<_>>();
     let mut env = LayoutEnv {
         rect: req.rect,
@@ -640,31 +710,145 @@ fn incremental_layout(
         collapsed: req.collapsed,
     };
     let mut middle = layout_blocks(
-        &new_blocks[prefix..new_blocks.len() - suffix],
+        &req.doc.blocks[plan.prefix..req.doc.blocks.len() - plan.suffix],
         req.source,
         &middle_blanks,
-        new_blocks.get(new_blocks.len() - suffix),
+        req.doc.blocks.get(req.doc.blocks.len() - plan.suffix),
         &mut env,
         measurer,
     );
-    shift_layout_y(&mut middle, old_y_at_mid);
-    let new_y_at_suffix = old_y_at_mid + middle.height;
+    shift_layout_y(&mut middle, plan.old_y_at_mid);
+    middle
+}
+
+fn incremental_layout(
+    base: IncrementalLayoutBase<'_>,
+    req: IncrementalLayoutRequest<'_>,
+    measurer: &mut dyn TextMeasurer,
+) -> Option<DocLayout> {
+    let plan = plan_incremental_edit(base.source, base.doc, base.layout, req.source, req.doc)?;
+    let (prefix_part, _) = LayoutPart::split_at(base.layout, plan.old_mid_start);
+    let (_, mut suffix_part) = LayoutPart::split_at(base.layout, plan.old_suffix_start);
+
+    let mut middle = layout_plan_middle(&plan, &req, measurer);
+    let new_y_at_suffix = plan.old_y_at_mid + middle.height;
 
     suffix_part.rebase(
-        new_suffix_start as isize - old_suffix_start as isize,
-        new_y_at_suffix - old_y_at_suffix,
+        plan.new_suffix_start as isize - plan.old_suffix_start as isize,
+        new_y_at_suffix - plan.old_y_at_suffix,
     );
     let mut result = DocLayout::default();
     prefix_part.extend_into(&mut result);
-    result.spans.extend(middle.spans);
-    result.checkboxes.extend(middle.checkboxes);
-    result.blocks.extend(middle.blocks);
-    result.empty_line_hits.extend(middle.empty_line_hits);
+    result.spans.append(&mut middle.spans);
+    result.checkboxes.append(&mut middle.checkboxes);
+    result.blocks.append(&mut middle.blocks);
+    result.empty_line_hits.append(&mut middle.empty_line_hits);
     suffix_part.extend_into(&mut result);
     push_footnote_hits(&mut result);
-    result.y_end = new_y_at_suffix + (base.layout.y_end - old_y_at_suffix);
+    result.y_end = new_y_at_suffix + (plan.base_y_end - plan.old_y_at_suffix);
     result.height = (result.y_end - req.rect.y + 40).max(0);
     Some(result)
+}
+
+/// Apply an incremental edit directly to the previous layout instead of cloning it.
+///
+/// Long documents clone megabytes of per-character geometry on every keystroke when
+/// composed through `incremental_layout`; editing the cached layout in place avoids that.
+/// Spans, blocks, and hit regions are laid out in source order, so the middle range can
+/// be located with binary search and spliced without touching prefix or suffix items.
+fn incremental_layout_in_place(
+    base_source: &str,
+    base_doc: &RenderDoc,
+    layout: &mut DocLayout,
+    req: &IncrementalLayoutRequest<'_>,
+    measurer: &mut dyn TextMeasurer,
+) -> bool {
+    let Some(plan) = plan_incremental_edit(base_source, base_doc, layout, req.source, req.doc)
+    else {
+        return false;
+    };
+    let mut middle = layout_plan_middle(&plan, req, measurer);
+    let new_y_at_suffix = plan.old_y_at_mid + middle.height;
+    let source_shift = plan.new_suffix_start as isize - plan.old_suffix_start as isize;
+    let y_shift = new_y_at_suffix - plan.old_y_at_suffix;
+
+    let old_mid_start = plan.old_mid_start;
+    let old_suffix_start = plan.old_suffix_start;
+    // The inserted middle spans keep their freshly laid-out coordinates; only the
+    // suffix beyond them is rebased to the shifted source and y positions.
+    let (mid_lo, mid_hi) = (
+        layout
+            .spans
+            .partition_point(|span| span.source.start < old_mid_start),
+        layout
+            .spans
+            .partition_point(|span| span.source.start < old_suffix_start),
+    );
+    let middle_spans = std::mem::take(&mut middle.spans);
+    let middle_span_count = middle_spans.len();
+    layout.spans.splice(mid_lo..mid_hi, middle_spans);
+    rebase_span_slice(
+        &mut layout.spans[mid_lo + middle_span_count..],
+        source_shift,
+        y_shift,
+    );
+
+    let (mid_lo, mid_hi) = (
+        layout
+            .checkboxes
+            .partition_point(|checkbox| checkbox.source < old_mid_start),
+        layout
+            .checkboxes
+            .partition_point(|checkbox| checkbox.source < old_suffix_start),
+    );
+    let middle_checkboxes = std::mem::take(&mut middle.checkboxes);
+    let middle_checkbox_count = middle_checkboxes.len();
+    layout.checkboxes.splice(mid_lo..mid_hi, middle_checkboxes);
+    rebase_checkbox_slice(
+        &mut layout.checkboxes[mid_lo + middle_checkbox_count..],
+        source_shift,
+        y_shift,
+    );
+
+    let (mid_lo, mid_hi) = (
+        layout
+            .blocks
+            .partition_point(|block| block.source.start < old_mid_start),
+        layout
+            .blocks
+            .partition_point(|block| block.source.start < old_suffix_start),
+    );
+    let middle_blocks = std::mem::take(&mut middle.blocks);
+    let middle_block_count = middle_blocks.len();
+    layout.blocks.splice(mid_lo..mid_hi, middle_blocks);
+    rebase_block_slice(
+        &mut layout.blocks[mid_lo + middle_block_count..],
+        source_shift,
+        y_shift,
+    );
+
+    let (mid_lo, mid_hi) = (
+        layout
+            .empty_line_hits
+            .partition_point(|hit| hit.offset < old_mid_start),
+        layout
+            .empty_line_hits
+            .partition_point(|hit| hit.offset < old_suffix_start),
+    );
+    let middle_hits = std::mem::take(&mut middle.empty_line_hits);
+    let middle_hit_count = middle_hits.len();
+    layout.empty_line_hits.splice(mid_lo..mid_hi, middle_hits);
+    rebase_hit_slice(
+        &mut layout.empty_line_hits[mid_lo + middle_hit_count..],
+        source_shift,
+        y_shift,
+    );
+
+    layout.footnote_hits.clear();
+    push_footnote_hits(layout);
+    layout.y_end = new_y_at_suffix + (plan.base_y_end - plan.old_y_at_suffix);
+    layout.height = (layout.y_end - req.rect.y + 40).max(0);
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -2732,9 +2916,27 @@ struct LineHitBounds {
 /// Inline `<sub>`/`<sup>` shift the baseline by up to ~0.3 × font size; grouping spans within
 /// 0.6 × the line's font size keeps them on one visual line, while adjacent lines are farther apart.
 /// Zero-width caret anchors share their line's bounds or form a hittable line of their own for blank lines.
-fn line_hit_bounds(layout: &DocLayout) -> Vec<LineHitBounds> {
+///
+/// Spans far above or below the queried `y` contribute nothing to the nearest line, so their
+/// per-character bounds work is skipped; when no span is near `y` the full scan runs instead.
+fn line_hit_bounds(layout: &DocLayout, y: i32) -> Vec<LineHitBounds> {
+    const HIT_WINDOW: i32 = 128;
+    const NEAR_LINE_LIMIT: i32 = 64;
+    let lines = line_hit_bounds_where(layout, |baseline| (baseline - y).abs() <= HIT_WINDOW);
+    match line_at_y(&lines, y) {
+        // The nearest line's own spans sit within ±18 px of its baseline, so its merged
+        // bounds are complete; anything farther may straddle the window edge.
+        Some(line) if (line.baseline - y).abs() <= NEAR_LINE_LIMIT => lines,
+        _ => line_hit_bounds_where(layout, |_| true),
+    }
+}
+
+fn line_hit_bounds_where(layout: &DocLayout, near: impl Fn(i32) -> bool) -> Vec<LineHitBounds> {
     let mut lines: Vec<LineHitBounds> = Vec::new();
     for span in &layout.spans {
+        if !near(span.baseline) {
+            continue;
+        }
         let bounds = CaretBounds::new(span.font_size);
         let right = span
             .chars
@@ -2967,7 +3169,7 @@ pub fn hit_to_offset(layout: &DocLayout, source: &str, point: (i32, i32)) -> Opt
     {
         return Some(hit.offset);
     }
-    let lines = line_hit_bounds(layout);
+    let lines = line_hit_bounds(layout, point.1);
     if let Some(line) = line_at_y(&lines, point.1) {
         return line_offset_at_x(layout, source, line, point.0);
     }
@@ -2975,10 +3177,27 @@ pub fn hit_to_offset(layout: &DocLayout, source: &str, point: (i32, i32)) -> Opt
 }
 
 /// Map a source byte offset to a draw position and font size, used for the caret and pre-edit text.
+///
+/// Spans outside the offset's source range are skipped without touching their characters:
+/// on long documents the full per-character walk ran on every frame.
 pub fn offset_to_point(layout: &DocLayout, offset: usize) -> Option<CaretPoint> {
     let mut fallback = None;
     let mut anchor = None;
     for span in &layout.spans {
+        if span.source.end < offset {
+            // Every character lies before the offset; only the last one can be the fallback.
+            if let Some(character) = span.chars.last() {
+                fallback = Some(CaretPoint {
+                    x: span.x + (character.x + character.width).round() as i32,
+                    baseline: span.baseline,
+                    font_size: span.font_size,
+                });
+            }
+            continue;
+        }
+        if span.source.start > offset {
+            continue;
+        }
         for character in &span.chars {
             if character.source.start <= offset && offset <= character.source.end {
                 if character.source.start == character.source.end {
@@ -3032,24 +3251,51 @@ mod tests {
         let mut measurer = rr_text::ApproxMeasurer;
         let old_layout = layout(&old_doc, before, rect, 0, &mut measurer);
         let expected = layout(&new_doc, after, rect, 0, &mut measurer);
+        let request = IncrementalLayoutRequest {
+            doc: &new_doc,
+            source: after,
+            rect,
+            image_dirs: &[],
+            allow_remote: true,
+            collapsed: &collapsed,
+        };
         let Some(actual) = incremental_layout(
             IncrementalLayoutBase {
                 source: before,
                 doc: &old_doc,
                 layout: &old_layout,
             },
-            IncrementalLayoutRequest {
-                doc: &new_doc,
-                source: after,
-                rect,
-                image_dirs: &[],
-                allow_remote: true,
-                collapsed: &collapsed,
-            },
+            request,
             &mut measurer,
         ) else {
             return false;
         };
+        assert_layout_matches(&actual, &expected, after);
+        // The in-place variant must produce exactly the same geometry.
+        let mut owned = old_layout.clone();
+        let in_place_request = IncrementalLayoutRequest {
+            doc: &new_doc,
+            source: after,
+            rect,
+            image_dirs: &[],
+            allow_remote: true,
+            collapsed: &collapsed,
+        };
+        assert!(
+            incremental_layout_in_place(
+                before,
+                &old_doc,
+                &mut owned,
+                &in_place_request,
+                &mut measurer
+            ),
+            "in-place layout declined for {after:?}"
+        );
+        assert_layout_matches(&owned, &expected, after);
+        true
+    }
+
+    fn assert_layout_matches(actual: &DocLayout, expected: &DocLayout, after: &str) {
         assert_eq!(
             actual.height, expected.height,
             "height mismatch for {after:?}"
@@ -3109,7 +3355,6 @@ mod tests {
             assert_eq!(left.rect, right.rect);
             assert_eq!(left.source, right.source);
         }
-        true
     }
 
     #[test]
@@ -3200,6 +3445,19 @@ mod tests {
             .collect();
         assert!(lines.iter().all(|(x0, x1)| *x0 <= right && *x1 <= right));
         assert!(lines.iter().any(|(_, x1)| *x1 == right));
+    }
+
+    #[test]
+    fn in_place_layout_matches_full_layout_on_long_document() {
+        let before = (0..120)
+            .map(|index| format!("Paragraph {index} with some body text for stress testing.\n"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let after = before.replace(
+            "Paragraph 60 with some",
+            "Paragraph 60 rewritten and longer",
+        );
+        assert!(assert_incremental_layout_parity(&before, &after));
     }
 
     #[test]
