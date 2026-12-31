@@ -1872,6 +1872,11 @@ fn blank_line_offsets(doc: &RenderDoc, source: &str) -> Vec<BlankLine> {
 
     let mut result = Vec::new();
     let mut index = 0usize;
+    // Blank runs are visited in ascending offset order, so the quote checks sweep the
+    // block list once instead of scanning every block per run; a naive per-run scan
+    // made opening long documents quadratic.
+    let mut block_cursor = 0usize;
+    let mut after_quote_best: Option<&pl_markdown::RenderBlock> = None;
     while index < lines.len() {
         if !is_blank_outside_block(index) {
             index += 1;
@@ -1892,17 +1897,25 @@ fn blank_line_offsets(doc: &RenderDoc, source: &str) -> Vec<BlankLine> {
         // After leaving an empty quote line, the blank line left in the source is the new paragraph holding the caret and must be shown with a placeholder;
         // otherwise the following paragraph would sit on the same line as the caret. Blank lines between quotes are still separators and stay hidden.
         if followed_by_text {
-            let after_quote = doc
-                .blocks
-                .iter()
-                .filter(|block| block.source.end <= starts[run_start])
-                .max_by_key(|block| block.source.end)
+            let run_start_offset = starts[run_start];
+            while block_cursor < doc.blocks.len() {
+                let block = &doc.blocks[block_cursor];
+                if block.source.end > run_start_offset {
+                    break;
+                }
+                after_quote_best = match after_quote_best {
+                    Some(best) if best.source.end > block.source.end => Some(best),
+                    _ => Some(block),
+                };
+                block_cursor += 1;
+            }
+            let after_quote = after_quote_best
                 .map(|block| matches!(block.kind, BlockKind::Quote))
                 .unwrap_or(false);
-            let before_quote = doc
-                .blocks
+            let run_end_offset = starts[index];
+            let before_quote = doc.blocks[block_cursor.min(doc.blocks.len())..]
                 .iter()
-                .find(|block| block.source.start >= starts[index])
+                .find(|block| block.source.start >= run_end_offset)
                 .map(|block| matches!(block.kind, BlockKind::Quote))
                 .unwrap_or(false);
             if after_quote && !before_quote {

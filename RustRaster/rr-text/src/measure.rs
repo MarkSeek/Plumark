@@ -1,5 +1,7 @@
 //! Text width measurement, sharing one set of glyph metrics between the draw and event phases.
 
+use std::collections::HashMap;
+
 use rr_core::FontId;
 use rr_font::FontManager;
 use swash::scale::ScaleContext;
@@ -54,6 +56,9 @@ pub struct ShaperMeasurer<'a> {
     fonts: &'a FontManager,
     shaper: &'a mut ShaperCache,
     scale: ScaleContext,
+    /// Widths of single-character measurements. The editor measures per character when
+    /// wrapping lines, so a memo turns millions of shaping-cache lookups into one map hit.
+    char_widths: HashMap<(u32, u32, u64), f32>,
 }
 
 impl<'a> ShaperMeasurer<'a> {
@@ -62,6 +67,7 @@ impl<'a> ShaperMeasurer<'a> {
             fonts,
             shaper,
             scale: ScaleContext::default(),
+            char_widths: HashMap::new(),
         }
     }
 
@@ -76,11 +82,13 @@ impl<'a> ShaperMeasurer<'a> {
         font.or_else(|| self.fonts.default_font().ok())
             .unwrap_or(FontId(0))
     }
-}
 
-impl TextMeasurer for ShaperMeasurer<'_> {
-    fn measure(&mut self, text: &str, font_size: f32, font_id: Option<FontId>) -> f32 {
-        let fallback = self.fonts.default_font().unwrap_or(FontId(0));
+    fn default_font(&self) -> FontId {
+        self.fonts.default_font().unwrap_or(FontId(0))
+    }
+
+    fn shape_width(&mut self, text: &str, font_size: f32, font_id: Option<FontId>) -> f32 {
+        let fallback = self.default_font();
         let shaped = self
             .shaper
             .shape(text, font_size, font_id.unwrap_or(fallback), self.fonts);
@@ -88,6 +96,26 @@ impl TextMeasurer for ShaperMeasurer<'_> {
             Ok(value) => value.width,
             Err(_) => 0.0,
         }
+    }
+}
+
+impl TextMeasurer for ShaperMeasurer<'_> {
+    fn measure(&mut self, text: &str, font_size: f32, font_id: Option<FontId>) -> f32 {
+        if text.chars().count() == 1 {
+            let character = text.chars().next().expect("one char");
+            let key = (
+                character as u32,
+                font_size.to_bits(),
+                font_id.unwrap_or(self.default_font()).0,
+            );
+            if let Some(width) = self.char_widths.get(&key) {
+                return *width;
+            }
+            let width = self.shape_width(text, font_size, font_id);
+            self.char_widths.insert(key, width);
+            return width;
+        }
+        self.shape_width(text, font_size, font_id)
     }
 
     fn measure_math(&mut self, text: &str, font_size: f32, italic: bool) -> f32 {
