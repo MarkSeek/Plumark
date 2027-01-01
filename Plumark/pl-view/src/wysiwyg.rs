@@ -2491,6 +2491,7 @@ fn highlight_ranges(
     y_offset: i32,
     visible_top: i32,
     visible_bottom: i32,
+    insert: Option<PreeditInsert>,
 ) {
     let source_len = layout
         .spans
@@ -2531,9 +2532,10 @@ fn highlight_ranges(
                 if !covered {
                     continue;
                 }
+                let shift = insert.map_or(0, |insert| insert.shift_for_char(span.baseline, offset));
                 frame.rect(
                     RectI::new(
-                        span.x + character.x.round() as i32,
+                        span.x + character.x.round() as i32 + shift,
                         baseline + bounds.top,
                         width,
                         bounds.height(),
@@ -2553,7 +2555,11 @@ fn highlight_ranges(
                 character.width > 0.0 && character.source.start < character.source.end
             })
             .map(|character| HighlightSpan {
-                x: span.x as f32 + character.x,
+                x: span.x as f32
+                    + character.x
+                    + insert.map_or(0, |insert| {
+                        insert.shift_for_char(span.baseline, character.source.end)
+                    }) as f32,
                 width: character.width,
                 start: character.source.start,
                 end: character.source.end,
@@ -2625,6 +2631,49 @@ fn quote_bar_segments(layout: &DocLayout, y_offset: i32) -> Vec<(i32, i32, i32)>
         .collect()
 }
 
+/// Inline IME preedit insertion point on one visual line. Characters after `offset` on
+/// `baseline` shift right by `width` while composing, so preedit text does not overlap them.
+#[derive(Debug, Clone, Copy)]
+struct PreeditInsert {
+    offset: usize,
+    baseline: i32,
+    width: i32,
+}
+
+impl PreeditInsert {
+    fn on_same_line(&self, baseline: i32) -> bool {
+        (baseline - self.baseline).abs() <= (pl_theme::body_font_size() * 0.4).round() as i32
+    }
+
+    fn shift_for_char(&self, baseline: i32, char_end: usize) -> i32 {
+        if self.on_same_line(baseline) && char_end > self.offset {
+            self.width
+        } else {
+            0
+        }
+    }
+
+    /// Index of the first character of `span` at or after the insertion point, or `None`
+    /// when no character of the span needs shifting.
+    fn split_char_index(&self, span: &LaidSpan) -> Option<usize> {
+        if !self.on_same_line(span.baseline) || span.chars.is_empty() {
+            return None;
+        }
+        let split = span
+            .chars
+            .partition_point(|character| character.source.end <= self.offset);
+        (split < span.chars.len()).then_some(split)
+    }
+}
+
+/// Byte offset in `span.text` corresponding to the first `count` characters.
+fn span_text_byte_at(span: &LaidSpan, count: usize) -> usize {
+    span.text
+        .char_indices()
+        .nth(count)
+        .map_or(span.text.len(), |(index, _)| index)
+}
+
 /// Draw the document into a Frame using the unscrolled layout. `y_offset` is the vertical translation caused by scrolling;
 /// Blocks and spans outside the viewport produce no draw commands, avoiding full re-shaping of long documents every frame.
 pub fn draw(
@@ -2636,7 +2685,16 @@ pub fn draw(
     preedit: &str,
     selection: Option<(usize, usize)>,
     search_matches: &[(usize, usize)],
+    measurer: &mut dyn TextMeasurer,
 ) {
+    let insert = cursor.filter(|_| !preedit.is_empty()).and_then(|offset| {
+        let point = offset_to_point(layout, offset)?;
+        Some(PreeditInsert {
+            offset,
+            baseline: point.baseline,
+            width: measurer.measure(preedit, point.font_size, None).round() as i32,
+        })
+    });
     let visible_top = rect.y - 40;
     let visible_bottom = rect.bottom() + 40;
     for &(bar_x, top, bottom) in &quote_bar_segments(layout, y_offset) {
@@ -2769,9 +2827,14 @@ pub fn draw(
             continue;
         }
         let bounds = CaretBounds::text_band(span.font_size);
+        let shift = insert
+            .filter(|insert| {
+                insert.on_same_line(span.baseline) && span.source.start >= insert.offset
+            })
+            .map_or(0, |insert| insert.width);
         frame.rect(
             RectI::new(
-                span.x,
+                span.x + shift,
                 baseline + bounds.top,
                 span.width.round().max(1.0) as i32,
                 bounds.height(),
@@ -2789,6 +2852,7 @@ pub fn draw(
         y_offset,
         visible_top,
         visible_bottom,
+        insert,
     );
     if let Some((start, end)) = selection {
         highlight_ranges(
@@ -2799,6 +2863,7 @@ pub fn draw(
             y_offset,
             visible_top,
             visible_bottom,
+            insert,
         );
     }
 
@@ -2820,10 +2885,15 @@ pub fn draw(
             continue;
         }
         let color = span.color.unwrap_or_else(|| style_color(span.style));
+        let shift = insert
+            .filter(|insert| {
+                insert.on_same_line(span.baseline) && span.source.start >= insert.offset
+            })
+            .map_or(0, |insert| insert.width);
         if let Some(math) = &span.math {
             for glyph in &math.glyphs {
                 frame.math_text(
-                    span.x + glyph.x.round() as i32,
+                    span.x + shift + glyph.x.round() as i32,
                     baseline + glyph.baseline.round() as i32,
                     glyph.text.clone(),
                     glyph.font_size,
@@ -2833,9 +2903,9 @@ pub fn draw(
             }
             for stroke in &math.strokes {
                 frame.smooth_line(
-                    span.x as f32 + stroke.x0,
+                    span.x as f32 + shift as f32 + stroke.x0,
                     baseline as f32 + stroke.y0,
-                    span.x as f32 + stroke.x1,
+                    span.x as f32 + shift as f32 + stroke.x1,
                     baseline as f32 + stroke.y1,
                     stroke.thickness,
                     color,
@@ -2844,7 +2914,7 @@ pub fn draw(
             for rule in &math.rules {
                 frame.rect(
                     RectI::new(
-                        span.x + rule.x.round() as i32,
+                        span.x + shift + rule.x.round() as i32,
                         baseline + rule.y.round() as i32,
                         (rule.w.round() as i32).max(1),
                         (rule.h.round() as i32).max(1),
@@ -2857,58 +2927,81 @@ pub fn draw(
         if span.text.is_empty() {
             continue;
         }
-        frame.text_styled(
-            span.x,
-            baseline,
-            span.text.clone(),
-            span.font_size,
-            color,
-            None,
-            if span.style.weight > 0 {
-                span.style.weight
-            } else if span.style.bold {
-                BOLD_WEIGHT
-            } else {
-                0
-            },
-            span.style.italic,
-        );
-        if span.style.strike {
-            frame.line(
-                span.x,
-                baseline - 4,
-                span.x + span.width as i32,
-                baseline - 4,
-                1,
-                pl_theme::TEXT_MUTED,
+        let split = insert.and_then(|insert| insert.split_char_index(span));
+        let runs: Vec<(i32, &str, f32)> = match split {
+            Some(split_char) => {
+                let shift = insert.map_or(0, |insert| insert.width);
+                let split_byte = span_text_byte_at(span, split_char);
+                let before_width: f32 = span.chars[..split_char].iter().map(|ch| ch.width).sum();
+                let after_width: f32 = span.chars[split_char..].iter().map(|ch| ch.width).sum();
+                vec![
+                    (span.x, &span.text[..split_byte], before_width),
+                    (
+                        span.x + before_width.round() as i32 + shift,
+                        &span.text[split_byte..],
+                        after_width,
+                    ),
+                ]
+            }
+            None => vec![(span.x + shift, span.text.as_str(), span.width)],
+        };
+        let weight = if span.style.weight > 0 {
+            span.style.weight
+        } else if span.style.bold {
+            BOLD_WEIGHT
+        } else {
+            0
+        };
+        for (x, run_text, run_width) in runs {
+            if run_text.is_empty() {
+                continue;
+            }
+            frame.text_styled(
+                x,
+                baseline,
+                run_text.to_owned(),
+                span.font_size,
+                color,
+                None,
+                weight,
+                span.style.italic,
             );
+            if span.style.strike {
+                frame.line(
+                    x,
+                    baseline - 4,
+                    x + run_width as i32,
+                    baseline - 4,
+                    1,
+                    pl_theme::TEXT_MUTED,
+                );
+            }
         }
     }
 
-    if let Some(offset) = cursor {
-        if let Some(point) = offset_to_point(layout, offset) {
-            let baseline = point.baseline + y_offset;
-            if !preedit.is_empty() {
-                frame.text(
-                    point.x,
-                    baseline,
-                    preedit.to_owned(),
-                    point.font_size,
-                    pl_theme::ACCENT,
-                    None,
-                );
-            }
-            let bounds = CaretBounds::text_band(point.font_size);
-            let caret_top = baseline + bounds.top;
-            caret_with_ime(
-                frame,
+    if let Some(point) = cursor.and_then(|offset| offset_to_point(layout, offset)) {
+        let baseline = point.baseline + y_offset;
+        let preedit_width = insert.map_or(0, |insert| insert.width);
+        if !preedit.is_empty() {
+            frame.text(
                 point.x,
-                caret_top,
-                baseline + bounds.bottom,
-                bounds.height(),
-                pl_theme::CURSOR,
+                baseline,
+                preedit.to_owned(),
+                point.font_size,
+                pl_theme::ACCENT,
+                None,
             );
         }
+        let bounds = CaretBounds::text_band(point.font_size);
+        let caret_top = baseline + bounds.top;
+        caret_with_ime(
+            frame,
+            point.x + preedit_width,
+            caret_top,
+            baseline + bounds.bottom,
+            bounds.height(),
+            pl_theme::CURSOR,
+        );
     }
 }
 
@@ -3482,6 +3575,7 @@ mod tests {
             "",
             None,
             &[],
+            &mut rr_text::ApproxMeasurer,
         );
         let right = block.x + block.width;
         let lines: Vec<(i32, i32)> = frame
@@ -3543,6 +3637,7 @@ mod tests {
             "",
             Some((blank, blank + 1)),
             &[],
+            &mut rr_text::ApproxMeasurer,
         );
         let selection_rects: Vec<_> = frame
             .commands
@@ -3576,6 +3671,7 @@ mod tests {
             "",
             Some((0, source.len() - 1)),
             &[],
+            &mut rr_text::ApproxMeasurer,
         );
         let first = laid
             .spans
@@ -3632,6 +3728,7 @@ mod tests {
             "",
             Some((blank - 1, blank)),
             &[],
+            &mut rr_text::ApproxMeasurer,
         );
         let selection_rects: Vec<_> = frame
             .commands
@@ -3818,6 +3915,7 @@ mod tests {
             "",
             None,
             &[],
+            &mut rr_text::ApproxMeasurer,
         );
         assert!(frame.commands.iter().any(|command| matches!(
             command,
@@ -3906,6 +4004,7 @@ mod tests {
             "",
             None,
             &[],
+            &mut rr_text::ApproxMeasurer,
         );
         let verticals: Vec<(i32, i32, i32)> = frame
             .commands
@@ -3977,6 +4076,7 @@ mod tests {
             "",
             None,
             &[],
+            &mut rr_text::ApproxMeasurer,
         );
         let bar = quotes[0].quote_bars[0];
         let ends: Vec<(i32, i32)> = frame
@@ -4047,6 +4147,7 @@ mod tests {
             "",
             None,
             &[],
+            &mut rr_text::ApproxMeasurer,
         );
         let bar_x = quotes[1].quote_bars[0].x;
         let segments: Vec<(i32, i32)> = frame
@@ -4125,6 +4226,96 @@ mod tests {
     }
 
     #[test]
+    fn preedit_moves_caret_and_ime_anchor_past_composing_text() {
+        let source = "hello\n";
+        let doc = pl_markdown::parse(source);
+        let rect = RectI::new(0, 0, 600, 400);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, rect, 0, &mut measurer);
+        let caret = offset_to_point(&laid, 2).expect("caret point");
+        let composing = "nd";
+        let composing_width = measurer.measure(composing, caret.font_size, None);
+
+        let mut frame = Frame::new();
+        draw(
+            &mut frame,
+            &laid,
+            rect,
+            0,
+            Some(2),
+            composing,
+            None,
+            &[],
+            &mut measurer,
+        );
+
+        let expected = caret.x + composing_width.round() as i32;
+        let caret_rect = frame
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::FillRect { rect, color } if *color == pl_theme::CURSOR => Some(*rect),
+                _ => None,
+            })
+            .expect("caret rect");
+        assert_eq!(caret_rect.x, expected);
+        assert_eq!(frame.ime_cursor.expect("IME anchor").x, expected);
+        assert!(frame.commands.iter().any(|command| matches!(
+            command,
+            DrawCommand::Text { text, color, .. }
+                if text == composing && *color == pl_theme::ACCENT
+        )));
+    }
+
+    #[test]
+    fn preedit_inserts_inline_without_overlapping_trailing_text() {
+        let source = "hello\n";
+        let doc = pl_markdown::parse(source);
+        let rect = RectI::new(0, 0, 600, 400);
+        let mut measurer = rr_text::ApproxMeasurer;
+        let laid = layout(&doc, source, rect, 0, &mut measurer);
+        let caret = offset_to_point(&laid, 2).expect("caret point");
+        let composing = "nd";
+        let composing_width = measurer.measure(composing, caret.font_size, None).round() as i32;
+
+        let mut frame = Frame::new();
+        draw(
+            &mut frame,
+            &laid,
+            rect,
+            0,
+            Some(2),
+            composing,
+            None,
+            &[],
+            &mut measurer,
+        );
+
+        let at = |value: &str| {
+            frame
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    DrawCommand::Text { text, x, .. } if text == value => Some(*x),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text run {value:?}"))
+        };
+        assert_eq!(at("he"), laid.spans[0].x);
+        assert_eq!(at(composing), caret.x);
+        assert_eq!(at("llo"), caret.x + composing_width);
+        let caret_rect = frame
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::FillRect { rect, color } if *color == pl_theme::CURSOR => Some(*rect),
+                _ => None,
+            })
+            .expect("caret rect");
+        assert_eq!(caret_rect.x, caret.x + composing_width);
+    }
+
+    #[test]
     fn caret_height_matches_selection_background() {
         for (source, offset, selection, font_size) in [
             ("Body text\n", 2, (0, 4), pl_theme::body_font_size()),
@@ -4143,6 +4334,7 @@ mod tests {
                 "",
                 Some(selection),
                 &[],
+                &mut rr_text::ApproxMeasurer,
             );
             let background = frame
                 .commands
@@ -4192,6 +4384,7 @@ mod tests {
             "",
             None,
             &[],
+            &mut rr_text::ApproxMeasurer,
         );
         let background = frame
             .commands
@@ -4349,7 +4542,17 @@ mod tests {
         let rect = RectI::new(0, 0, 600, 200);
         let laid = layout(&doc, &source, rect, 0, &mut rr_text::ApproxMeasurer);
         let mut frame = Frame::new();
-        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+        draw(
+            &mut frame,
+            &laid,
+            rect,
+            0,
+            None,
+            "",
+            None,
+            &[],
+            &mut rr_text::ApproxMeasurer,
+        );
         let drawn = frame
             .commands
             .iter()
@@ -4372,7 +4575,17 @@ mod tests {
         let rect = RectI::new(0, 0, 600, 200);
         let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
         let mut frame = Frame::new();
-        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+        draw(
+            &mut frame,
+            &laid,
+            rect,
+            0,
+            None,
+            "",
+            None,
+            &[],
+            &mut rr_text::ApproxMeasurer,
+        );
 
         let has_bold = frame.commands.iter().any(|command| {
             matches!(
@@ -4397,7 +4610,17 @@ mod tests {
         let rect = RectI::new(0, 0, 600, 400);
         let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
         let mut frame = Frame::new();
-        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+        draw(
+            &mut frame,
+            &laid,
+            rect,
+            0,
+            None,
+            "",
+            None,
+            &[],
+            &mut rr_text::ApproxMeasurer,
+        );
 
         let mut weights = Vec::new();
         for title in ["One", "Two", "Three", "Four", "Five", "Six"] {
@@ -4427,7 +4650,17 @@ mod tests {
         let rect = RectI::new(0, 0, 600, 200);
         let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
         let mut frame = Frame::new();
-        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+        draw(
+            &mut frame,
+            &laid,
+            rect,
+            0,
+            None,
+            "",
+            None,
+            &[],
+            &mut rr_text::ApproxMeasurer,
+        );
 
         let has_italic = frame.commands.iter().any(|command| {
             matches!(
@@ -4472,7 +4705,17 @@ mod tests {
         );
 
         let mut frame = Frame::new();
-        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+        draw(
+            &mut frame,
+            &laid,
+            rect,
+            0,
+            None,
+            "",
+            None,
+            &[],
+            &mut rr_text::ApproxMeasurer,
+        );
         let has_glyph = frame.commands.iter().any(
             |command| matches!(command, DrawCommand::Text { text, math: true, .. } if text == "E"),
         );
@@ -4489,7 +4732,17 @@ mod tests {
         let rect = RectI::new(0, 0, 600, 200);
         let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
         let mut frame = Frame::new();
-        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+        draw(
+            &mut frame,
+            &laid,
+            rect,
+            0,
+            None,
+            "",
+            None,
+            &[],
+            &mut rr_text::ApproxMeasurer,
+        );
 
         let variable = frame.commands.iter().find_map(|command| match command {
             DrawCommand::Text {
@@ -4529,7 +4782,17 @@ mod tests {
         let rect = RectI::new(0, 0, 600, 200);
         let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
         let mut frame = Frame::new();
-        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+        draw(
+            &mut frame,
+            &laid,
+            rect,
+            0,
+            None,
+            "",
+            None,
+            &[],
+            &mut rr_text::ApproxMeasurer,
+        );
 
         let alpha_italic = frame.commands.iter().find_map(|command| match command {
             DrawCommand::Text {
@@ -4578,7 +4841,17 @@ mod tests {
             "a block formula should be taller than a normal line"
         );
         let mut frame = Frame::new();
-        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+        draw(
+            &mut frame,
+            &laid,
+            rect,
+            0,
+            None,
+            "",
+            None,
+            &[],
+            &mut rr_text::ApproxMeasurer,
+        );
         let has_rule = frame
             .commands
             .iter()
@@ -4626,7 +4899,17 @@ mod tests {
         let rect = RectI::new(0, 0, 600, 200);
         let laid = layout(&doc, source, rect, 0, &mut rr_text::ApproxMeasurer);
         let mut frame = Frame::new();
-        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+        draw(
+            &mut frame,
+            &laid,
+            rect,
+            0,
+            None,
+            "",
+            None,
+            &[],
+            &mut rr_text::ApproxMeasurer,
+        );
 
         let red = frame.commands.iter().any(|command| {
             matches!(
@@ -4709,7 +4992,17 @@ mod tests {
             .any(|span| span.text.contains("content one")));
 
         let mut frame = Frame::new();
-        draw(&mut frame, &collapsed, rect, 0, None, "", None, &[]);
+        draw(
+            &mut frame,
+            &collapsed,
+            rect,
+            0,
+            None,
+            "",
+            None,
+            &[],
+            &mut rr_text::ApproxMeasurer,
+        );
         let triangle = frame
             .commands
             .iter()
@@ -4769,7 +5062,17 @@ mod tests {
         );
 
         let mut frame = Frame::new();
-        draw(&mut frame, &laid, rect, 0, None, "", None, &[]);
+        draw(
+            &mut frame,
+            &laid,
+            rect,
+            0,
+            None,
+            "",
+            None,
+            &[],
+            &mut rr_text::ApproxMeasurer,
+        );
         let keyword_color = frame.commands.iter().find_map(|command| match command {
             DrawCommand::Text { text, color, .. } if text == "fn" => Some(*color),
             _ => None,
@@ -5192,6 +5495,7 @@ mod tests {
             "",
             None,
             &[],
+            &mut rr_text::ApproxMeasurer,
         );
         let bar = quote.quote_bars[0];
         let covers = frame.commands.iter().any(|command| match command {
@@ -5411,6 +5715,7 @@ mod tests {
             "",
             None,
             &[],
+            &mut rr_text::ApproxMeasurer,
         );
 
         let images: Vec<_> = frame

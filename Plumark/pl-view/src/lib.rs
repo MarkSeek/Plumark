@@ -1385,7 +1385,7 @@ fn draw_layout(
                             .chat_message_selection
                             .filter(|selection| selection.message == index)
                             .map(|selection| selection.range());
-                        wysiwyg::draw(frame, &layout, rect, 0, None, "", selection, &[]);
+                        wysiwyg::draw(frame, &layout, rect, 0, None, "", selection, &[], measurer);
                     }
                     layout.height.saturating_sub(40).max(20)
                 })
@@ -1432,6 +1432,7 @@ fn draw_layout(
             content,
             focus.is_focused(ids::WYSIWYG_PANE),
             &journal_layout,
+            measurer,
         );
     } else if state.is_calendar_active() {
         let content = content_rect(state);

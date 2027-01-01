@@ -573,6 +573,13 @@ pub fn draw_source(
     );
     let cursor_visual =
         cursor_visual_index(&visuals, state.active_editor.cursor_line, cursor_in_line);
+    let preedit = &state.active_editor.editor_preedit;
+    let preedit_width = if preedit.is_empty() {
+        0.0
+    } else {
+        measurer.measure(preedit, pl_theme::body_font_size(), None)
+    };
+    let preedit_insert = (!preedit.is_empty()).then_some((cursor_in_line, preedit_width));
 
     for visual_index in first_visual..last_visual {
         let visual = &visuals[visual_index];
@@ -637,7 +644,15 @@ pub fn draw_source(
                     .contains(&offset)
                     .then_some(text_x as f32)
             } else if offset >= seg_start && offset <= seg_end {
-                Some(text_x as f32 + layout.prefix_width(visual_index, offset - line_offset))
+                let shift =
+                    if visual_index == cursor_visual && offset - line_offset >= cursor_in_line {
+                        preedit_width
+                    } else {
+                        0.0
+                    };
+                Some(
+                    text_x as f32 + layout.prefix_width(visual_index, offset - line_offset) + shift,
+                )
             } else {
                 None
             }
@@ -669,12 +684,22 @@ pub fn draw_source(
             segment,
             style.base,
             token_colors,
+            if visual_index == cursor_visual {
+                preedit_insert
+            } else {
+                None
+            },
         );
         if visual.start == 0 {
             if let Some((prefix, color)) = style.prefix {
+                let prefix_shift = if visual_index == cursor_visual && cursor_in_line == 0 {
+                    preedit_width.round() as i32
+                } else {
+                    0
+                };
                 text(
                     frame,
-                    text_x,
+                    text_x + prefix_shift,
                     baseline,
                     prefix,
                     pl_theme::body_font_size(),
@@ -686,18 +711,18 @@ pub fn draw_source(
         if visual_index == cursor_visual {
             let before_end = cursor_in_line.min(visual.end);
             let advance = layout.prefix_width(cursor_visual, before_end);
-            if !state.active_editor.editor_preedit.is_empty() {
+            if !preedit.is_empty() {
                 text(
                     frame,
                     text_x + advance as i32,
                     baseline,
-                    &state.active_editor.editor_preedit,
+                    preedit,
                     pl_theme::body_font_size(),
                     pl_theme::ACCENT,
                 );
             }
             if focused {
-                let caret_x = text_x + advance as i32;
+                let caret_x = text_x + advance as i32 + preedit_width.round() as i32;
                 caret_with_ime(
                     frame,
                     caret_x,
@@ -726,6 +751,8 @@ pub fn draw_source(
 }
 
 /// Split the text of a visual line by token color; uncolored bytes keep the line's base color.
+/// When `preedit_insert` is set, bytes at or after its insertion point shift right by its width
+/// so composing IME text is inserted inline instead of painted over existing characters.
 fn draw_source_segment(
     frame: &mut Frame,
     layout: &SourceLayout,
@@ -736,6 +763,7 @@ fn draw_source_segment(
     segment: &str,
     base_color: Color,
     colors: &[Option<Color>],
+    preedit_insert: Option<(usize, f32)>,
 ) {
     let font = pl_theme::body_font_size();
     let mut start = 0;
@@ -751,8 +779,19 @@ fn draw_source_segment(
         while end < segment.len() && !segment.is_char_boundary(end) {
             end += 1;
         }
+        if let Some((insert, _)) = preedit_insert {
+            let insert_rel = insert.saturating_sub(visual.start);
+            if insert_rel > start && insert_rel < end {
+                end = insert_rel;
+            }
+        }
         let run = &segment[start..end];
-        let x = text_x + layout.prefix_width(visual_index, visual.start + start) as i32;
+        let run_source = visual.start + start;
+        let shift = match preedit_insert {
+            Some((insert, width)) if run_source >= insert => width.round() as i32,
+            _ => 0,
+        };
+        let x = text_x + layout.prefix_width(visual_index, run_source) as i32 + shift;
         text(frame, x, baseline, run, font, color.unwrap_or(base_color));
         start = end;
     }
@@ -915,6 +954,86 @@ mod tests {
             selection_rects[0].height,
             SOURCE_ASCENT + SOURCE_DESCENT + pl_theme::SELECTION_PADDING_Y * 2
         );
+    }
+
+    #[test]
+    fn preedit_moves_caret_and_ime_anchor_past_composing_text() {
+        let mut state = AppState::default();
+        state.resize(1112, 647);
+        state.active_editor.lines = vec!["hello".to_owned()].into();
+        state.set_mode(pl_core::ViewMode::Source);
+        state.active_editor.cursor_col = 2;
+        state.set_editor_preedit("nd".to_owned());
+
+        let (source, _) = crate::panes(&state);
+        let cache = SourceLayoutCache::new();
+        let mut measurer = ApproxMeasurer;
+        let mut frame = Frame::new();
+        frame.begin();
+        draw_source(&mut frame, source, &state, true, &cache, &mut measurer);
+
+        let text_x = crate::editor_text_rect(source).x + pl_theme::SOURCE_GUTTER_WIDTH;
+        let before = measurer.measure("he", pl_theme::body_font_size(), None);
+        let composing = measurer.measure("nd", pl_theme::body_font_size(), None);
+        let expected = text_x + before as i32 + composing.round() as i32;
+        let caret = frame
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::FillRect { rect, color } if *color == pl_theme::CURSOR => Some(*rect),
+                _ => None,
+            })
+            .expect("caret rect");
+        assert_eq!(caret.x, expected);
+        assert_eq!(frame.ime_cursor.expect("IME anchor").x, expected);
+        assert!(frame.commands.iter().any(|command| matches!(
+            command,
+            DrawCommand::Text { text, color, .. }
+                if text == "nd" && *color == pl_theme::ACCENT
+        )));
+    }
+
+    #[test]
+    fn preedit_inserts_inline_without_overlapping_trailing_text() {
+        let mut state = AppState::default();
+        state.resize(1112, 647);
+        state.active_editor.lines = vec!["hello".to_owned()].into();
+        state.set_mode(pl_core::ViewMode::Source);
+        state.active_editor.cursor_col = 2;
+        state.set_editor_preedit("nd".to_owned());
+
+        let (source, _) = crate::panes(&state);
+        let cache = SourceLayoutCache::new();
+        let mut measurer = ApproxMeasurer;
+        let mut frame = Frame::new();
+        frame.begin();
+        draw_source(&mut frame, source, &state, true, &cache, &mut measurer);
+
+        let text_x = crate::editor_text_rect(source).x + pl_theme::SOURCE_GUTTER_WIDTH;
+        let before = measurer.measure("he", pl_theme::body_font_size(), None);
+        let composing = measurer.measure("nd", pl_theme::body_font_size(), None);
+        let at = |value: &str| {
+            frame
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    DrawCommand::Text { text, x, .. } if text == value => Some(*x),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text run {value:?}"))
+        };
+        assert_eq!(at("he"), text_x);
+        assert_eq!(at("nd"), text_x + before as i32);
+        assert_eq!(at("llo"), text_x + before as i32 + composing.round() as i32);
+        let caret = frame
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::FillRect { rect, color } if *color == pl_theme::CURSOR => Some(*rect),
+                _ => None,
+            })
+            .expect("caret rect");
+        assert!(caret.x >= at("llo"));
     }
 
     #[test]

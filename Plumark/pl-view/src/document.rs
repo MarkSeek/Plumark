@@ -238,6 +238,7 @@ pub fn draw_document(
         &state.active_editor.wysiwyg_preedit,
         state.selection_range(),
         &state.search_matches_in_active_doc(),
+        measurer,
     );
     frame.pop_clip();
 

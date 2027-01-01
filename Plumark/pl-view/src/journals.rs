@@ -141,6 +141,7 @@ pub fn draw(
     rect: RectI,
     focused: bool,
     layout: &JournalLayout,
+    measurer: &mut dyn TextMeasurer,
 ) {
     let Some(journals) = state.journals() else {
         return;
@@ -255,6 +256,7 @@ pub fn draw(
                 None
             },
             &[],
+            measurer,
         );
         frame.pop_clip();
     }
@@ -422,7 +424,14 @@ mod tests {
         let caret = wysiwyg::offset_to_point(&layout.sections[0].doc_layout, 0)
             .expect("empty journal caret anchor");
         let mut frame = Frame::new();
-        draw(&mut frame, &state, rect, true, &layout);
+        draw(
+            &mut frame,
+            &state,
+            rect,
+            true,
+            &layout,
+            &mut rr_text::ApproxMeasurer,
+        );
 
         let placeholder = frame.commands.iter().find_map(|command| match command {
             rr_frame::DrawCommand::Text {
@@ -440,7 +449,14 @@ mod tests {
     fn task_checkbox_registers_hit_region() {
         let (state, layout, rect) = layout_with_body("- [ ] task");
         let mut frame = Frame::new();
-        draw(&mut frame, &state, rect, false, &layout);
+        draw(
+            &mut frame,
+            &state,
+            rect,
+            false,
+            &layout,
+            &mut rr_text::ApproxMeasurer,
+        );
         assert!(frame
             .hits
             .regions()
