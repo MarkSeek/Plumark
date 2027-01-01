@@ -3,8 +3,7 @@
 //! Both the toolbar and dialog are drawn in logical pixel coordinates, with hit regions registered last to ensure they sit above the editing area.
 
 use pl_core::{ids, AppState, LinkEditField};
-use rr_core::RectI;
-use rr_core::WidgetId;
+use rr_core::{Color, RectI, WidgetId};
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
 use rr_widget::{
@@ -26,13 +25,14 @@ const FONT: f32 = pl_theme::FONT_HINT;
 const META_FONT: f32 = pl_theme::FONT_META;
 
 /// Link toolbar height.
-pub const TOOLBAR_HEIGHT: i32 = 40;
-const BAR_HEIGHT: i32 = 30;
-const BUTTON_SIZE: i32 = 30;
-const ICON_SIZE: i32 = 17;
-const BUTTON_GAP: i32 = 3;
-const OUTER_PADDING: i32 = 5;
-const SEPARATOR_WIDTH: i32 = 6;
+pub const TOOLBAR_HEIGHT: i32 = 34;
+const PANEL_RADIUS: i32 = 7;
+const BAR_HEIGHT: i32 = 26;
+const BUTTON_SIZE: i32 = 26;
+const ICON_SIZE: i32 = 15;
+const BUTTON_GAP: i32 = 2;
+const OUTER_PADDING: i32 = 4;
+const SEPARATOR_WIDTH: i32 = 5;
 /// Button order corresponds one-to-one with `pl_core::ids::LINK_TOOLBAR_ITEMS`.
 const ICONS: [Icon; 4] = [Icon::Link, Icon::Edit, Icon::Copy, Icon::TabClose];
 /// Screen-reader/tooltip names for the buttons; only icons are drawn.
@@ -103,19 +103,37 @@ pub fn save_button_rect(dialog: RectI) -> RectI {
 
 /// Draw the link floating toolbar and register button hit regions.
 pub fn draw_link_toolbar(frame: &mut Frame, state: &AppState, rect: RectI) {
-    outlined_panel(frame, rect, 8, pl_theme::ELEVATED, pl_theme::BORDER);
+    // Soft drop shadow so the toolbar reads as floating above the text, like the dialogs.
+    frame.round_rect(
+        RectI::new(rect.x + 2, rect.y + 3, rect.width, rect.height),
+        PANEL_RADIUS,
+        Color::rgba(0, 0, 0, 70),
+    );
+    outlined_panel(
+        frame,
+        rect,
+        PANEL_RADIUS,
+        pl_theme::ELEVATED,
+        pl_theme::BORDER,
+    );
     let buttons = button_rects(rect);
     let separator_x = buttons[1].right() + BUTTON_GAP / 2 + SEPARATOR_WIDTH / 2;
     vline(
         frame,
         separator_x,
-        rect.y + 8,
-        rect.height - 16,
-        pl_theme::BORDER,
+        rect.y + 7,
+        rect.height - 14,
+        pl_theme::DIVIDER,
     );
     for (index, button) in buttons.into_iter().enumerate() {
         let id = ids::LINK_TOOLBAR_ITEMS[index];
-        let style = toolbar_button_style(FONT);
+        // "Open Link" is the primary action and keeps the theme's link color.
+        let mut style = toolbar_button_style(FONT);
+        if index == 0 {
+            style.text_color = pl_theme::LINK;
+            style.hover_text_color = pl_theme::LINK;
+            style.pressed_text_color = pl_theme::LINK;
+        }
         widget_button(
             frame,
             Some(id),
