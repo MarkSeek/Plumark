@@ -516,6 +516,7 @@ impl Builder {
         next.bold |= style.bold;
         next.italic |= style.italic;
         next.strike |= style.strike;
+        next.underline |= style.underline;
         next.code |= style.code;
         next.link |= style.link;
         next.sub |= style.sub;

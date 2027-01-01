@@ -97,6 +97,7 @@ pub fn inline_tag(html: &str) -> Option<InlineTag> {
         "code" => style.code = true,
         "sub" => style.sub = true,
         "sup" => style.sup = true,
+        "u" => style.underline = true,
         _ => {}
     }
     apply_style_attribute(tag.attrs, &mut style);
@@ -139,8 +140,12 @@ fn apply_style_attribute(attrs: &str, style: &mut SpanStyle) {
                 }
             }
             "text-decoration" | "text-decoration-line" => {
-                if value.to_ascii_lowercase().contains("line-through") {
+                let decoration = value.to_ascii_lowercase();
+                if decoration.contains("line-through") {
                     style.strike = true;
+                }
+                if decoration.contains("underline") {
+                    style.underline = true;
                 }
             }
             _ => {}
@@ -730,6 +735,7 @@ impl BlockParser {
             "code" => style.code = true,
             "sub" => style.sub = true,
             "sup" => style.sup = true,
+            "u" => style.underline = true,
             _ => {}
         }
         apply_style_attribute(tag.attrs, &mut style);
@@ -836,6 +842,7 @@ fn merge_style(base: &mut SpanStyle, next: SpanStyle) {
     base.bold |= next.bold;
     base.italic |= next.italic;
     base.strike |= next.strike;
+    base.underline |= next.underline;
     base.code |= next.code;
     base.sub |= next.sub;
     base.sup |= next.sup;
@@ -866,6 +873,16 @@ mod tests {
         assert_eq!(inline_tag("</b>"), Some(InlineTag::Close("strong")));
         assert_eq!(inline_tag("<br>"), Some(InlineTag::Break));
         assert_eq!(inline_tag("<div>"), None);
+        assert_eq!(
+            inline_tag("<u>"),
+            Some(InlineTag::Open {
+                name: "u",
+                style: SpanStyle {
+                    underline: true,
+                    ..SpanStyle::PLAIN
+                }
+            })
+        );
     }
 
     #[test]

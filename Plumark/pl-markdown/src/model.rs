@@ -41,6 +41,8 @@ pub struct SpanStyle {
     pub weight: u8,
     pub italic: bool,
     pub strike: bool,
+    /// HTML `<u>` and `text-decoration: underline`.
+    pub underline: bool,
     pub code: bool,
     pub link: bool,
     /// HTML `<sub>`: drawn with subscript glyphs.
@@ -66,6 +68,7 @@ impl SpanStyle {
         weight: 0,
         italic: false,
         strike: false,
+        underline: false,
         code: false,
         link: false,
         sub: false,

@@ -3228,6 +3228,16 @@ pub fn draw(
                 weight,
                 span.style.italic,
             );
+            if span.style.underline {
+                frame.line(
+                    x,
+                    baseline + 2,
+                    x + run_width as i32,
+                    baseline + 2,
+                    1,
+                    color,
+                );
+            }
             if span.style.strike {
                 frame.line(
                     x,
