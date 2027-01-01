@@ -222,6 +222,7 @@ pub fn draw_document(
         state.settings.values.show_remote_images,
         &state.active_editor.collapsed_details,
         state.active_editor.details_revision,
+        state.active_editor.pending_hard_break,
     );
 
     frame.push_clip(text_rect);
@@ -332,6 +333,7 @@ pub fn content_height(
             state.settings.values.show_remote_images,
             &state.active_editor.collapsed_details,
             state.active_editor.details_revision,
+            state.active_editor.pending_hard_break,
         )
         .height
 }
@@ -538,6 +540,7 @@ mod tests {
             state.settings.values.show_remote_images,
             &state.active_editor.collapsed_details,
             state.active_editor.details_revision,
+            state.active_editor.pending_hard_break,
         );
         let block = &layout.blocks[0];
         let span = layout
@@ -618,6 +621,7 @@ mod tests {
             state.settings.values.show_remote_images,
             &state.active_editor.collapsed_details,
             state.active_editor.details_revision,
+            state.active_editor.pending_hard_break,
         );
         let heading_block = &layout.blocks[0];
         let heading_span = layout
@@ -687,6 +691,7 @@ mod tests {
             state.settings.values.show_remote_images,
             &state.active_editor.collapsed_details,
             state.active_editor.details_revision,
+            state.active_editor.pending_hard_break,
         );
         let (baseline, font_size) = block_first_line(&layout, &layout.blocks[0]);
         let first_center = baseline - (font_size * 0.36).round() as i32;

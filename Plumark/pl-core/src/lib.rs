@@ -12,6 +12,7 @@ pub mod mock;
 pub mod search;
 pub mod settings;
 pub mod slash_menu;
+pub mod source_lines;
 pub mod vault;
 
 use std::{
@@ -852,39 +853,6 @@ impl std::ops::DerefMut for EditorLines {
     }
 }
 
-/// Whether `offset` sits on the implicit empty line a paragraph's trailing hard break renders in
-/// front of a single paragraph-separator newline. Typing there must materialize the line with its
-/// own newline, otherwise the text would consume the separator and merge the following paragraph.
-fn is_implicit_hard_break_line(source: &str, offset: usize) -> bool {
-    if offset == 0 || offset >= source.len() {
-        return false;
-    }
-    let bytes = source.as_bytes();
-    let previous_content_end =
-        if offset >= 2 && bytes[offset - 2] == b'\r' && bytes[offset - 1] == b'\n' {
-            offset - 2
-        } else if bytes[offset - 1] == b'\n' {
-            offset - 1
-        } else {
-            return false;
-        };
-    let rest = &source[offset..];
-    let next = if let Some(after) = rest.strip_prefix("\r\n") {
-        after
-    } else if let Some(after) = rest.strip_prefix('\n') {
-        after
-    } else {
-        return false;
-    };
-    if next.is_empty() || next.starts_with('\n') || next.starts_with("\r\n") {
-        return false;
-    }
-    let previous_start = source[..previous_content_end]
-        .rfind('\n')
-        .map_or(0, |index| index + 1);
-    source[previous_start..previous_content_end].ends_with("  ")
-}
-
 /// Per-open-file editor state: source lines, caret, selection, scroll, IME preedit, folds, and undo history.
 ///
 /// Every tab owns one `Editor`; switching tabs swaps the active editor rather than resetting state.
@@ -908,6 +876,8 @@ pub struct Editor {
     pub doc_scroll_y: i32,
     /// Byte offset in the source of the WYSIWYG caret.
     pub wysiwyg_cursor: usize,
+    /// Source offset of a visual-only Shift+Enter line that has not been written to the source yet.
+    pub pending_hard_break: Option<usize>,
     pub wysiwyg_preedit: String,
     pub wysiwyg_scroll_y: i32,
     /// Collapsed HTML `<details>` elements, keyed by the tag's byte offset in the source.
@@ -944,6 +914,7 @@ impl Editor {
             editor_preedit: String::new(),
             doc_scroll_y: 0,
             wysiwyg_cursor: 0,
+            pending_hard_break: None,
             wysiwyg_preedit: String::new(),
             wysiwyg_scroll_y: 0,
             collapsed_details: HashSet::new(),
@@ -963,6 +934,7 @@ impl Editor {
 
     /// Switch which pane receives input, keeping the two caret representations synchronized.
     pub fn set_active_pane(&mut self, pane: EditorPane) {
+        self.pending_hard_break = None;
         if self.active_pane == pane {
             return;
         }
@@ -976,6 +948,7 @@ impl Editor {
         self.text_pointer.end_drag();
         self.editor_preedit.clear();
         self.wysiwyg_preedit.clear();
+        self.pending_hard_break = None;
     }
     /// Whether undoable/redoable operations exist, used to gray out context-menu entries.
     pub fn can_undo(&self) -> bool {
@@ -1110,6 +1083,7 @@ impl Editor {
                 .selection
                 .map(|selection| selection.anchor)
                 .unwrap_or(self.wysiwyg_cursor);
+            self.pending_hard_break = None;
             self.selection = Some(TextSelection {
                 anchor,
                 head: offset,
@@ -1125,6 +1099,7 @@ impl Editor {
         let source = self.source_str();
         let start = clamp_char_boundary(source, start);
         let end = clamp_char_boundary(source, end.max(start));
+        self.pending_hard_break = None;
         self.selection = Some(TextSelection {
             anchor: start,
             head: end,
@@ -1161,6 +1136,9 @@ impl Editor {
         self.wysiwyg_cursor = offset;
         self.cursor_line = line;
         self.cursor_col = col;
+        if self.pending_hard_break != Some(offset) {
+            self.pending_hard_break = None;
+        }
     }
 
     pub fn insert_text(&mut self, text: &str) {
@@ -1259,10 +1237,22 @@ impl Editor {
         if text.is_empty() {
             return self.wysiwyg_cursor;
         }
+        if let Some(pending) = self.pending_hard_break.take() {
+            if offset == pending
+                && self.selection_range().is_none()
+                && !text.contains('\n')
+                && !text.contains('\r')
+            {
+                let replacement = format!("  \n{text}");
+                let cursor = pending + replacement.len();
+                self.replace_document_range(pending, pending, &replacement);
+                return cursor;
+            }
+        }
         if self.selection_range().is_none()
             && !text.contains('\n')
             && !text.contains('\r')
-            && is_implicit_hard_break_line(self.source_str(), offset)
+            && source_lines::is_hard_break_continuation_line(self.source_str(), offset)
         {
             let cursor = offset + text.len();
             self.replace_document_range(offset, offset, &format!("{text}\n"));
@@ -1310,6 +1300,22 @@ impl Editor {
         self.lines.replace_range(start, end, &replacement);
         self.bump_revision();
         self.content_revision = self.content_revision.wrapping_add(1);
+    }
+
+    /// Show a visual-only hard line break at the caret without editing the source.
+    /// Returns false when a selection is active; the break is materialized when text is typed.
+    pub fn start_pending_hard_break(&mut self) -> bool {
+        if self.selection_range().is_some() {
+            return false;
+        }
+        let source = self.source_text();
+        let offset = clamp_char_boundary(&source, self.wysiwyg_cursor);
+        self.pending_hard_break = Some(offset);
+        true
+    }
+
+    pub fn clear_pending_hard_break(&mut self) {
+        self.pending_hard_break = None;
     }
 
     pub fn set_wysiwyg_cursor(&mut self, offset: usize) {
@@ -1514,6 +1520,7 @@ impl Editor {
         self.cursor_col = record.state.cursor_col;
         self.wysiwyg_cursor = record.state.wysiwyg_cursor;
         self.selection = record.state.selection;
+        self.pending_hard_break = None;
         self.last_edit = None;
     }
 

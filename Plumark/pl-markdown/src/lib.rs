@@ -5,6 +5,7 @@
 pub mod cache;
 pub mod html;
 pub mod incremental;
+pub mod lines;
 pub mod model;
 pub mod offset;
 pub mod parser;
@@ -14,6 +15,7 @@ pub use html::{inline_tag, InlineTag};
 pub use incremental::{
     block_local_safe, incremental_safe, localized_edit_boundaries, LocalizedEdit,
 };
+pub use lines::{BlankLine, DocumentLines};
 pub use model::{
     apply_heading_style, heading_weight, BlockContent, BlockKind, Footnote,
     FootnoteDefinitionMarker, FootnoteRole, HtmlColor, InlineSpan, RenderBlock, RenderDoc,

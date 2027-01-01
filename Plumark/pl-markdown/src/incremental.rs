@@ -254,6 +254,10 @@ fn common_prefix(a: &str, b: &str) -> usize {
     while offset < a.len() && offset < b.len() && a.as_bytes()[offset] == b.as_bytes()[offset] {
         offset += 1;
     }
+    // Distinct multi-byte characters can share leading bytes; never split a character.
+    while offset > 0 && !(a.is_char_boundary(offset) && b.is_char_boundary(offset)) {
+        offset -= 1;
+    }
     offset
 }
 
@@ -459,9 +463,25 @@ pub fn localized_edit_boundaries(previous_source: &str, source: &str) -> Option<
     let old_prefix_end = boundary_before(previous_source, old_edit_start)?;
     let old_suffix_start = boundary_after(previous_source, old_edit_end)?;
     let new_prefix_end = old_prefix_end;
-    let new_suffix_start = (old_suffix_start as isize + delta) as usize;
-    if new_suffix_start > source.len()
-        || source[..new_prefix_end] != previous_source[..old_prefix_end]
+    let shifted_suffix = old_suffix_start as isize + delta;
+    if shifted_suffix < 0 {
+        return None;
+    }
+    let new_suffix_start = shifted_suffix as usize;
+    // Shifting a previous source boundary by the byte delta can land inside a multi-byte
+    // character when the changed bytes have a different width than the replaced ones;
+    // reject such shifts instead of slicing at an invalid boundary.
+    if old_prefix_end > old_suffix_start
+        || new_prefix_end > new_suffix_start
+        || new_suffix_start > source.len()
+        || !previous_source.is_char_boundary(old_prefix_end)
+        || !previous_source.is_char_boundary(old_suffix_start)
+        || !source.is_char_boundary(new_prefix_end)
+        || !source.is_char_boundary(new_suffix_start)
+    {
+        return None;
+    }
+    if source[..new_prefix_end] != previous_source[..old_prefix_end]
         || source[new_suffix_start..] != previous_source[old_suffix_start..]
     {
         return None;
@@ -690,6 +710,31 @@ mod tests {
         assert!(!incremental_safe(
             "<details><summary>x</summary>y</details>"
         ));
+    }
+
+    #[test]
+    fn multibyte_edits_never_slice_inside_a_character() {
+        // Distinct CJK characters can share leading UTF-8 bytes.
+        assert_eq!(common_prefix("中", "串"), 0);
+        // Appending an ASCII digit after a multi-byte character previously shifted the suffix
+        // boundary into the middle of that character.
+        for (before, after) in [
+            ("段落", "段落1"),
+            ("中", "串"),
+            ("中文", "中文a"),
+            ("段落\n\n第二段", "段落\n\n第二段1"),
+        ] {
+            let _ = localized_edit_boundaries(before, after);
+            let owned = incremental_parse_owned(before, parse(before), after);
+            assert_eq!(
+                owned.blocks.len(),
+                parse(after).blocks.len(),
+                "{before:?} -> {after:?}"
+            );
+        }
+        let base = "# 标题\n\n中文段落\n\n结尾\n";
+        let after = base.replace("中文段落", "中文段落1");
+        assert_parity(base, &after);
     }
 
     #[test]

@@ -10,6 +10,11 @@ pub fn insert_at_cursor(state: &mut Editor, text: &str) {
 
 /// Deletes the character before the WYSIWYG cursor; deletes the whole selection if one exists.
 pub fn backspace_at_cursor(state: &mut Editor) {
+    if state.pending_hard_break.is_some() {
+        // Backspace on the visual-only Shift+Enter line removes that line without touching the source.
+        state.clear_pending_hard_break();
+        return;
+    }
     if let Some((start, end)) = state.selection_range() {
         state.delete_range(start, end);
         return;
@@ -42,6 +47,10 @@ pub fn backspace_at_cursor(state: &mut Editor) {
 
 /// Deletes the character after the WYSIWYG cursor; deletes the whole selection if one exists.
 pub fn delete_forward_at_cursor(state: &mut Editor) {
+    if state.pending_hard_break.is_some() {
+        state.clear_pending_hard_break();
+        return;
+    }
     if let Some((start, end)) = state.selection_range() {
         state.delete_range(start, end);
         return;
@@ -59,6 +68,7 @@ pub fn delete_forward_at_cursor(state: &mut Editor) {
 /// On Enter, continues list, task-list, or quote markers according to the current block;
 /// an empty marker line ends the block.
 pub fn newline_at_cursor(state: &mut Editor) {
+    state.clear_pending_hard_break();
     let source = state.source_text();
     let offset = state.wysiwyg_cursor.min(source.len());
     let (line, _) = state.line_col_from_byte(offset);
@@ -68,7 +78,7 @@ pub fn newline_at_cursor(state: &mut Editor) {
     if empty_block_prefix_len(current).is_some() {
         // Replace the marker line together with its trailing newline by a single newline,
         // which both ends the list and leaves the cursor at the start of the next line.
-        let replace_end = line_end + newline_len_at(&source, line_end);
+        let replace_end = line_end + pl_core::source_lines::line_break_len_at(&source, line_end);
         state.replace_document_bytes(line_start, replace_end, "\n");
         return;
     }
@@ -81,6 +91,7 @@ pub fn newline_at_cursor(state: &mut Editor) {
 /// Pressing Enter again when the current line has only a marker and no content clears the
 /// marker, ends the block, and moves the cursor to the new paragraph.
 pub fn paragraph_break_at_cursor(state: &mut Editor) {
+    state.clear_pending_hard_break();
     let source = state.source_text();
     let offset = state.wysiwyg_cursor.min(source.len());
     let (line, _) = state.line_col_from_byte(offset);
@@ -92,7 +103,7 @@ pub fn paragraph_break_at_cursor(state: &mut Editor) {
         // newline: the source becomes "list / blank line / new paragraph", and the cursor
         // naturally lands at the start of the new paragraph instead of staying on the
         // previous list or separator line.
-        let replace_end = line_end + newline_len_at(&source, line_end);
+        let replace_end = line_end + pl_core::source_lines::line_break_len_at(&source, line_end);
         state.replace_document_bytes(line_start, replace_end, "\n");
         return;
     }
@@ -105,10 +116,18 @@ pub fn paragraph_break_at_cursor(state: &mut Editor) {
     state.insert_text_at_byte(offset, &insertion);
 }
 
-/// Shift+Enter inserts a Markdown hard line break (two spaces plus a newline) within
-/// the same paragraph.
+/// Shift+Enter requests an in-paragraph visual line break at the caret. The break is only
+/// shown visually until a real character is typed, so the source stays clean and a blank
+/// source line cannot be confused with a paragraph separator.
 pub fn hard_break_at_cursor(state: &mut Editor) {
-    state.insert_text_at_byte(state.wysiwyg_cursor, "  \n");
+    if state.selection_range().is_none() {
+        if state.start_pending_hard_break() {
+            return;
+        }
+    }
+    let source = state.source_text();
+    let offset = state.wysiwyg_cursor.min(source.len());
+    state.insert_text_at_byte(offset, "  \n");
 }
 
 /// Toggles the task-list checkbox state of the current line.
@@ -218,19 +237,6 @@ pub fn is_empty_block_at_cursor(state: &Editor) -> bool {
     let line_start = state.byte_from_line_col(line, 0);
     let line_end = state.byte_from_line_col(line, usize::MAX);
     empty_block_prefix_len(&source[line_start..line_end]).is_some()
-}
-
-/// The length of the end-of-line newline starting at the current position; returns 0
-/// when there is no following line. Handles both LF and CRLF.
-fn newline_len_at(source: &str, index: usize) -> usize {
-    let bytes = source.as_bytes();
-    if bytes.get(index) == Some(&b'\r') && bytes.get(index + 1) == Some(&b'\n') {
-        2
-    } else if bytes.get(index) == Some(&b'\n') {
-        1
-    } else {
-        0
-    }
 }
 
 /// Derives the continuation prefix for the next line from the current line's text.
@@ -469,15 +475,21 @@ mod tests {
     }
 
     #[test]
-    fn hard_break_writes_two_spaces_and_newline() {
+    fn hard_break_mid_line_shows_pending_line_until_typing() {
         let mut state = Editor::empty(1);
         state.lines = vec!["Linebreak".to_owned()].into();
         state.set_wysiwyg_cursor("Line".len());
         hard_break_at_cursor(&mut state);
 
-        assert_eq!(state.lines, vec!["Line  ".to_owned(), "break".to_owned()]);
-        assert_eq!(state.source_text(), "Line  \nbreak");
-        assert_eq!(state.wysiwyg_cursor, "Line  \n".len());
+        assert_eq!(state.lines, vec!["Linebreak"]);
+        assert_eq!(state.pending_hard_break, Some("Line".len()));
+        assert_eq!(state.wysiwyg_cursor, "Line".len());
+
+        insert_at_cursor(&mut state, "X");
+        assert_eq!(state.lines, vec!["Line  ".to_owned(), "Xbreak".to_owned()]);
+        assert_eq!(state.source_text(), "Line  \nXbreak");
+        assert_eq!(state.pending_hard_break, None);
+        assert_eq!(state.wysiwyg_cursor, "Line  \nX".len());
     }
 
     #[test]
@@ -505,10 +517,86 @@ mod tests {
     }
 
     #[test]
-    fn typing_after_shift_enter_keeps_one_blank_separator() {
-        for initial in [
-            vec!["段落3".to_owned(), String::new(), "段落4".to_owned()],
-            vec!["段落3".to_owned(), "段落4".to_owned()],
+    fn hard_break_at_line_end_shows_pending_line_until_typing() {
+        for (initial, expected) in [
+            (
+                vec!["行1".to_owned(), "行2".to_owned(), "行3".to_owned()],
+                vec![
+                    "行1  ".to_owned(),
+                    "在".to_owned(),
+                    "行2".to_owned(),
+                    "行3".to_owned(),
+                ],
+            ),
+            (
+                vec![
+                    "行1".to_owned(),
+                    String::new(),
+                    "行2".to_owned(),
+                    "行3".to_owned(),
+                ],
+                vec![
+                    "行1  ".to_owned(),
+                    "在".to_owned(),
+                    String::new(),
+                    "行2".to_owned(),
+                    "行3".to_owned(),
+                ],
+            ),
+        ] {
+            let mut state = Editor::empty(1);
+            state.lines = initial.clone().into();
+            state.set_wysiwyg_cursor("行1".len());
+            hard_break_at_cursor(&mut state);
+
+            assert_eq!(state.lines, initial, "Shift+Enter must not edit the source");
+            assert_eq!(state.pending_hard_break, Some("行1".len()));
+            assert_eq!(state.wysiwyg_cursor, "行1".len());
+
+            insert_at_cursor(&mut state, "在");
+            assert_eq!(state.pending_hard_break, None);
+            assert_eq!(state.lines, expected);
+            assert_eq!(
+                state.wysiwyg_cursor,
+                state.byte_from_line_col(1, usize::MAX),
+                "caret must sit after the typed character"
+            );
+        }
+    }
+
+    #[test]
+    fn backspace_and_enter_cancel_pending_hard_break() {
+        let mut state = Editor::empty(1);
+        state.lines = vec!["行1".to_owned(), String::new(), "行2".to_owned()].into();
+        state.set_wysiwyg_cursor("行1".len());
+        hard_break_at_cursor(&mut state);
+        backspace_at_cursor(&mut state);
+        assert_eq!(state.lines, vec!["行1", "", "行2"]);
+        assert_eq!(state.pending_hard_break, None);
+        assert_eq!(state.wysiwyg_cursor, "行1".len());
+
+        hard_break_at_cursor(&mut state);
+        newline_at_cursor(&mut state);
+        assert_eq!(state.pending_hard_break, None);
+        assert_eq!(state.lines, vec!["行1", "", "", "行2"]);
+    }
+
+    #[test]
+    fn typing_after_shift_enter_keeps_separator_shape() {
+        for (initial, expected) in [
+            (
+                vec!["段落3".to_owned(), String::new(), "段落4".to_owned()],
+                vec![
+                    "段落3  ".to_owned(),
+                    "在大".to_owned(),
+                    String::new(),
+                    "段落4".to_owned(),
+                ],
+            ),
+            (
+                vec!["段落3".to_owned(), "段落4".to_owned()],
+                vec!["段落3  ".to_owned(), "在大".to_owned(), "段落4".to_owned()],
+            ),
         ] {
             let mut state = Editor::empty(1);
             state.lines = initial.into();
@@ -517,15 +605,7 @@ mod tests {
             insert_at_cursor(&mut state, "在");
             insert_at_cursor(&mut state, "大");
 
-            assert_eq!(
-                state.lines,
-                vec![
-                    "段落3  ".to_owned(),
-                    "在大".to_owned(),
-                    String::new(),
-                    "段落4".to_owned()
-                ]
-            );
+            assert_eq!(state.lines, expected);
         }
     }
 

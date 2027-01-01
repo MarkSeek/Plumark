@@ -463,6 +463,7 @@ pub fn wysiwyg_caret_anchor(
         state.settings.values.show_remote_images,
         &state.active_editor.collapsed_details,
         state.active_editor.details_revision,
+        state.active_editor.pending_hard_break,
     );
     let point = wysiwyg::offset_to_point(&layout, state.active_editor.wysiwyg_cursor)?;
     Some((
@@ -759,6 +760,7 @@ pub fn wysiwyg_hit_offset(
         measurer,
         &image_dirs(state),
         state.settings.values.show_remote_images,
+        state.active_editor.pending_hard_break,
     );
     // Layout is always in unscrolled coordinates; add the scroll offset to the hit point to reuse it.
     wysiwyg::hit_to_offset(
@@ -866,6 +868,7 @@ pub fn chat_message_hit_offset(
                 measurer,
                 &image_dirs(state),
                 state.settings.values.show_remote_images,
+                None,
             );
             wysiwyg::hit_to_offset(&layout, text, clamped)
         })
@@ -935,6 +938,7 @@ pub fn scroll_wysiwyg_to_offset(
         state.settings.values.show_remote_images,
         &state.active_editor.collapsed_details,
         state.active_editor.details_revision,
+        state.active_editor.pending_hard_break,
     );
     let target_y = layout_y_for_source_offset(&layout, offset) - text_rect.y;
     let preferred = (target_y - pane.height / 2).max(0);
@@ -995,6 +999,7 @@ fn ensure_wysiwyg_cursor_visible(
         state.settings.values.show_remote_images,
         &state.active_editor.collapsed_details,
         state.active_editor.details_revision,
+        state.active_editor.pending_hard_break,
     );
     let Some(point) = wysiwyg::offset_to_point(&layout, state.active_editor.wysiwyg_cursor) else {
         return;
@@ -1108,6 +1113,7 @@ fn wysiwyg_scroll_for_offset(
         measurer,
         &image_dirs(state),
         state.settings.values.show_remote_images,
+        state.active_editor.pending_hard_break,
     );
     (layout_y_for_source_offset(&layout, offset) - text_rect.y).max(0)
 }
@@ -1115,6 +1121,11 @@ fn wysiwyg_scroll_for_offset(
 /// Rendered vertical coordinate corresponding to a source offset.
 /// Blank lines are zero-width anchors in the rendered layout and must be matched exactly first, otherwise lookup falls back to the start of the document.
 fn layout_y_for_source_offset(layout: &wysiwyg::DocLayout, offset: usize) -> i32 {
+    if let Some((pending_offset, point)) = layout.pending_caret {
+        if pending_offset == offset {
+            return point.baseline - point.font_size as i32;
+        }
+    }
     for span in &layout.spans {
         if span.source.start == offset && span.source.end == offset {
             return span.baseline - span.font_size as i32;
@@ -1182,6 +1193,7 @@ fn wysiwyg_offset_at_scroll(
         measurer,
         &image_dirs(state),
         state.settings.values.show_remote_images,
+        state.active_editor.pending_hard_break,
     );
     layout_source_offset_at_y(&layout, text_rect.y + state.active_editor.wysiwyg_scroll_y)
 }
@@ -1248,6 +1260,7 @@ pub fn block_source_range(
         measurer,
         &image_dirs(state),
         state.settings.values.show_remote_images,
+        state.active_editor.pending_hard_break,
     );
     layout
         .blocks
@@ -1278,6 +1291,7 @@ pub fn wysiwyg_drop_line(
         measurer,
         &image_dirs(state),
         state.settings.values.show_remote_images,
+        state.active_editor.pending_hard_break,
     );
     let mut target = state.active_editor.lines.len();
     for block in &layout.blocks {
@@ -1379,6 +1393,7 @@ fn draw_layout(
                         measurer,
                         &image_dirs(state),
                         state.settings.values.show_remote_images,
+                        None,
                     );
                     if draw {
                         let selection = state
@@ -2645,6 +2660,7 @@ mod tests {
             &mut measurer,
             &image_dirs(&state),
             state.settings.values.show_remote_images,
+            None,
         );
         let point =
             wysiwyg::offset_to_point(&layout, source.find("document").unwrap() + 3).unwrap();

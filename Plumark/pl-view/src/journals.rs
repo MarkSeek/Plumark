@@ -98,6 +98,7 @@ pub fn layout(
             measurer,
             &image_dirs,
             state.settings.values.show_remote_images,
+            None,
         );
         let body_height = doc_layout.height.max(MIN_BODY_HEIGHT);
         let body_rect = RectI::new(body_x, body_top, body_width, body_height);

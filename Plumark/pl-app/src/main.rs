@@ -5052,7 +5052,50 @@ impl PlumarkApp {
     }
 }
 
+/// Persist panic details to `config/panic.log`; GUI-subsystem builds have no console, so an
+/// otherwise invisible panic would only surface as exit code 101.
+fn install_panic_log() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic");
+        let location = info
+            .location()
+            .map(|location| {
+                format!(
+                    "{}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                )
+            })
+            .unwrap_or_default();
+        let entry = format!(
+            "panicked at {location}: {message}\n{}\n",
+            std::backtrace::Backtrace::force_capture()
+        );
+        let path = pl_config::config_dir().join("panic.log");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            use std::io::Write;
+            let _ = file.write_all(entry.as_bytes());
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() -> Result<()> {
+    install_panic_log();
     // Migrate the six scattered config files from the old layout into the unified one before reading.
     let _ = pl_config::migrate_legacy();
     let saved_config = pl_config::load_config();
@@ -6037,6 +6080,7 @@ mod tests {
             app.state.settings.values.show_remote_images,
             &app.state.active_editor.collapsed_details,
             app.state.active_editor.details_revision,
+            app.state.active_editor.pending_hard_break,
         );
         let caret = pl_view::wysiwyg::offset_to_point(&layout, definition).expect("caret");
         let y = caret.baseline - app.state.active_editor.wysiwyg_scroll_y;
@@ -6457,6 +6501,7 @@ mod tests {
                 app.state.settings.values.show_remote_images,
                 &app.state.active_editor.collapsed_details,
                 app.state.active_editor.details_revision,
+                app.state.active_editor.pending_hard_break,
             );
             let point =
                 pl_view::wysiwyg::offset_to_point(&layout, app.state.active_editor.wysiwyg_cursor)
@@ -8480,7 +8525,7 @@ mod tests {
     }
 
     #[test]
-    fn wysiwyg_shift_enter_inserts_hard_break() {
+    fn wysiwyg_shift_enter_mid_line_keeps_source_until_typing() {
         let mut app = test_app();
         app.state.active_editor.lines = vec!["bodyend".to_owned()].into();
         app.state.active_editor.doc_revision += 1;
@@ -8491,11 +8536,83 @@ mod tests {
 
         app.handle_key("Enter", None, &mut focus);
 
+        assert_eq!(app.state.source_text(), "bodyend");
+        assert_eq!(
+            app.state.active_editor.pending_hard_break,
+            Some("body".len())
+        );
+        assert_eq!(app.state.active_editor.wysiwyg_cursor, "body".len());
+
+        app.state.modifiers.shift = false;
+        app.handle_key("X", Some("X"), &mut focus);
         assert_eq!(
             app.state.active_editor.lines,
-            vec!["body  ".to_owned(), "end".to_owned()]
+            vec!["body  ".to_owned(), "Xend".to_owned()]
         );
-        assert_eq!(app.state.active_editor.wysiwyg_cursor, "body  \n".len());
+        assert_eq!(app.state.active_editor.pending_hard_break, None);
+        assert_eq!(app.state.active_editor.wysiwyg_cursor, "body  \nX".len());
+    }
+
+    #[test]
+    fn wysiwyg_shift_enter_at_line_end_keeps_source_until_typing() {
+        let mut app = test_app();
+        app.state.active_editor.lines =
+            vec!["行1".to_owned(), String::new(), "行2".to_owned()].into();
+        app.state.active_editor.doc_revision += 1;
+        app.state.set_wysiwyg_cursor("行1".len());
+        let mut focus = FocusState::default();
+        focus.focus(ids::WYSIWYG_PANE);
+        app.state.modifiers.shift = true;
+        let mut measurer = rr_shell::ApproxMeasurer;
+
+        app.handle_key("Enter", None, &mut focus);
+
+        assert_eq!(app.state.source_text(), "行1\n\n行2");
+        assert_eq!(
+            app.state.active_editor.pending_hard_break,
+            Some("行1".len())
+        );
+        let (_, pane) = pl_view::panes(&app.state);
+        let text_rect = pl_view::editor_text_rect(pane);
+        let source = app.state.source_text();
+        let plain = app.layout_cache.get_or_layout(
+            app.state.active_doc_key,
+            app.state.active_editor.doc_revision,
+            &source,
+            text_rect,
+            &app.cache,
+            &mut measurer,
+        );
+        let pending = app.layout_cache.get_or_layout_with_images(
+            app.state.active_doc_key,
+            app.state.active_editor.doc_revision,
+            &source,
+            text_rect,
+            &app.cache,
+            &mut measurer,
+            &[],
+            app.state.settings.values.show_remote_images,
+            app.state.active_editor.pending_hard_break,
+        );
+        let plain_caret =
+            pl_view::wysiwyg::offset_to_point(&plain, "行1".len()).expect("plain caret");
+        let pending_caret =
+            pl_view::wysiwyg::offset_to_point(&pending, "行1".len()).expect("pending caret");
+        let line_start = pl_view::wysiwyg::offset_to_point(&plain, 0).expect("line start");
+        assert_eq!(pending_caret.x, line_start.x);
+        assert_eq!(
+            pending_caret.baseline - plain_caret.baseline,
+            pl_theme::wysiwyg_paragraph_line_height()
+        );
+
+        app.state.modifiers.shift = false;
+        app.handle_key("在", Some("在"), &mut focus);
+        assert_eq!(app.state.source_text(), "行1  \n在\n\n行2");
+        assert_eq!(app.state.active_editor.pending_hard_break, None);
+        assert_eq!(
+            app.state.active_editor.wysiwyg_cursor,
+            app.state.byte_from_line_col(1, usize::MAX)
+        );
     }
 
     #[test]
@@ -9478,6 +9595,7 @@ mod tests {
                 measurer,
                 &[],
                 app.state.settings.values.show_remote_images,
+                app.state.active_editor.pending_hard_break,
             );
             pl_view::wysiwyg::offset_to_point(&layout, offset).expect("link caret point")
         };
@@ -9525,6 +9643,7 @@ mod tests {
             &mut measurer,
             &[],
             app.state.settings.values.show_remote_images,
+            app.state.active_editor.pending_hard_break,
         );
         let caret = pl_view::wysiwyg::offset_to_point(&layout, source.find("oldtext").unwrap() + 3)
             .expect("link caret point");

@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use pl_highlight::{colors_for_line, highlight};
 use pl_markdown::{
-    offset::locate_text, BlockContent, BlockKind, FootnoteRole, InlineSpan, MarkdownCache,
-    RenderBlock, RenderDoc, SpanStyle,
+    offset::locate_text, BlankLine, BlockContent, BlockKind, DocumentLines, FootnoteRole,
+    InlineSpan, MarkdownCache, RenderBlock, RenderDoc, SpanStyle,
 };
 use pl_math::MathLayout;
 use rr_core::{Color, RectI};
@@ -169,6 +169,8 @@ pub struct DocLayout {
     pub blocks: Vec<LaidBlock>,
     pub empty_line_hits: Vec<EmptyLineHit>,
     pub footnote_hits: Vec<FootnoteHit>,
+    /// Caret position of the visual-only pending hard-break line, overriding character-end mapping at the same offset.
+    pub pending_caret: Option<(usize, CaretPoint)>,
     pub height: i32,
     /// Unscrolled y coordinate immediately after the last laid-out line, used for incremental layout composition.
     pub(crate) y_end: i32,
@@ -209,6 +211,7 @@ struct LayoutKey {
     rect: RectI,
     image_dirs: Vec<PathBuf>,
     allow_remote: bool,
+    pending_hard_break: Option<usize>,
 }
 
 /// Minimal per-block metadata retained by the layout cache so the Markdown parse
@@ -236,6 +239,8 @@ impl LayoutEntry {
             && self.key.image_dirs == key.image_dirs
             && self.key.allow_remote == key.allow_remote
             && self.key.details_revision == key.details_revision
+            && self.key.pending_hard_break.is_none()
+            && key.pending_hard_break.is_none()
     }
 }
 
@@ -273,10 +278,12 @@ impl LayoutCache {
             measurer,
             &[],
             true,
+            None,
         )
     }
 
     /// Same as `get_or_layout`, but resolves relative Markdown image paths against the given directory.
+    #[allow(clippy::too_many_arguments)]
     pub fn get_or_layout_with_images(
         &self,
         doc_index: usize,
@@ -287,6 +294,7 @@ impl LayoutCache {
         measurer: &mut dyn TextMeasurer,
         image_dirs: &[PathBuf],
         allow_remote: bool,
+        pending_hard_break: Option<usize>,
     ) -> Rc<DocLayout> {
         self.get_or_layout_with_images_and_details(
             doc_index,
@@ -299,10 +307,13 @@ impl LayoutCache {
             allow_remote,
             &HashSet::new(),
             0,
+            pending_hard_break,
         )
     }
 
-    /// Same as `get_or_layout_with_images`, but laid out with the specified `<details>` regions collapsed.
+    /// Same as `get_or_layout_with_images`, but laid out with the specified `<details>` regions collapsed
+    /// and an optional pending hard break shown as an extra empty visual line.
+    #[allow(clippy::too_many_arguments)]
     pub fn get_or_layout_with_images_and_details(
         &self,
         doc_index: usize,
@@ -315,6 +326,7 @@ impl LayoutCache {
         allow_remote: bool,
         collapsed: &HashSet<usize>,
         details_revision: u64,
+        pending_hard_break: Option<usize>,
     ) -> Rc<DocLayout> {
         let key = LayoutKey {
             doc_index,
@@ -323,6 +335,7 @@ impl LayoutCache {
             rect,
             image_dirs: image_dirs.to_vec(),
             allow_remote,
+            pending_hard_break,
         };
         if let Some(layout) = self.lookup(key.clone()) {
             return layout;
@@ -345,6 +358,7 @@ impl LayoutCache {
                     image_dirs,
                     allow_remote,
                     collapsed,
+                    pending_hard_break,
                 };
                 match Rc::try_unwrap(entry.layout) {
                     Ok(mut owned) => {
@@ -387,6 +401,7 @@ impl LayoutCache {
                 image_dirs,
                 allow_remote,
                 collapsed,
+                pending_hard_break,
             )
         });
         let shared = Rc::new(laid);
@@ -447,6 +462,7 @@ struct IncrementalLayoutRequest<'a> {
     image_dirs: &'a [PathBuf],
     allow_remote: bool,
     collapsed: &'a HashSet<usize>,
+    pending_hard_break: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -644,24 +660,63 @@ fn plan_incremental_edit(
     {
         return None;
     }
-    for index in 0..prefix {
-        if !blocks_compatible(&old_blocks[index], base_source, &new_blocks[index], source) {
-            return None;
+    let old_gap = |index: usize| {
+        let end = old_blocks[index].source.end.min(base_source.len());
+        let next = old_blocks
+            .get(index + 1)
+            .map_or(base_source.len(), |block| block.source.start)
+            .min(base_source.len());
+        base_source.get(end..next).unwrap_or("")
+    };
+    let new_gap = |index: usize| {
+        let end = new_blocks[index].source.end.min(source.len());
+        let next = new_blocks
+            .get(index + 1)
+            .map_or(source.len(), |block| block.source.start)
+            .min(source.len());
+        source.get(end..next).unwrap_or("")
+    };
+    // Trailing blank-line gaps decide paragraph hard-break continuations and trailing
+    // anchors, so a reused block must keep the same gap text; otherwise relayout it in the middle.
+    let mut reusable_prefix = 0;
+    while reusable_prefix < prefix {
+        let index = reusable_prefix;
+        if !blocks_compatible(&old_blocks[index], base_source, &new_blocks[index], source)
+            || old_gap(index) != new_gap(index)
+        {
+            break;
         }
+        reusable_prefix += 1;
     }
-    for index in 0..suffix {
+    let mut reusable_suffix = 0;
+    while reusable_suffix < suffix {
+        let old_index = old_blocks.len() - 1 - reusable_suffix;
+        let new_index = new_blocks.len() - 1 - reusable_suffix;
         if !blocks_compatible(
-            &old_blocks[old_blocks.len() - 1 - index],
+            &old_blocks[old_index],
             base_source,
-            &new_blocks[new_blocks.len() - 1 - index],
+            &new_blocks[new_index],
             source,
-        ) {
-            return None;
+        ) || old_gap(old_index) != new_gap(new_index)
+        {
+            break;
         }
+        reusable_suffix += 1;
     }
+    let prefix = reusable_prefix;
+    let suffix = reusable_suffix;
+    if prefix == 0
+        || suffix == 0
+        || prefix + suffix > old_blocks.len()
+        || prefix + suffix > new_blocks.len()
+    {
+        return None;
+    }
+    let old_suffix_block = old_blocks.len() - suffix;
+    let new_suffix_block = new_blocks.len() - suffix;
     let old_mid_start = old_blocks[prefix].source.start;
     let old_suffix_start = old_blocks[old_suffix_block].source.start;
-    let new_suffix_start = new_blocks[new_blocks.len() - suffix].source.start;
+    let new_suffix_start = new_blocks[new_suffix_block].source.start;
     if old_mid_start > old_suffix_start {
         return None;
     }
@@ -694,8 +749,11 @@ fn layout_plan_middle(
     req: &IncrementalLayoutRequest<'_>,
     measurer: &mut dyn TextMeasurer,
 ) -> DocLayout {
-    let middle_blanks = blank_line_offsets(req.doc, req.source)
-        .into_iter()
+    let document_lines = DocumentLines::new(req.doc, req.source);
+    let middle_blanks = document_lines
+        .blanks()
+        .iter()
+        .copied()
         .filter(|blank| blank.offset >= plan.old_mid_start && blank.offset < plan.new_suffix_start)
         .collect::<Vec<_>>();
     let mut env = LayoutEnv {
@@ -704,11 +762,13 @@ fn layout_plan_middle(
         image_dirs: req.image_dirs,
         allow_remote: req.allow_remote,
         collapsed: req.collapsed,
+        pending_hard_break: req.pending_hard_break,
     };
     let mut middle = layout_blocks(
         &req.doc.blocks[plan.prefix..req.doc.blocks.len() - plan.suffix],
         req.source,
         &middle_blanks,
+        &document_lines,
         req.doc.blocks.get(req.doc.blocks.len() - plan.suffix),
         &mut env,
         measurer,
@@ -917,69 +977,6 @@ fn ends_with_empty_line(lines: &[Vec<Piece>]) -> bool {
     lines.last().map_or(true, |line| line.is_empty())
 }
 
-/// Number of source newlines at the end of a block that have not produced visual lines, such as the final `> ` of a quote block.
-fn trailing_source_lines(block: &pl_markdown::RenderBlock, source: &str) -> usize {
-    let end = block.source.end.min(source.len());
-    let last_text_end = match &block.content {
-        BlockContent::Inlines(spans) => spans
-            .last()
-            .map(|span| span.source.end.min(end))
-            .unwrap_or(block.source.start.min(end)),
-        _ => end,
-    };
-    let count = source[last_text_end..end]
-        .bytes()
-        .filter(|byte| *byte == b'\n')
-        .count();
-    let followed_by_blank_line = matches!(&block.content, BlockContent::Inlines(_))
-        && source
-            .get(end..)
-            .map_or(false, |rest| rest.starts_with('\n'));
-    if followed_by_blank_line {
-        count.saturating_sub(1)
-    } else {
-        count
-    }
-}
-
-/// Whether a paragraph renders an empty continuation line for a trailing hard break.
-///
-/// The hard break line must be followed by a dedicated blank line: either the document ends there,
-/// or another newline follows before the next content. A single paragraph-separator newline with
-/// content right after it is an ordinary paragraph break whose trailing spaces stay invisible.
-fn paragraph_ends_with_hard_break(block: &pl_markdown::RenderBlock, source: &str) -> bool {
-    if !matches!(block.kind, BlockKind::Paragraph) {
-        return false;
-    }
-    let BlockContent::Inlines(spans) = &block.content else {
-        return false;
-    };
-    let end = block.source.end.min(source.len());
-    let last_text_end = spans
-        .last()
-        .map(|span| span.source.end.min(end))
-        .unwrap_or(block.source.start.min(end));
-    let rest = &source[last_text_end..end];
-    let Some((line, _)) = rest.split_once('\n') else {
-        return false;
-    };
-    if !line.strip_suffix('\r').unwrap_or(line).ends_with("  ") {
-        return false;
-    }
-    let after = &source[end..];
-    let after_first = after
-        .strip_prefix("\r\n")
-        .or_else(|| after.strip_prefix('\n'));
-    match after_first {
-        None => after.is_empty(),
-        Some(after_first) => {
-            after_first.is_empty()
-                || after_first.starts_with('\n')
-                || after_first.starts_with("\r\n")
-        }
-    }
-}
-
 /// pulldown-cmark emits no text for lines that contain only a quote marker, such as the second line in `> line1\n> \n> line2`.
 #[derive(Debug, Clone, Copy)]
 struct QuoteBlankLine {
@@ -992,8 +989,9 @@ struct QuoteBlankLine {
 /// Collect empty quote lines that belong to this quote block but produced no text, both inside the block and at its end.
 ///
 /// The block's source range ends at the start of the first empty quote line; subsequent non-empty lines may still belong to the same quote block (as in
-/// `> line1\n> \n> line2`), or the quote may already have ended. `blank_line_offsets` handles only truly empty lines,
-/// so these lines must be added here as visual blank lines; otherwise the following text would sit on the same line as the caret.
+/// `> line1\n> \n> line2`), or the quote may already have ended. `DocumentLines` only
+/// classifies lines without quote markers, so these lines must be added here as visual blank
+/// lines; otherwise the following text would sit on the same line as the caret.
 fn empty_quote_lines(block: &pl_markdown::RenderBlock, source: &str) -> Vec<QuoteBlankLine> {
     if !matches!(block.kind, BlockKind::Quote) {
         return Vec::new();
@@ -1071,7 +1069,17 @@ pub fn layout_with_details(
     measurer: &mut dyn TextMeasurer,
     collapsed: &HashSet<usize>,
 ) -> DocLayout {
-    layout_with_images(doc, source, rect, scroll_y, measurer, &[], true, collapsed)
+    layout_with_images(
+        doc,
+        source,
+        rect,
+        scroll_y,
+        measurer,
+        &[],
+        true,
+        collapsed,
+        None,
+    )
 }
 
 /// An ATX marker counts as a heading only when followed by whitespace; with just 1–6 `#` characters it remains body text.
@@ -1118,20 +1126,23 @@ fn layout_with_images(
     image_dirs: &[PathBuf],
     allow_remote: bool,
     collapsed: &HashSet<usize>,
+    pending_hard_break: Option<usize>,
 ) -> DocLayout {
     let start_y = rect.y + pl_core::WYSIWYG_TOP_PADDING - scroll_y;
-    let blank_offsets = blank_line_offsets(doc, source);
+    let document_lines = DocumentLines::new(doc, source);
     let mut env = LayoutEnv {
         rect,
         start_y,
         image_dirs,
         allow_remote,
         collapsed,
+        pending_hard_break,
     };
     let mut result = layout_blocks(
         &doc.blocks,
         source,
-        &blank_offsets,
+        document_lines.blanks(),
+        &document_lines,
         None,
         &mut env,
         measurer,
@@ -1149,6 +1160,173 @@ struct LayoutEnv<'a> {
     image_dirs: &'a [PathBuf],
     allow_remote: bool,
     collapsed: &'a HashSet<usize>,
+    pending_hard_break: Option<usize>,
+}
+
+/// Whether the pending hard-break offset falls inside this block's source range.
+fn pending_line_in_block(
+    block: &pl_markdown::RenderBlock,
+    source: &str,
+    pending: Option<usize>,
+) -> bool {
+    let Some(pending) = pending else {
+        return false;
+    };
+    let end = block.source.end.min(source.len());
+    pending >= block.source.start && pending <= end
+}
+
+/// Split a piece into its part before and after `pending`, preserving styles and measured widths.
+fn split_piece_at(piece: &Piece, pending: usize) -> (Option<Piece>, Option<Piece>) {
+    if pending <= piece.source.start {
+        return (None, Some(piece.clone()));
+    }
+    if pending >= piece.source.end {
+        return (Some(piece.clone()), None);
+    }
+    let char_count = piece.chars.len();
+    if piece.math.is_some() || piece.text.chars().count() != char_count {
+        return (Some(piece.clone()), None);
+    }
+    let left_count = piece
+        .chars
+        .iter()
+        .take_while(|character| character.source.end <= pending)
+        .count();
+    if left_count == 0 {
+        return (None, Some(piece.clone()));
+    }
+    if left_count == char_count {
+        return (Some(piece.clone()), None);
+    }
+    if piece.chars[left_count].source.start < pending {
+        return (Some(piece.clone()), None);
+    }
+    let byte_split = piece
+        .text
+        .char_indices()
+        .nth(left_count)
+        .map_or(piece.text.len(), |(index, _)| index);
+    let mut left = piece.clone();
+    left.text = piece.text[..byte_split].to_owned();
+    left.chars = piece.chars[..left_count].to_vec();
+    left.width = left.chars.iter().map(|character| character.width).sum();
+    left.source.end = pending;
+    let mut right = piece.clone();
+    right.text = piece.text[byte_split..].to_owned();
+    right.chars = piece.chars[left_count..].to_vec();
+    right.width = right.chars.iter().map(|character| character.width).sum();
+    right.source.start = pending;
+    (Some(left), Some(right))
+}
+
+/// Source range covered by the pieces of one visual line.
+fn line_source_bounds(line: &[Piece]) -> Option<(usize, usize)> {
+    let mut bounds: Option<(usize, usize)> = None;
+    for piece in line {
+        for character in &piece.chars {
+            let (start, end) = (character.source.start, character.source.end);
+            bounds = Some(match bounds {
+                Some((previous_start, previous_end)) => {
+                    (previous_start.min(start), previous_end.max(end))
+                }
+                None => (start, end),
+            });
+        }
+    }
+    bounds
+}
+
+/// Split the visual line at `pending`, returning the index of the newly inserted line.
+fn split_lines_at_pending(lines: &mut Vec<Vec<Piece>>, pending: usize) -> Option<usize> {
+    if lines.is_empty() {
+        lines.push(Vec::new());
+        return Some(0);
+    }
+    let mut previous: Option<(usize, usize)> = None;
+    let mut target: Option<(usize, usize)> = None;
+    for (index, line) in lines.iter().enumerate() {
+        let Some((start, end)) = line_source_bounds(line) else {
+            continue;
+        };
+        if pending < start {
+            if let Some((previous_index, previous_end)) = previous {
+                if pending <= previous_end {
+                    target = Some((previous_index, previous_end));
+                    break;
+                }
+            }
+            target = Some((index, start));
+            break;
+        }
+        if pending <= end {
+            target = Some((index, pending));
+            break;
+        }
+        previous = Some((index, end));
+    }
+    let (index, cut) = match target {
+        Some(target) => target,
+        None => match previous {
+            Some(previous) => previous,
+            None => {
+                lines.push(Vec::new());
+                return Some(lines.len() - 1);
+            }
+        },
+    };
+    let line = std::mem::take(&mut lines[index]);
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    for piece in &line {
+        let (left, right) = split_piece_at(piece, cut);
+        if let Some(left) = left {
+            before.push(left);
+        }
+        if let Some(right) = right {
+            after.push(right);
+        }
+    }
+    lines[index] = before;
+    lines.insert(index + 1, after);
+    Some(index + 1)
+}
+
+/// Record a visual-only hard-break caret at the start of `line_index`.
+fn push_pending_caret(
+    result: &mut DocLayout,
+    x: i32,
+    first_baseline: i32,
+    line_height: i32,
+    line_index: usize,
+    pending_offset: usize,
+    font_size: f32,
+) {
+    let baseline = first_baseline + line_index as i32 * line_height;
+    push_caret_anchor(result, x, baseline, font_size, pending_offset);
+    result.pending_caret = Some((
+        pending_offset,
+        CaretPoint {
+            x,
+            baseline,
+            font_size,
+        },
+    ));
+}
+
+/// Add a visual-only line below an empty paragraph line where a pending Shift+Enter break sits.
+fn push_pending_blank_line(result: &mut DocLayout, x: i32, y: &mut i32, pending_offset: usize) {
+    let line_height = pl_theme::wysiwyg_line_height();
+    push_pending_caret(
+        result,
+        x,
+        *y + line_height - TEXT_BASELINE_INSET,
+        line_height,
+        0,
+        pending_offset,
+        pl_theme::body_font_size(),
+    );
+    *y += line_height + 6;
 }
 
 /// Lay out a contiguous range of blocks at `start_y`, with geometry relative to that origin.
@@ -1156,6 +1334,7 @@ fn layout_blocks(
     blocks: &[pl_markdown::RenderBlock],
     source: &str,
     blank_offsets: &[BlankLine],
+    document_lines: &DocumentLines,
     next_after: Option<&pl_markdown::RenderBlock>,
     env: &mut LayoutEnv<'_>,
     measurer: &mut dyn TextMeasurer,
@@ -1170,6 +1349,26 @@ fn layout_blocks(
     let max_width = rect.width.max(80) as f32;
     let mut y = start_y;
     let mut blank_index = 0;
+    // The pending break belongs to the innermost visible block that owns its line; parents of nested list items must not add a second line.
+    let pending_owner = env.pending_hard_break.and_then(|pending| {
+        blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| {
+                !(!block.details_summary
+                    && block
+                        .details_start
+                        .is_some_and(|start| collapsed.contains(&start)))
+                    && pending_line_in_block(block, source, Some(pending))
+            })
+            .max_by(|(_, left), (_, right)| {
+                left.source
+                    .start
+                    .cmp(&right.source.start)
+                    .then_with(|| right.source.end.cmp(&left.source.end))
+            })
+            .map(|(index, _)| index)
+    });
 
     for (block_index, block) in blocks.iter().enumerate() {
         // A collapsed `<details>` keeps only its summary line; its content blocks take no part in layout or hit testing.
@@ -1196,6 +1395,12 @@ fn layout_blocks(
                 );
             } else {
                 push_hidden_blank_anchor(&mut result, x, y, blank.offset);
+            }
+            if let Some(pending) = env
+                .pending_hard_break
+                .filter(|pending| *pending >= blank.offset && *pending <= blank.end)
+            {
+                push_pending_blank_line(&mut result, x, &mut y, pending);
             }
             blank_index += 1;
         }
@@ -1232,16 +1437,22 @@ fn layout_blocks(
 
         match &block.kind {
             BlockKind::Heading(level) => {
+                let pending_here = env
+                    .pending_hard_break
+                    .filter(|_| pending_owner == Some(block_index));
                 if let Some(prefix) = bare_heading_prefix(block, source) {
                     // No space typed yet: treat `#` as ordinary text and keep the caret at the body font size.
                     let font = pl_theme::body_font_size();
                     let line_height = pl_theme::wysiwyg_line_height();
-                    let lines = vec![vec![piece_from_text(
+                    let mut lines = vec![vec![piece_from_text(
                         &source[prefix.clone()],
                         prefix.start,
                         SpanStyle::PLAIN,
                         measurer,
                     )]];
+                    let pending_split = pending_here.and_then(|pending| {
+                        split_lines_at_pending(&mut lines, pending).map(|index| (pending, index))
+                    });
                     for (index, line) in lines.iter().enumerate() {
                         push_pieces(
                             &mut result,
@@ -1251,7 +1462,11 @@ fn layout_blocks(
                             font,
                         );
                     }
-                    let trailing = trailing_source_lines(block, source);
+                    let trailing = if pending_split.is_some() {
+                        0
+                    } else {
+                        document_lines.trailing_source_lines(block, source)
+                    };
                     if trailing > 0 {
                         push_caret_anchor(
                             &mut result,
@@ -1260,6 +1475,17 @@ fn layout_blocks(
                                 - TEXT_BASELINE_INSET,
                             font,
                             block.source.end.min(source.len()),
+                        );
+                    }
+                    if let Some((pending_offset, line_index)) = pending_split {
+                        push_pending_caret(
+                            &mut result,
+                            block_x,
+                            block_y + line_height - TEXT_BASELINE_INSET,
+                            line_height,
+                            line_index,
+                            pending_offset,
+                            font,
                         );
                     }
                     y += (lines.len() + trailing) as i32 * line_height + 6;
@@ -1271,7 +1497,10 @@ fn layout_blocks(
                         4 => 19.0,
                         _ => 17.0,
                     } * pl_theme::font_scale();
-                    let lines = inlines(block, source, block_width, font, measurer);
+                    let mut lines = inlines(block, source, block_width, font, measurer, false);
+                    let pending_split = pending_here.and_then(|pending| {
+                        split_lines_at_pending(&mut lines, pending).map(|index| (pending, index))
+                    });
                     let line_height = (font + 10.0).round() as i32;
                     // An empty heading (for example right after typing `# `) still occupies one line so the caret has a landing spot.
                     let line_count = lines.len().max(1);
@@ -1285,7 +1514,11 @@ fn layout_blocks(
                             font,
                         );
                     }
-                    let trailing = trailing_source_lines(block, source);
+                    let trailing = if pending_split.is_some() {
+                        0
+                    } else {
+                        document_lines.trailing_source_lines(block, source)
+                    };
                     if trailing > 0 || ends_with_empty_line(&lines) {
                         push_caret_anchor(
                             &mut result,
@@ -1315,17 +1548,38 @@ fn layout_blocks(
                             });
                         }
                     }
+                    if let Some((pending_offset, line_index)) = pending_split {
+                        push_pending_caret(
+                            &mut result,
+                            block_x,
+                            first_baseline,
+                            line_height,
+                            line_index,
+                            pending_offset,
+                            font,
+                        );
+                    }
                     y += line_count as i32 * line_height + 12;
                 }
             }
             BlockKind::Paragraph | BlockKind::Html => {
-                let lines = inlines(
+                let pending_here = env
+                    .pending_hard_break
+                    .filter(|_| pending_owner == Some(block_index));
+                let continuation = document_lines
+                    .paragraph_continuation(block)
+                    .filter(|_| pending_here.is_none());
+                let mut lines = inlines(
                     block,
                     source,
                     block_width,
                     pl_theme::body_font_size(),
                     measurer,
+                    continuation.is_some(),
                 );
+                let pending_split = pending_here.and_then(|pending| {
+                    split_lines_at_pending(&mut lines, pending).map(|index| (pending, index))
+                });
                 let line_height = pl_theme::wysiwyg_line_height();
                 let paragraph_line_height = pl_theme::wysiwyg_paragraph_line_height();
                 let first_baseline = block_y + line_height - TEXT_BASELINE_INSET;
@@ -1338,20 +1592,34 @@ fn layout_blocks(
                         pl_theme::body_font_size(),
                     );
                 }
-                let trailing = if paragraph_ends_with_hard_break(block, source) {
+                let trailing = if continuation.is_some() || pending_split.is_some() {
                     0
                 } else {
-                    trailing_source_lines(block, source)
+                    document_lines.trailing_source_lines(block, source)
                 };
-                if trailing > 0 || ends_with_empty_line(&lines) {
+                if trailing > 0
+                    || continuation.is_some()
+                    || (pending_split.is_none() && ends_with_empty_line(&lines))
+                {
+                    let line_index = (lines.len() + trailing).saturating_sub(1);
+                    let anchor_offset = continuation.unwrap_or(block.source.end);
                     push_caret_anchor(
                         &mut result,
                         block_x,
-                        first_baseline
-                            + (lines.len() + trailing).saturating_sub(1) as i32
-                                * paragraph_line_height,
+                        first_baseline + line_index as i32 * paragraph_line_height,
                         pl_theme::body_font_size(),
-                        block.source.end,
+                        anchor_offset,
+                    );
+                }
+                if let Some((pending_offset, line_index)) = pending_split {
+                    push_pending_caret(
+                        &mut result,
+                        block_x,
+                        first_baseline,
+                        paragraph_line_height,
+                        line_index,
+                        pending_offset,
+                        pl_theme::body_font_size(),
                     );
                 }
                 // Keep the same gap from the last line to the following block as the block grid.
@@ -1404,13 +1672,20 @@ fn layout_blocks(
                         hidden: false,
                     });
                 }
-                let lines = inlines(
+                let pending_here = env
+                    .pending_hard_break
+                    .filter(|_| pending_owner == Some(block_index));
+                let mut lines = inlines(
                     block,
                     source,
                     block_width - LIST_INDENT as f32,
                     pl_theme::body_font_size(),
                     measurer,
+                    false,
                 );
+                let pending_split = pending_here.and_then(|pending| {
+                    split_lines_at_pending(&mut lines, pending).map(|index| (pending, index))
+                });
                 for (line_index, line) in lines.iter().enumerate() {
                     push_pieces(
                         &mut result,
@@ -1420,7 +1695,11 @@ fn layout_blocks(
                         pl_theme::body_font_size(),
                     );
                 }
-                let trailing = trailing_source_lines(block, source);
+                let trailing = if pending_split.is_some() {
+                    0
+                } else {
+                    document_lines.trailing_source_lines(block, source)
+                };
                 // Trailing blank lines belonging to this item in the source have only two cases: separating another list, or acting as a paragraph separator.
                 // The latter (for example a new paragraph after leaving a list) should be hidden like a blank line between ordinary paragraphs, taking no extra height.
                 let next_block = blocks.get(block_index + 1).or(next_after);
@@ -1489,16 +1768,31 @@ fn layout_blocks(
                         }
                     }
                 }
+                if let Some((pending_offset, line_index)) = pending_split {
+                    push_pending_caret(
+                        &mut result,
+                        block_x + LIST_INDENT,
+                        first_baseline,
+                        item_line_height,
+                        line_index,
+                        pending_offset,
+                        pl_theme::body_font_size(),
+                    );
+                }
                 y += y_advance;
             }
             BlockKind::Quote => {
                 visual = BlockVisual::Quote;
+                let pending_here = env
+                    .pending_hard_break
+                    .filter(|_| pending_owner == Some(block_index));
                 let mut lines = inlines(
                     block,
                     source,
                     block_width - QUOTE_INDENT as f32,
                     pl_theme::body_font_size(),
                     measurer,
+                    false,
                 );
                 // Empty quote lines have no text; insert them back into the visual lines in source order so that blank lines between inline quotes push
                 // the following paragraph down, instead of only adding height at the block end and letting the caret overlap the next line.
@@ -1516,6 +1810,11 @@ fn layout_blocks(
                     lines.insert(before, Vec::new());
                     anchors.insert(before, vec![blank.start, blank.end]);
                 }
+                let pending_split = pending_here.and_then(|pending| {
+                    let index = split_lines_at_pending(&mut lines, pending)?;
+                    anchors.insert(index.min(anchors.len()), Vec::new());
+                    Some((pending, index))
+                });
                 for (index, line) in lines.iter().enumerate() {
                     let baseline = y + (index as i32 + 1) * pl_theme::wysiwyg_line_height()
                         - TEXT_BASELINE_INSET;
@@ -1545,7 +1844,11 @@ fn layout_blocks(
                         });
                     }
                 }
-                let trailing = trailing_source_lines(block, source);
+                let trailing = if pending_split.is_some() {
+                    0
+                } else {
+                    document_lines.trailing_source_lines(block, source)
+                };
                 let blank_at_block_end = blanks.iter().any(|blank| blank.start == block.source.end);
                 // The empty quote line already has an anchor for the block-end offset; do not add another ghost anchor near the next line.
                 if !blank_at_block_end && (trailing > 0 || ends_with_empty_line(&lines)) {
@@ -1558,11 +1861,28 @@ fn layout_blocks(
                         block.source.end,
                     );
                 }
+                if let Some((pending_offset, line_index)) = pending_split {
+                    push_pending_caret(
+                        &mut result,
+                        block_x + QUOTE_INDENT,
+                        block_y + pl_theme::wysiwyg_line_height() - TEXT_BASELINE_INSET,
+                        pl_theme::wysiwyg_line_height(),
+                        line_index,
+                        pending_offset,
+                        pl_theme::body_font_size(),
+                    );
+                }
                 y += lines.len() as i32 * pl_theme::wysiwyg_line_height() + 8;
             }
             BlockKind::Code => {
                 visual = BlockVisual::Code;
-                let lines = code_pieces(block, source, measurer);
+                let pending_here = env
+                    .pending_hard_break
+                    .filter(|_| pending_owner == Some(block_index));
+                let mut lines = code_pieces(block, source, measurer);
+                let pending_split = pending_here.and_then(|pending| {
+                    split_lines_at_pending(&mut lines, pending).map(|index| (pending, index))
+                });
                 let language_range = code_block_language_range(source, block.source.start);
                 let first_span = result.spans.len();
                 for (index, line) in lines.iter().enumerate() {
@@ -1585,6 +1905,17 @@ fn layout_blocks(
                             span.hidden = true;
                         }
                     }
+                }
+                if let Some((pending_offset, line_index)) = pending_split {
+                    push_pending_caret(
+                        &mut result,
+                        block_x + 10,
+                        block_y + 22,
+                        CODE_LINE_HEIGHT,
+                        line_index,
+                        pending_offset,
+                        pl_theme::body_font_size(),
+                    );
                 }
                 y += lines.len() as i32 * CODE_LINE_HEIGHT + 30;
             }
@@ -1821,6 +2152,12 @@ fn layout_blocks(
         } else {
             push_hidden_blank_anchor(&mut result, x, y, blank.offset);
         }
+        if let Some(pending) = env
+            .pending_hard_break
+            .filter(|pending| *pending >= blank.offset && *pending <= blank.end)
+        {
+            push_pending_blank_line(&mut result, x, &mut y, pending);
+        }
         blank_index += 1;
     }
 
@@ -1864,136 +2201,6 @@ fn image_draw_size(image: &RgbaImage, available_width: i32) -> (i32, i32) {
         (natural_width * scale).round().max(1.0) as i32,
         (natural_height * scale).round().max(1.0) as i32,
     )
-}
-
-/// Source blank lines: paragraph separators take no visual height; only a trailing empty paragraph line is shown.
-#[derive(Debug, Clone, Copy)]
-struct BlankLine {
-    offset: usize,
-    end: usize,
-    visible: bool,
-}
-
-/// Collect blank lines and distinguish paragraph separators from empty paragraphs. Blank lines inside a block range are expressed by soft wrapping and are not laid out twice.
-fn blank_line_offsets(doc: &RenderDoc, source: &str) -> Vec<BlankLine> {
-    let lines: Vec<&str> = source.split('\n').collect();
-    let mut starts = Vec::with_capacity(lines.len());
-    let mut start = 0usize;
-    for line in &lines {
-        starts.push(start);
-        start += line.len() + 1;
-    }
-    // Merge block source ranges once so each line's coverage check is O(1) instead of O(blocks).
-    let mut ranges: Vec<(usize, usize)> = doc
-        .blocks
-        .iter()
-        .map(|block| {
-            // A trailing hard break renders its empty continuation line inside the paragraph,
-            // so the blank line starting at the block end belongs to the block, not to separators.
-            let end = if paragraph_ends_with_hard_break(block, source) {
-                block.source.end + 1
-            } else {
-                block.source.end
-            };
-            (block.source.start, end)
-        })
-        .collect();
-    ranges.sort_unstable_by_key(|&(start, _)| start);
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (start, end) in ranges {
-        if end <= start {
-            continue;
-        }
-        if let Some(last) = merged.last_mut() {
-            if start <= last.1 {
-                last.1 = last.1.max(end);
-                continue;
-            }
-        }
-        merged.push((start, end));
-    }
-    let mut range_index = 0usize;
-    let mut outside_block = Vec::with_capacity(lines.len());
-    for &start in &starts {
-        while range_index < merged.len() && merged[range_index].1 <= start {
-            range_index += 1;
-        }
-        let inside = range_index < merged.len() && merged[range_index].0 <= start;
-        outside_block.push(!inside);
-    }
-    let is_blank_outside_block =
-        |index: usize| lines[index].trim().is_empty() && outside_block[index];
-
-    let mut result = Vec::new();
-    let mut index = 0usize;
-    // Blank runs are visited in ascending offset order, so the quote checks sweep the
-    // block list once instead of scanning every block per run; a naive per-run scan
-    // made opening long documents quadratic.
-    let mut block_cursor = 0usize;
-    let mut after_quote_best: Option<&pl_markdown::RenderBlock> = None;
-    while index < lines.len() {
-        if !is_blank_outside_block(index) {
-            index += 1;
-            continue;
-        }
-        let run_start = index;
-        while index < lines.len() && is_blank_outside_block(index) {
-            index += 1;
-        }
-        let count = index - run_start;
-        let followed_by_text = index < lines.len();
-        // Among consecutive blank lines, each pair represents one empty paragraph; any leftover single blank line is just a paragraph separator.
-        let mut visible_count = if followed_by_text {
-            (count - 1) / 2
-        } else {
-            (count / 2).max(1)
-        };
-        // After leaving an empty quote line, the blank line left in the source is the new paragraph holding the caret and must be shown with a placeholder;
-        // otherwise the following paragraph would sit on the same line as the caret. Blank lines between quotes are still separators and stay hidden.
-        if followed_by_text {
-            let run_start_offset = starts[run_start];
-            while block_cursor < doc.blocks.len() {
-                let block = &doc.blocks[block_cursor];
-                if block.source.end > run_start_offset {
-                    break;
-                }
-                after_quote_best = match after_quote_best {
-                    Some(best) if best.source.end > block.source.end => Some(best),
-                    _ => Some(block),
-                };
-                block_cursor += 1;
-            }
-            let after_quote = after_quote_best
-                .map(|block| matches!(block.kind, BlockKind::Quote))
-                .unwrap_or(false);
-            let run_end_offset = starts[index];
-            let before_quote = doc.blocks[block_cursor.min(doc.blocks.len())..]
-                .iter()
-                .find(|block| block.source.start >= run_end_offset)
-                .map(|block| matches!(block.kind, BlockKind::Quote))
-                .unwrap_or(false);
-            if after_quote && !before_quote {
-                visible_count = visible_count.max(1);
-            }
-        }
-        // Visible empty paragraphs fall on the second, fourth, ... line of a run of blank lines: the first blank line is only the
-        // separator of the previous paragraph, and the second blank line after the pair is the start of the new paragraph. If the run has fewer than two lines
-        // (for example an empty paragraph added after leaving a quote), fall back to the original trailing line so there is still a landing spot.
-        let mut visible_lines = vec![false; count];
-        for index_in_visible in 0..visible_count {
-            let line_index =
-                (2 * index_in_visible + 1).min(count - visible_count + index_in_visible);
-            visible_lines[line_index] = true;
-        }
-        for (line_index, &offset) in starts[run_start..index].iter().enumerate() {
-            result.push(BlankLine {
-                offset,
-                end: offset + lines[run_start + line_index].len(),
-                visible: visible_lines[line_index],
-            });
-        }
-    }
-    result
 }
 
 /// Zero-width caret anchor: allows the caret to be placed on blank lines and empty content blocks.
@@ -2129,6 +2336,7 @@ fn inlines(
     max_width: f32,
     font: f32,
     measurer: &mut dyn TextMeasurer,
+    hard_break_continuation: bool,
 ) -> Vec<Vec<Piece>> {
     let mut lines = match &block.content {
         BlockContent::Inlines(spans) => wrap_spans(spans, source, max_width, font, measurer),
@@ -2166,7 +2374,7 @@ fn inlines(
     {
         lines.pop();
     }
-    if paragraph_ends_with_hard_break(block, source) {
+    if hard_break_continuation {
         lines.push(Vec::new());
     }
     lines
@@ -3344,6 +3552,11 @@ pub fn hit_to_offset(layout: &DocLayout, source: &str, point: (i32, i32)) -> Opt
 /// Spans outside the offset's source range are skipped without touching their characters:
 /// on long documents the full per-character walk ran on every frame.
 pub fn offset_to_point(layout: &DocLayout, offset: usize) -> Option<CaretPoint> {
+    if let Some((pending_offset, point)) = layout.pending_caret {
+        if pending_offset == offset {
+            return Some(point);
+        }
+    }
     let mut fallback = None;
     let mut anchor = None;
     for span in &layout.spans {
@@ -3429,6 +3642,7 @@ mod tests {
             image_dirs: &[],
             allow_remote: true,
             collapsed: &collapsed,
+            pending_hard_break: None,
         };
         let Some(actual) = incremental_layout(
             IncrementalLayoutBase {
@@ -3451,6 +3665,7 @@ mod tests {
             image_dirs: &[],
             allow_remote: true,
             collapsed: &collapsed,
+            pending_hard_break: None,
         };
         assert!(
             incremental_layout_in_place(
@@ -3951,6 +4166,7 @@ mod tests {
             &[],
             true,
             &HashSet::new(),
+            None,
         );
         let block = layout
             .blocks
@@ -5275,6 +5491,96 @@ mod tests {
     }
 
     #[test]
+    fn pending_hard_break_matches_typed_layout_without_editing_source() {
+        for (source, pending_offset, typed) in [
+            ("段落6\n\n段落7", "段落6".len(), "段落6  \nX\n\n段落7"),
+            ("行1\n行2", "行1".len(), "行1  \nX\n行2"),
+            ("行1\n行2", "行1\n行2".len(), "行1\n行2  \nX"),
+            ("行1\n行2abc", "行1\n行2".len(), "行1\n行2  \nXabc"),
+            ("hello world", "hello".len(), "hello  \nX world"),
+        ] {
+            let doc = pl_markdown::parse(source);
+            let rect = RectI::new(0, 0, 600, 400);
+            let mut measurer = rr_text::ApproxMeasurer;
+            let plain = layout(&doc, source, rect, 0, &mut measurer);
+            let with_pending = layout_with_images(
+                &doc,
+                source,
+                rect,
+                0,
+                &mut measurer,
+                &[],
+                true,
+                &HashSet::new(),
+                Some(pending_offset),
+            );
+            let typed_layout = laid(typed);
+            let typed_offset = typed.find('X').unwrap();
+
+            let pending_caret =
+                offset_to_point(&with_pending, pending_offset).expect("pending caret");
+            let typed_caret = offset_to_point(&typed_layout, typed_offset).expect("typed caret");
+            assert_eq!(
+                pending_caret.baseline, typed_caret.baseline,
+                "{source:?} @ {pending_offset}"
+            );
+            assert_eq!(
+                pending_caret.x, typed_caret.x,
+                "{source:?} @ {pending_offset}"
+            );
+            let plain_caret = offset_to_point(&plain, pending_offset).expect("plain caret");
+            assert!(pending_caret.baseline > plain_caret.baseline, "{source:?}");
+            assert_eq!(
+                with_pending.height, typed_layout.height,
+                "pending height must match the typed layout for {source:?} @ {pending_offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_hard_break_moves_caret_in_list_quote_heading_and_empty_line() {
+        let rect = RectI::new(0, 0, 600, 400);
+        let mut measurer = rr_text::ApproxMeasurer;
+        for (source, pending) in [
+            ("- item", "- item".len()),
+            ("- item", "- it".len()),
+            ("> quote", "> quote".len()),
+            ("> quote", "> qu".len()),
+            ("# head", "# head".len()),
+            ("", 0usize),
+        ] {
+            let doc = pl_markdown::parse(source);
+            let plain = layout(&doc, source, rect, 0, &mut measurer);
+            let with_pending = layout_with_images(
+                &doc,
+                source,
+                rect,
+                0,
+                &mut measurer,
+                &[],
+                true,
+                &HashSet::new(),
+                Some(pending),
+            );
+            let pending_caret = offset_to_point(&with_pending, pending).expect("pending caret");
+            let plain_caret = offset_to_point(&plain, pending).expect("plain caret");
+            assert!(
+                pending_caret.baseline > plain_caret.baseline,
+                "source {source:?} pending {pending}"
+            );
+            assert_eq!(
+                with_pending.pending_caret.map(|(offset, _)| offset),
+                Some(pending),
+                "source {source:?} pending {pending}"
+            );
+            assert!(
+                with_pending.height > plain.height,
+                "source {source:?} pending {pending}"
+            );
+        }
+    }
+
+    #[test]
     fn hard_break_stays_in_the_same_paragraph() {
         let source = "first line  \nsecond line";
         let laid = laid(source);
@@ -5689,6 +5995,14 @@ mod tests {
             quote.height
         );
         assert_eq!(quote.y + quote.height, laid.blocks[1].y);
+    }
+
+    #[test]
+    fn deleting_dedicated_hard_break_line_relayouts_paragraph() {
+        let dedicated = "有\n\n段落3  \n\n\n在在在\n\n段落4";
+        let single = "有\n\n段落3  \n\n在在在\n\n段落4";
+        assert!(assert_incremental_layout_parity(dedicated, single));
+        assert!(assert_incremental_layout_parity(single, dedicated));
     }
 
     #[test]
