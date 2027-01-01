@@ -481,6 +481,55 @@ mod tests {
     }
 
     #[test]
+    fn typing_on_implicit_hard_break_line_keeps_following_paragraph() {
+        let mut state = Editor::empty(1);
+        state.lines = vec!["段落3  ".to_owned(), String::new(), "段落4".to_owned()].into();
+        let continuation = state.byte_from_line_col(1, 0);
+        state.set_wysiwyg_cursor(continuation);
+        insert_at_cursor(&mut state, "在");
+        insert_at_cursor(&mut state, "大");
+
+        assert_eq!(
+            state.lines,
+            vec![
+                "段落3  ".to_owned(),
+                "在大".to_owned(),
+                String::new(),
+                "段落4".to_owned()
+            ]
+        );
+        assert_eq!(
+            state.wysiwyg_cursor,
+            state.byte_from_line_col(1, usize::MAX)
+        );
+    }
+
+    #[test]
+    fn typing_after_shift_enter_keeps_one_blank_separator() {
+        for initial in [
+            vec!["段落3".to_owned(), String::new(), "段落4".to_owned()],
+            vec!["段落3".to_owned(), "段落4".to_owned()],
+        ] {
+            let mut state = Editor::empty(1);
+            state.lines = initial.into();
+            state.set_wysiwyg_cursor("段落3".len());
+            hard_break_at_cursor(&mut state);
+            insert_at_cursor(&mut state, "在");
+            insert_at_cursor(&mut state, "大");
+
+            assert_eq!(
+                state.lines,
+                vec![
+                    "段落3  ".to_owned(),
+                    "在大".to_owned(),
+                    String::new(),
+                    "段落4".to_owned()
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn toggle_task_switches_marker() {
         let mut state = Editor::empty(1);
         state.lines = vec!["- [ ] Item".to_owned()].into();

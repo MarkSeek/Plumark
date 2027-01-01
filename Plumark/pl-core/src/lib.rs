@@ -852,6 +852,39 @@ impl std::ops::DerefMut for EditorLines {
     }
 }
 
+/// Whether `offset` sits on the implicit empty line a paragraph's trailing hard break renders in
+/// front of a single paragraph-separator newline. Typing there must materialize the line with its
+/// own newline, otherwise the text would consume the separator and merge the following paragraph.
+fn is_implicit_hard_break_line(source: &str, offset: usize) -> bool {
+    if offset == 0 || offset >= source.len() {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    let previous_content_end =
+        if offset >= 2 && bytes[offset - 2] == b'\r' && bytes[offset - 1] == b'\n' {
+            offset - 2
+        } else if bytes[offset - 1] == b'\n' {
+            offset - 1
+        } else {
+            return false;
+        };
+    let rest = &source[offset..];
+    let next = if let Some(after) = rest.strip_prefix("\r\n") {
+        after
+    } else if let Some(after) = rest.strip_prefix('\n') {
+        after
+    } else {
+        return false;
+    };
+    if next.is_empty() || next.starts_with('\n') || next.starts_with("\r\n") {
+        return false;
+    }
+    let previous_start = source[..previous_content_end]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    source[previous_start..previous_content_end].ends_with("  ")
+}
+
 /// Per-open-file editor state: source lines, caret, selection, scroll, IME preedit, folds, and undo history.
 ///
 /// Every tab owns one `Editor`; switching tabs swaps the active editor rather than resetting state.
@@ -1225,6 +1258,16 @@ impl Editor {
     pub fn insert_text_at_byte(&mut self, offset: usize, text: &str) -> usize {
         if text.is_empty() {
             return self.wysiwyg_cursor;
+        }
+        if self.selection_range().is_none()
+            && !text.contains('\n')
+            && !text.contains('\r')
+            && is_implicit_hard_break_line(self.source_str(), offset)
+        {
+            let cursor = offset + text.len();
+            self.replace_document_range(offset, offset, &format!("{text}\n"));
+            self.set_wysiwyg_cursor(cursor);
+            return cursor;
         }
         let (start, end) = self.selection_range().unwrap_or((offset, offset));
         self.replace_document_range(start, end, text);

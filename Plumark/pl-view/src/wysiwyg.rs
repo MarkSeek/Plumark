@@ -942,6 +942,44 @@ fn trailing_source_lines(block: &pl_markdown::RenderBlock, source: &str) -> usiz
     }
 }
 
+/// Whether a paragraph renders an empty continuation line for a trailing hard break.
+///
+/// The hard break line must be followed by a dedicated blank line: either the document ends there,
+/// or another newline follows before the next content. A single paragraph-separator newline with
+/// content right after it is an ordinary paragraph break whose trailing spaces stay invisible.
+fn paragraph_ends_with_hard_break(block: &pl_markdown::RenderBlock, source: &str) -> bool {
+    if !matches!(block.kind, BlockKind::Paragraph) {
+        return false;
+    }
+    let BlockContent::Inlines(spans) = &block.content else {
+        return false;
+    };
+    let end = block.source.end.min(source.len());
+    let last_text_end = spans
+        .last()
+        .map(|span| span.source.end.min(end))
+        .unwrap_or(block.source.start.min(end));
+    let rest = &source[last_text_end..end];
+    let Some((line, _)) = rest.split_once('\n') else {
+        return false;
+    };
+    if !line.strip_suffix('\r').unwrap_or(line).ends_with("  ") {
+        return false;
+    }
+    let after = &source[end..];
+    let after_first = after
+        .strip_prefix("\r\n")
+        .or_else(|| after.strip_prefix('\n'));
+    match after_first {
+        None => after.is_empty(),
+        Some(after_first) => {
+            after_first.is_empty()
+                || after_first.starts_with('\n')
+                || after_first.starts_with("\r\n")
+        }
+    }
+}
+
 /// pulldown-cmark emits no text for lines that contain only a quote marker, such as the second line in `> line1\n> \n> line2`.
 #[derive(Debug, Clone, Copy)]
 struct QuoteBlankLine {
@@ -1300,7 +1338,11 @@ fn layout_blocks(
                         pl_theme::body_font_size(),
                     );
                 }
-                let trailing = trailing_source_lines(block, source);
+                let trailing = if paragraph_ends_with_hard_break(block, source) {
+                    0
+                } else {
+                    trailing_source_lines(block, source)
+                };
                 if trailing > 0 || ends_with_empty_line(&lines) {
                     push_caret_anchor(
                         &mut result,
@@ -1845,7 +1887,16 @@ fn blank_line_offsets(doc: &RenderDoc, source: &str) -> Vec<BlankLine> {
     let mut ranges: Vec<(usize, usize)> = doc
         .blocks
         .iter()
-        .map(|block| (block.source.start, block.source.end))
+        .map(|block| {
+            // A trailing hard break renders its empty continuation line inside the paragraph,
+            // so the blank line starting at the block end belongs to the block, not to separators.
+            let end = if paragraph_ends_with_hard_break(block, source) {
+                block.source.end + 1
+            } else {
+                block.source.end
+            };
+            (block.source.start, end)
+        })
         .collect();
     ranges.sort_unstable_by_key(|&(start, _)| start);
     let mut merged: Vec<(usize, usize)> = Vec::new();
@@ -2114,6 +2165,9 @@ fn inlines(
         && ends_with_empty_line(&lines)
     {
         lines.pop();
+    }
+    if paragraph_ends_with_hard_break(block, source) {
+        lines.push(Vec::new());
     }
     lines
 }
@@ -5154,6 +5208,70 @@ mod tests {
             .find(|span| span.text == "a")
             .expect("body span");
         assert!(paragraph.baseline > body.baseline);
+    }
+
+    #[test]
+    fn trailing_spaces_before_single_separator_do_not_add_line() {
+        let source = "段落5\n\nd      \n\n段落6";
+        let layout = laid(source);
+        let baseline = |text: &str| {
+            layout
+                .spans
+                .iter()
+                .find(|span| span.text == text)
+                .unwrap_or_else(|| panic!("missing span: {text}"))
+                .baseline
+        };
+        let gap = pl_theme::wysiwyg_line_height() + 6;
+        assert_eq!(baseline("d") - baseline("段落5"), gap);
+        assert_eq!(baseline("段落6") - baseline("d"), gap);
+    }
+
+    #[test]
+    fn hard_break_at_paragraph_end_keeps_empty_line_for_caret() {
+        let source = "段落6  \n\n\n段落7";
+        let layout = laid(source);
+        let first = layout
+            .spans
+            .iter()
+            .find(|span| span.text == "段落6")
+            .expect("first paragraph");
+        let next = layout
+            .spans
+            .iter()
+            .find(|span| span.text == "段落7")
+            .expect("next paragraph");
+        let caret = offset_to_point(&layout, "段落6  \n".len()).expect("continuation caret");
+
+        assert_eq!(
+            caret.baseline,
+            first.baseline + pl_theme::wysiwyg_paragraph_line_height()
+        );
+        assert_eq!(caret.x, first.x);
+        assert!(
+            caret.baseline < next.baseline,
+            "continuation line must stay above the next paragraph"
+        );
+        let typed = laid("段落6  \nX\n\n段落7");
+        let typed_caret = offset_to_point(&typed, "段落6  \nX".len()).expect("typed caret");
+        assert_eq!(typed_caret.baseline, caret.baseline);
+    }
+
+    #[test]
+    fn hard_break_at_document_end_keeps_single_continuation_line() {
+        let source = "abc  \n";
+        let laid = laid(source);
+        let first = laid
+            .spans
+            .iter()
+            .find(|span| span.text == "abc")
+            .expect("paragraph");
+        let caret = offset_to_point(&laid, source.len()).expect("continuation caret");
+
+        assert_eq!(
+            caret.baseline,
+            first.baseline + pl_theme::wysiwyg_paragraph_line_height()
+        );
     }
 
     #[test]
