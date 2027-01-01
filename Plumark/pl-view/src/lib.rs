@@ -697,7 +697,8 @@ pub fn editor_position_to_cursor(
     let first_baseline = source.y + pl_theme::SOURCE_TOP_PADDING;
     let offset = point.1 - first_baseline + state.active_editor.doc_scroll_y;
     let text_rect = editor_text_rect(source);
-    let text_x = text_rect.x + pl_theme::SOURCE_GUTTER_WIDTH;
+    let text_x =
+        text_rect.x + source_editor::source_gutter_width(state.active_editor.lines.len(), measurer);
     let layout = source_cache.get_or_layout(
         state.active_doc_key,
         state.active_editor.doc_revision,

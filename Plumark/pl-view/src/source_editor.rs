@@ -202,6 +202,21 @@ struct SourceLayoutKey {
     doc_index: usize,
     revision: u64,
     text_rect: RectI,
+    gutter_width: i32,
+}
+
+/// Minimum gap between the widest line number and the first source column.
+const GUTTER_GAP: i32 = 12;
+
+/// Width of the line-number gutter for a document with `line_count` lines.
+/// Scales with the widest line number so large numbers never overlap source text.
+pub fn source_gutter_width(line_count: usize, measurer: &mut dyn TextMeasurer) -> i32 {
+    let digits = line_count.max(1).to_string().len();
+    if digits <= 2 {
+        return pl_theme::SOURCE_GUTTER_WIDTH;
+    }
+    let widest = measurer.measure(&"9".repeat(digits), pl_theme::FONT_META, None);
+    (widest.ceil() as i32 + GUTTER_GAP).max(pl_theme::SOURCE_GUTTER_WIDTH)
 }
 
 #[derive(Debug, Clone)]
@@ -294,16 +309,18 @@ impl SourceLayoutCache {
         wrap: bool,
         measurer: &mut dyn TextMeasurer,
     ) -> Rc<SourceLayout> {
+        let gutter_width = source_gutter_width(lines.len(), measurer);
         let key = SourceLayoutKey {
             doc_index,
             revision,
             text_rect,
+            gutter_width,
         };
         if let Some(layout) = self.lookup(key) {
             return layout;
         }
         let max_width = if wrap {
-            text_width(text_rect)
+            text_width(text_rect, gutter_width)
         } else {
             100_000.0
         };
@@ -350,8 +367,8 @@ impl SourceLayoutCache {
 }
 
 /// Available width for body text: the text area width minus the line-number gutter.
-fn text_width(text_rect: RectI) -> f32 {
-    (text_rect.width - pl_theme::SOURCE_GUTTER_WIDTH).max(80) as f32
+fn text_width(text_rect: RectI, gutter_width: i32) -> f32 {
+    (text_rect.width - gutter_width).max(80) as f32
 }
 
 /// Wrap source lines into visual lines by the available width, preferring to break after whitespace.
@@ -531,7 +548,8 @@ pub fn draw_source(
     );
     frame.push_clip(text_rect);
 
-    let text_x = text_rect.x + pl_theme::SOURCE_GUTTER_WIDTH;
+    let gutter_width = source_gutter_width(state.active_editor.lines.len(), measurer);
+    let text_x = text_rect.x + gutter_width;
     let gutter_x = text_rect.x;
     let line_height = pl_theme::SOURCE_LINE_HEIGHT;
     let visuals = &layout.visuals;
@@ -566,11 +584,14 @@ pub fn draw_source(
         let style = line_style(line);
 
         if visual.start == 0 && state.settings.values.show_line_numbers {
+            let label = (visual.line + 1).to_string();
+            let label_width = measurer.measure(&label, pl_theme::FONT_META, None).ceil() as i32;
+            let number_x = (text_x - GUTTER_GAP - label_width).max(gutter_x);
             text(
                 frame,
-                gutter_x,
+                number_x,
                 baseline,
-                (visual.line + 1).to_string(),
+                label,
                 pl_theme::FONT_META,
                 if visual.line == state.active_editor.cursor_line {
                     pl_theme::ACCENT
@@ -1061,5 +1082,36 @@ mod tests {
             keyword.is_some_and(|color| color != pl_theme::TEXT_SECONDARY),
             "keywords inside fences should use syntax color"
         );
+    }
+
+    #[test]
+    fn wide_line_numbers_do_not_overlap_source_text() {
+        let mut state = AppState::default();
+        state.resize(1112, 647);
+        state.active_editor.lines = vec!["hello".to_owned(); 100_000].into();
+        state.set_mode(pl_core::ViewMode::Source);
+        state.active_editor.doc_scroll_y = 99_990 * pl_theme::SOURCE_LINE_HEIGHT;
+        let (source, _) = crate::panes(&state);
+        let cache = SourceLayoutCache::new();
+        let mut measurer = ApproxMeasurer;
+        let mut frame = Frame::new();
+        frame.begin();
+        draw_source(&mut frame, source, &state, false, &cache, &mut measurer);
+
+        let label = "100000".to_owned();
+        let number_x = frame
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::Text {
+                    text, x, font_size, ..
+                } if text == &label && *font_size == pl_theme::FONT_META => Some(*x),
+                _ => None,
+            })
+            .expect("six-digit line number");
+        let text_x = crate::editor_text_rect(source).x
+            + source_gutter_width(state.active_editor.lines.len(), &mut measurer);
+        let label_width = measurer.measure(&label, pl_theme::FONT_META, None);
+        assert!(number_x as f32 + label_width + 1.0 <= text_x as f32);
     }
 }
