@@ -2706,6 +2706,26 @@ fn inlines(
     lines
 }
 
+/// Offset of the fence marker after leading whitespace and blockquote markers, plus the
+/// remainder of the line. Fences nested in blockquotes open like `` > ```rust ``.
+fn fence_prefix_offset(line: &str) -> Option<(usize, &str)> {
+    let mut offset = 0usize;
+    loop {
+        let rest = line[offset..].trim_start();
+        offset += line[offset..].len() - rest.len();
+        if rest.starts_with("```") || rest.starts_with("~~~") {
+            return Some((offset, rest));
+        }
+        // A blockquote marker is `>` optionally followed by one space or tab.
+        let after_marker = rest.strip_prefix('>')?;
+        offset += 1;
+        let after_space = after_marker
+            .strip_prefix(|marker: char| marker == ' ' || marker == '\t')
+            .unwrap_or(after_marker);
+        offset += after_marker.len() - after_space.len();
+    }
+}
+
 /// Byte range of the info string on a fenced code block's opening line.
 pub fn code_block_language_range(source: &str, block_start: usize) -> Option<Range<usize>> {
     let start = block_start.min(source.len());
@@ -2714,12 +2734,8 @@ pub fn code_block_language_range(source: &str, block_start: usize) -> Option<Ran
         .find('\n')
         .map_or(source.len(), |index| line_start + index);
     let line = &source[line_start..line_end];
-    let trimmed = line.trim_start();
-    if !trimmed.starts_with("```") && !trimmed.starts_with("~~~") {
-        return None;
-    }
-    let marker_start = line_start + (line.len() - trimmed.len());
-    let info_start = marker_start + 3;
+    let (marker_offset, _) = fence_prefix_offset(line)?;
+    let info_start = line_start + marker_offset + 3;
     let info = &source[info_start..line_end];
     Some(info_start..info_start + info.trim_end().len())
 }
@@ -2745,7 +2761,8 @@ pub fn code_block_text(source: &str, block_start: usize) -> Option<String> {
         .find('\n')
         .map_or(source.len(), |index| line_start + index);
     let opening = &source[line_start..opening_end];
-    let marker = if opening.trim_start().starts_with("~~~") {
+    let (_, fence) = fence_prefix_offset(opening)?;
+    let marker = if fence.starts_with("~~~") {
         "~~~"
     } else {
         "```"
@@ -2757,8 +2774,10 @@ pub fn code_block_text(source: &str, block_start: usize) -> Option<String> {
         let line_end = source[offset..]
             .find('\n')
             .map_or(source.len(), |index| offset + index);
-        let line = source[offset..line_end].trim();
-        if line.starts_with(marker) && line[marker.len()..].trim().is_empty() {
+        let line = &source[offset..line_end];
+        let closing = fence_prefix_offset(line)
+            .is_some_and(|(_, fence)| fence.starts_with(marker) && fence[3..].trim().is_empty());
+        if closing {
             body_end = offset;
             break;
         }
@@ -2771,9 +2790,24 @@ pub fn code_block_text(source: &str, block_start: usize) -> Option<String> {
     let text = body
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .map(strip_quote_markers)
         .collect::<Vec<_>>()
         .join("\n");
     Some(text.trim_end_matches('\n').to_owned())
+}
+
+/// Strip leading whitespace and blockquote markers (`> `) from a source line nested in a quote.
+fn strip_quote_markers(line: &str) -> &str {
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start();
+        let Some(after_marker) = trimmed.strip_prefix('>') else {
+            return trimmed;
+        };
+        rest = after_marker
+            .strip_prefix(|marker: char| marker == ' ' || marker == '\t')
+            .unwrap_or(after_marker);
+    }
 }
 
 fn code_pieces(
@@ -5729,6 +5763,21 @@ mod tests {
         assert_eq!(
             code_block_text(untagged, start).as_deref(),
             Some("line one\nline two")
+        );
+
+        // The quoted fence sits after earlier document text, so the info range must be
+        // resolved in absolute coordinates, not relative to the fence line.
+        let quoted = "before Markdown\n\n> ```javascript\n> console.log(\"hi\");\n> ```\nafter\n";
+        let start = quoted.find("```").unwrap();
+        let range = code_block_language_range(quoted, start).expect("quoted language range");
+        assert_eq!(&quoted[range.clone()], "javascript");
+        assert_eq!(
+            code_block_language(quoted, start).as_deref(),
+            Some("javascript")
+        );
+        assert_eq!(
+            code_block_text(quoted, start).as_deref(),
+            Some("console.log(\"hi\");")
         );
     }
 
