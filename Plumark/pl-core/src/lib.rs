@@ -619,6 +619,8 @@ pub struct TableMenuContext {
     /// Source byte range of the table block.
     pub block_start: usize,
     pub block_end: usize,
+    /// Source byte offset the menu was opened at, used to keep the caret inside its cell.
+    pub caret: usize,
     /// Clicked row index including the header row (0 = header).
     pub row: usize,
     /// Clicked column index.

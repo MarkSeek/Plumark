@@ -724,6 +724,112 @@ fn escape_link_destination(value: &str) -> String {
 /// Line index of the table divider row inside a table block.
 const TABLE_DIVIDER_LINE: usize = 1;
 
+/// Byte range of cell `col`'s text within a table line (whitespace-trimmed), or `None`
+/// when the line has fewer cells.
+fn table_cell_range(line: &str, col: usize) -> Option<(usize, usize)> {
+    let trimmed = line.trim();
+    let base = line.len() - trimmed.len();
+    let inner = trimmed.strip_prefix('|')?;
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    // Cell content starts one byte past the leading '|' of `trimmed`.
+    let mut cell_start = 1usize;
+    let mut chars = inner.char_indices().peekable();
+    while let Some((byte, character)) = chars.next() {
+        if character == '\\' && chars.peek().copied().map(|(_, next)| next) == Some('|') {
+            chars.next();
+            continue;
+        }
+        if character == '|' {
+            ranges.push((cell_start, byte + 1));
+            cell_start = byte + 2;
+        }
+    }
+    ranges.push((cell_start, inner.len() + 1));
+    let (start, end) = *ranges.get(col)?;
+    let text = &trimmed[start..end];
+    let lead = text.len() - text.trim_start().len();
+    let trail = text.len() - text.trim_end().len();
+    Some((base + start + lead, base + end - trail))
+}
+
+/// Map the clicked cell to its position after a table operation, so the caret can follow
+/// the cell content. Deleted cells fall back to the nearest surviving position.
+fn map_cell_after_operation(
+    row: usize,
+    col: usize,
+    operation: usize,
+    columns: usize,
+    body_rows_after: usize,
+) -> (usize, usize) {
+    match operation {
+        // Header clicks insert the new row below the header, so the header cell stays put.
+        0 => (if row == 0 { 0 } else { row + 1 }, col),
+        1 => (row, col),
+        2 => (row, col + 1),
+        3 => (row, col),
+        4 => (
+            if row == 0 {
+                0
+            } else {
+                row.min(body_rows_after)
+            },
+            col.min(columns.saturating_sub(1)),
+        ),
+        5 => (row, col.min(columns.saturating_sub(2))),
+        _ => (row, col),
+    }
+}
+
+/// Byte offset relative to the table block start where the caret should land so it stays
+/// in the clicked cell after the operation; `None` falls back to the block start.
+fn table_caret_offset(
+    old_lines: &[&str],
+    new_lines: &[String],
+    table: TableMenuContext,
+    operation: usize,
+    columns: usize,
+) -> Option<usize> {
+    if new_lines.is_empty() {
+        return None;
+    }
+    let body_rows_after = new_lines.len().saturating_sub(2);
+    let (row, col) =
+        map_cell_after_operation(table.row, table.col, operation, columns, body_rows_after);
+    let new_line_index = if row == 0 {
+        0
+    } else {
+        (row + 1).min(new_lines.len() - 1)
+    };
+    let (cell_start, cell_end) = table_cell_range(&new_lines[new_line_index], col)?;
+    // Keep the caret's offset within the old cell content, clamped to the mapped cell.
+    let caret_in_block = table.caret.saturating_sub(table.block_start);
+    let old_line_index = if table.row == 0 {
+        0
+    } else {
+        (table.row + 1).min(old_lines.len().saturating_sub(1))
+    };
+    let relative = old_lines
+        .get(old_line_index)
+        .and_then(|line| table_cell_range(line, table.col))
+        .map(|(old_start, old_end)| {
+            let old_line_offset: usize = old_lines[..old_line_index]
+                .iter()
+                .map(|line| line.len())
+                .sum::<usize>()
+                + old_line_index;
+            caret_in_block.clamp(old_start + old_line_offset, old_end + old_line_offset)
+                - (old_start + old_line_offset)
+        })
+        .unwrap_or(0);
+    let new_line_offset: usize = new_lines[..new_line_index]
+        .iter()
+        .map(|line| line.len())
+        .sum::<usize>()
+        + new_line_index;
+    Some(new_line_offset + cell_start + relative.min(cell_end - cell_start))
+}
+
 /// Rewrite a table block's lines for a context-menu operation, in the order of
 /// `pl_core::ids::CONTEXT_MENU_TABLE_ITEMS`. Returns `None` for malformed tables;
 /// an empty result means the whole table was removed.
@@ -2758,6 +2864,7 @@ impl PlumarkApp {
         Some(TableMenuContext {
             block_start: block.source.start,
             block_end: block.source.end,
+            caret: offset,
             row,
             col,
         })
@@ -2939,6 +3046,9 @@ impl PlumarkApp {
         let trailing_newline = block.ends_with('\n');
         let body = block.strip_suffix('\n').unwrap_or(block);
         let lines: Vec<&str> = body.split('\n').collect();
+        let columns = lines
+            .get(TABLE_DIVIDER_LINE)
+            .map_or(0, |line| split_table_cells(line).len());
         let Some(new_lines) = edit_table_lines(&lines, table, operation) else {
             return;
         };
@@ -2947,7 +3057,10 @@ impl PlumarkApp {
             new_text.push('\n');
         }
         self.state.replace_document_bytes(start, end, &new_text);
-        self.state.set_document_cursor(start, false);
+        // Move the caret with the clicked cell so the user can keep typing where they were.
+        let caret = table_caret_offset(&lines, &new_lines, table, operation, columns)
+            .map_or(start, |offset| start + offset);
+        self.state.set_document_cursor(caret, false);
     }
 
     /// Execute a link-toolbar button; the source offset comes from the layout snapshot taken when the toolbar was shown.
@@ -5441,7 +5554,8 @@ mod tests {
     fn table_context(row: usize, col: usize) -> TableMenuContext {
         TableMenuContext {
             block_start: 0,
-            block_end: 0,
+            block_end: 60,
+            caret: 0,
             row,
             col,
         }
@@ -5506,6 +5620,92 @@ mod tests {
         // Malformed tables are left untouched.
         assert!(edit_table_lines(&["just text"], table_context(0, 0), 0).is_none());
         assert!(edit_table_lines(&["| a |", "no divider"], table_context(0, 0), 0).is_none());
+    }
+
+    /// Clicked cell: header `Name`, body rows `a`/`b`, second column `1`/`2`.
+    /// Source starts at 0, so block-relative offsets equal document offsets.
+    fn clicked_cell_context(caret: usize) -> TableMenuContext {
+        TableMenuContext {
+            block_start: 0,
+            block_end: 60,
+            caret,
+            row: 2,
+            col: 1,
+        }
+    }
+
+    #[test]
+    fn table_cell_range_finds_cell_text_and_skips_escapes() {
+        let lines = table_lines();
+        assert_eq!(table_cell_range(lines[0], 0), Some((2, 6)));
+        assert_eq!(table_cell_range(lines[0], 1), Some((9, 14)));
+        assert_eq!(table_cell_range("| a\\|b | c |", 0), Some((2, 6)));
+        assert_eq!(table_cell_range(lines[0], 5), None);
+    }
+
+    #[test]
+    fn table_caret_follows_cell_after_row_insert_and_delete() {
+        let lines = table_lines();
+        // Click on "2" in row 2, column 1 (line 3 starts at 41, the cell at 47..48).
+        let context = clicked_cell_context(47);
+        // Insert a row above: the clicked row shifts down one line.
+        let new_lines = edit_table_lines(&lines, context, 0).unwrap();
+        assert_eq!(new_lines[3], "|  |  |");
+        let offset = table_caret_offset(&lines, &new_lines, context, 0, 2).unwrap();
+        assert_eq!(offset, 55);
+        assert_eq!(&new_lines.join("\n")[55..56], "2");
+        // Insert a row below: the clicked cell does not move.
+        let new_lines = edit_table_lines(&lines, context, 1).unwrap();
+        let offset = table_caret_offset(&lines, &new_lines, context, 1, 2).unwrap();
+        assert_eq!(offset, 47);
+        // Delete the clicked row: the caret falls back to the same row index in the
+        // remaining table, now holding "1".
+        let new_lines = edit_table_lines(&lines, context, 4).unwrap();
+        let offset = table_caret_offset(&lines, &new_lines, context, 4, 2).unwrap();
+        assert_eq!(offset, 37);
+        assert_eq!(&new_lines.join("\n")[37..38], "1");
+    }
+
+    #[test]
+    fn table_caret_follows_cell_after_column_insert() {
+        let lines = table_lines();
+        // Click on "a" in row 1, column 0 (line 2 starts at 31, the cell at 33..34).
+        let context = TableMenuContext {
+            block_start: 0,
+            block_end: 60,
+            caret: 33,
+            row: 1,
+            col: 0,
+        };
+        // Insert a column left: the clicked cell shifts one column right.
+        let new_lines = edit_table_lines(&lines, context, 2).unwrap();
+        let offset = table_caret_offset(&lines, &new_lines, context, 2, 2).unwrap();
+        assert_eq!(offset, 45);
+        assert_eq!(&new_lines.join("\n")[45..46], "a");
+        // Insert a column right: the clicked cell keeps its column, but the wider
+        // header and divider shift it further down the block.
+        let new_lines = edit_table_lines(&lines, context, 3).unwrap();
+        let offset = table_caret_offset(&lines, &new_lines, context, 3, 2).unwrap();
+        assert_eq!(offset, 42);
+        assert_eq!(&new_lines.join("\n")[42..43], "a");
+        // Delete a column: the caret lands on the nearest surviving cell in its row.
+        let new_lines = edit_table_lines(&lines, context, 5).unwrap();
+        let offset = table_caret_offset(&lines, &new_lines, context, 5, 2).unwrap();
+        assert_eq!(offset, 20);
+        assert_eq!(&new_lines.join("\n")[20..21], "1");
+    }
+
+    #[test]
+    fn table_caret_falls_back_to_block_start_when_table_is_removed() {
+        let lines = table_lines();
+        // Deleting the last column removes the whole table.
+        let one_column: Vec<&str> = vec!["| a |", "| --- |"];
+        let new_lines = edit_table_lines(&one_column, table_context(0, 0), 5).unwrap();
+        assert!(new_lines.is_empty());
+        assert_eq!(
+            table_caret_offset(&lines, &new_lines, table_context(0, 0), 5, 1),
+            None
+        );
     }
 
     #[test]

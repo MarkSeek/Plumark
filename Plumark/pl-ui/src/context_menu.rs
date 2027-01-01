@@ -215,6 +215,7 @@ mod tests {
             Some(TableMenuContext {
                 block_start: 0,
                 block_end: 0,
+                caret: 0,
                 row: 0,
                 col: 0,
             }),
