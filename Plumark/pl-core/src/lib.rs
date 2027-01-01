@@ -5226,16 +5226,40 @@ fn push_related_term(terms: &mut Vec<String>, word: &str) {
     }
 }
 
+/// Move a byte offset down to the nearest UTF-8 character boundary.
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Move a byte offset up to the nearest UTF-8 character boundary.
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
 /// Extract body text around a matched keyword to use as the summary of a Related list item.
 fn related_excerpt(content: &str, term: Option<&str>) -> String {
     let flat: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = flat.to_lowercase();
-    let start = term
-        .and_then(|term| lower.find(term))
-        .map(|index| index.saturating_sub(20))
-        .unwrap_or(0)
-        .min(flat.len().saturating_sub(1));
-    let end = (start + 64).min(flat.len());
+    let start = floor_char_boundary(
+        &flat,
+        term.and_then(|term| lower.find(term))
+            .map(|index| index.saturating_sub(20))
+            .unwrap_or(0)
+            .min(flat.len()),
+    );
+    let end = ceil_char_boundary(&flat, (start + 64).min(flat.len()));
     let mut excerpt = flat[start..end].trim().to_owned();
     if start > 0 {
         excerpt.insert_str(0, "…");
@@ -7242,5 +7266,15 @@ mod tests {
         );
         state.reorder_tab(9, 0);
         assert_eq!(state.tabs, before, "out-of-range index produces no change");
+    }
+
+    #[test]
+    fn related_excerpt_respects_utf8_boundaries() {
+        let content = "# 测试 > 本文档用于全面测试 Markdown 编辑器的解析、渲染和编辑能力。 > 覆盖 CommonMark、GFM、扩展语法、HTML 和 LaTeX。";
+        let excerpt = related_excerpt(content, Some("markdown"));
+        assert!(excerpt.contains("Markdown"));
+        assert!(excerpt.starts_with('…'));
+        assert!(excerpt.ends_with('…'));
+        assert_eq!(related_excerpt("短文本", None), "短文本");
     }
 }
