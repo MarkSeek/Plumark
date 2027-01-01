@@ -14,9 +14,10 @@ use pl_core::{
     scrollbar_geometry,
     settings::{self, SettingControl, SettingId},
     AppState, ChatMode, EditorPane, EmojiTarget, LinkEditField, LinkInfo, ScrollTarget,
-    SettingsCategory, SidePanelPage, Splitter, TabTarget, TextTarget, TreeDragOutcome, ViewMode,
+    SettingsCategory, SidePanelPage, Splitter, TabTarget, TableMenuContext, TextTarget,
+    TreeDragOutcome, ViewMode,
 };
-use pl_markdown::MarkdownCache;
+use pl_markdown::{BlockContent, BlockKind, MarkdownCache};
 use pl_view::source_editor::SourceLayoutCache;
 use pl_view::wysiwyg::LayoutCache;
 use rr_core::{scrollbar_click_scroll_y, Result, WidgetId};
@@ -718,6 +719,158 @@ fn escape_link_destination(value: &str) -> String {
     } else {
         escaped
     }
+}
+
+/// Line index of the table divider row inside a table block.
+const TABLE_DIVIDER_LINE: usize = 1;
+
+/// Rewrite a table block's lines for a context-menu operation, in the order of
+/// `pl_core::ids::CONTEXT_MENU_TABLE_ITEMS`. Returns `None` for malformed tables;
+/// an empty result means the whole table was removed.
+fn edit_table_lines(
+    lines: &[&str],
+    table: TableMenuContext,
+    operation: usize,
+) -> Option<Vec<String>> {
+    if lines.len() < 2 {
+        return None;
+    }
+    let is_table_line = |line: &str| line.trim_start().starts_with('|');
+    if !is_table_line(lines[0]) || !is_table_line(lines[TABLE_DIVIDER_LINE]) {
+        return None;
+    }
+    let columns = split_table_cells(lines[TABLE_DIVIDER_LINE]).len();
+    if columns == 0 {
+        return None;
+    }
+    match operation {
+        0 => {
+            // Keep the header/divider pair intact, so a click on the header inserts
+            // the new row as the first body row instead.
+            let at = match table.row {
+                0 => TABLE_DIVIDER_LINE + 1,
+                row => (row + 1).min(lines.len() - 1),
+            };
+            let mut result: Vec<String> = lines.iter().map(|value| (*value).to_owned()).collect();
+            result.insert(at, join_table_cells(&vec![String::new(); columns]));
+            Some(result)
+        }
+        1 => {
+            let at = match table.row {
+                0 => TABLE_DIVIDER_LINE + 1,
+                row => (row + 2).min(lines.len()),
+            };
+            let mut result: Vec<String> = lines.iter().map(|value| (*value).to_owned()).collect();
+            result.insert(at, join_table_cells(&vec![String::new(); columns]));
+            Some(result)
+        }
+        2 => insert_table_column(lines, table.col, columns, false),
+        3 => insert_table_column(lines, table.col, columns, true),
+        4 => delete_table_row(lines, table.row),
+        5 => delete_table_column(lines, table.col),
+        _ => None,
+    }
+}
+
+/// Insert an empty column at `col` (or after it when `right`); the divider gains a `---` cell.
+fn insert_table_column(
+    lines: &[&str],
+    col: usize,
+    columns: usize,
+    right: bool,
+) -> Option<Vec<String>> {
+    let insert_at = if right { col + 1 } else { col };
+    let mut result = Vec::with_capacity(lines.len());
+    for (index, line) in lines.iter().enumerate() {
+        let mut cells = split_table_cells(line);
+        let cell = if index == TABLE_DIVIDER_LINE && cells.len() == columns {
+            "---".to_owned()
+        } else {
+            String::new()
+        };
+        cells.insert(insert_at.min(cells.len()), cell);
+        result.push(join_table_cells(&cells));
+    }
+    Some(result)
+}
+
+/// Delete the clicked row; deleting the header also removes the divider and promotes
+/// the first body row to header, and a table reduced to header + divider is removed entirely.
+fn delete_table_row(lines: &[&str], row: usize) -> Option<Vec<String>> {
+    if row == 0 {
+        if lines.len() <= 2 {
+            return Some(Vec::new());
+        }
+        let mut result: Vec<String> = lines
+            .iter()
+            .skip(2)
+            .map(|value| (*value).to_owned())
+            .collect();
+        result.insert(1, lines[TABLE_DIVIDER_LINE].to_owned());
+        Some(result)
+    } else {
+        let at = (row + 1).min(lines.len() - 1);
+        Some(
+            lines
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != at)
+                .map(|(_, value)| (*value).to_owned())
+                .collect(),
+        )
+    }
+}
+
+/// Delete the clicked column from every line; deleting the last column removes the whole table.
+fn delete_table_column(lines: &[&str], col: usize) -> Option<Vec<String>> {
+    let mut result = Vec::with_capacity(lines.len());
+    for line in lines {
+        let mut cells = split_table_cells(line);
+        if cells.len() <= 1 {
+            return Some(Vec::new());
+        }
+        cells.remove(col.min(cells.len() - 1));
+        result.push(join_table_cells(&cells));
+    }
+    Some(result)
+}
+
+/// Split a table line into trimmed cell texts, treating `\|` as a literal pipe.
+fn split_table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix('|').unwrap_or(trimmed);
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '\\' {
+            if chars.peek() == Some(&'|') {
+                current.push('|');
+                chars.next();
+            } else {
+                current.push(character);
+            }
+        } else if character == '|' {
+            cells.push(current.trim().to_owned());
+            current = String::new();
+        } else {
+            current.push(character);
+        }
+    }
+    cells.push(current.trim().to_owned());
+    cells
+}
+
+/// Join cell texts back into a single-line markdown table row.
+fn join_table_cells(cells: &[String]) -> String {
+    let mut line = String::from("|");
+    for cell in cells {
+        line.push(' ');
+        line.push_str(cell);
+        line.push_str(" |");
+    }
+    line
 }
 
 /// Open an external link with the system's default handler; the Windows backend uses `rundll32` to avoid shell parsing of the address.
@@ -2537,7 +2690,77 @@ impl PlumarkApp {
             self.state.set_active_pane(pane);
         }
         focus.focus(pane_id_for_target(target));
-        self.state.open_context_menu(target, design_point);
+        let click_offset = self.click_offset_for_target(target, design_point, measurer);
+        let table = click_offset.and_then(|offset| self.table_context_at(offset));
+        self.state.open_context_menu(target, design_point, table);
+    }
+
+    /// Byte offset a right-click landed at, used to detect whether it happened inside a table.
+    fn click_offset_for_target(
+        &self,
+        target: TextTarget,
+        design_point: (i32, i32),
+        measurer: &mut dyn TextMeasurer,
+    ) -> Option<usize> {
+        match target {
+            TextTarget::Source => pl_view::editor_position_to_cursor(
+                &self.state,
+                &self.source_cache,
+                measurer,
+                design_point,
+            )
+            .map(|(line, col)| self.state.byte_from_line_col(line, col)),
+            TextTarget::Wysiwyg => pl_view::wysiwyg_hit_offset(
+                &self.state,
+                &self.cache,
+                &self.layout_cache,
+                measurer,
+                design_point,
+            ),
+            _ => None,
+        }
+    }
+
+    /// Locate the table block containing `offset` and map it to the clicked row and column.
+    fn table_context_at(&self, offset: usize) -> Option<TableMenuContext> {
+        let source = self.state.source_text();
+        let doc = pl_markdown::parse(&source);
+        let block = doc
+            .blocks
+            .iter()
+            .find(|block| block.kind == BlockKind::Table && block.source.contains(&offset))?;
+        let BlockContent::Table {
+            header_sources,
+            row_sources,
+            ..
+        } = &block.content
+        else {
+            return None;
+        };
+        // Pick the cell whose source range is closest to the click: zero distance for
+        // offsets inside a cell, distance to the nearest boundary otherwise.
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (row, cells) in header_sources.iter().chain(row_sources.iter()).enumerate() {
+            for (col, cell) in cells.iter().enumerate() {
+                let distance = if cell.contains(&offset) {
+                    0
+                } else if offset < cell.start {
+                    cell.start - offset
+                } else {
+                    offset - cell.end.saturating_sub(1)
+                };
+                if best.map_or(true, |(best_distance, _, _)| distance < best_distance) {
+                    best = Some((distance, row, col));
+                }
+            }
+        }
+        let (_, row, col) = best?;
+        Some(TableMenuContext {
+            block_start: block.source.start,
+            block_end: block.source.end,
+            row,
+            col,
+        })
     }
 
     /// Keep the selection when a right-click lands inside it; otherwise place the caret at the click position.
@@ -2635,9 +2858,14 @@ impl PlumarkApp {
             return;
         };
         let target = menu.target;
+        let table = menu.table;
+        // Table item Ids decode to 10..16 but sit in menu rows 7..13; dispatch by row.
+        let index = pl_ui::context_menu::menu_position(index, table.is_some());
+        // Decide enablement before closing: the table-mode item set lives on the open menu.
+        let enabled = pl_ui::context_menu::is_enabled(&self.state, target, index);
         self.state.close_context_menu();
         focus.focus(pane_id_for_target(target));
-        if !pl_ui::context_menu::is_enabled(&self.state, target, index) {
+        if !enabled {
             return;
         }
         match index {
@@ -2692,11 +2920,34 @@ impl PlumarkApp {
                     self.state.select_document_range(0, len);
                 }
             },
+            7..=12 if table.is_some() => {
+                self.apply_table_operation(table.expect("checked above"), index - 7);
+            }
             7 => self.toggle_list(ListKind::Ordered, focus),
             8 => self.toggle_list(ListKind::Unordered, focus),
             9 => self.toggle_list(ListKind::Task, focus),
             _ => {}
         }
+    }
+
+    /// Apply a table context-menu operation (index into `pl_core::ids::CONTEXT_MENU_TABLE_ITEMS`).
+    fn apply_table_operation(&mut self, table: TableMenuContext, operation: usize) {
+        let source = self.state.source_text();
+        let start = table.block_start.min(source.len());
+        let end = table.block_end.min(source.len()).max(start);
+        let block = source.get(start..end).unwrap_or("");
+        let trailing_newline = block.ends_with('\n');
+        let body = block.strip_suffix('\n').unwrap_or(block);
+        let lines: Vec<&str> = body.split('\n').collect();
+        let Some(new_lines) = edit_table_lines(&lines, table, operation) else {
+            return;
+        };
+        let mut new_text = new_lines.join("\n");
+        if trailing_newline && !new_lines.is_empty() {
+            new_text.push('\n');
+        }
+        self.state.replace_document_bytes(start, end, &new_text);
+        self.state.set_document_cursor(start, false);
     }
 
     /// Execute a link-toolbar button; the source offset comes from the layout snapshot taken when the toolbar was shown.
@@ -5177,6 +5428,85 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use pl_core::DocId;
+
+    fn table_lines() -> Vec<&'static str> {
+        vec![
+            "| Name | Value |",
+            "| --- | --- |",
+            "| a | 1 |",
+            "| b | 2 |",
+        ]
+    }
+
+    fn table_context(row: usize, col: usize) -> TableMenuContext {
+        TableMenuContext {
+            block_start: 0,
+            block_end: 0,
+            row,
+            col,
+        }
+    }
+
+    #[test]
+    fn table_cell_splitting_round_trips_alignment_divider() {
+        let cells = split_table_cells("| Name | Value |");
+        assert_eq!(cells, vec!["Name", "Value"]);
+        let cells = split_table_cells("| --- | :---: |");
+        assert_eq!(join_table_cells(&cells), "| --- | :---: |");
+        let cells = split_table_cells("| a\\|b | c |");
+        assert_eq!(cells, vec!["a|b", "c"]);
+    }
+
+    #[test]
+    fn table_row_operations_insert_and_delete_around_clicked_row() {
+        // Insert below the header row lands as the first body row.
+        let lines = edit_table_lines(&table_lines(), table_context(0, 1), 1).unwrap();
+        assert_eq!(lines[2], "|  |  |");
+        // Insert above a body row goes directly above that row.
+        let lines = edit_table_lines(&table_lines(), table_context(2, 0), 0).unwrap();
+        assert_eq!(lines[2], "| a | 1 |");
+        assert_eq!(lines[3], "|  |  |");
+        assert_eq!(lines[4], "| b | 2 |");
+        // Deleting a body row keeps the rest.
+        let lines = edit_table_lines(&table_lines(), table_context(1, 0), 4).unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2], "| b | 2 |");
+    }
+
+    #[test]
+    fn table_header_delete_promotes_first_body_row() {
+        let lines = edit_table_lines(&table_lines(), table_context(0, 0), 4).unwrap();
+        assert_eq!(lines[0], "| a | 1 |");
+        assert_eq!(lines[1], "| --- | --- |");
+        assert_eq!(lines[2], "| b | 2 |");
+    }
+
+    #[test]
+    fn table_column_operations_insert_and_delete() {
+        // Insert a column left of the clicked one: divider gains a `---` cell.
+        let lines = edit_table_lines(&table_lines(), table_context(1, 1), 2).unwrap();
+        assert_eq!(lines[0], "| Name |  | Value |");
+        assert_eq!(lines[1], "| --- | --- | --- |");
+        assert_eq!(lines[2], "| a |  | 1 |");
+        // Insert right of the clicked column.
+        let lines = edit_table_lines(&table_lines(), table_context(1, 1), 3).unwrap();
+        assert_eq!(lines[2], "| a | 1 |  |");
+        // Delete the clicked column.
+        let lines = edit_table_lines(&table_lines(), table_context(1, 0), 5).unwrap();
+        assert_eq!(lines[0], "| Value |");
+        assert_eq!(lines[2], "| 1 |");
+        // Deleting the last column removes the whole table.
+        let one_column: Vec<&str> = lines.iter().map(|line| line.as_str()).collect();
+        let lines = edit_table_lines(&one_column, table_context(0, 0), 5).unwrap();
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn table_operations_reject_malformed_tables() {
+        // Malformed tables are left untouched.
+        assert!(edit_table_lines(&["just text"], table_context(0, 0), 0).is_none());
+        assert!(edit_table_lines(&["| a |", "no divider"], table_context(0, 0), 0).is_none());
+    }
 
     #[test]
     fn splitter_hits_request_resize_cursor() {
@@ -7793,7 +8123,8 @@ mod tests {
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
 
-        app.state.open_context_menu(TextTarget::Chat, (10, 10));
+        app.state
+            .open_context_menu(TextTarget::Chat, (10, 10), None);
         app.handle_click(
             Some(ids::CONTEXT_MENU_SELECT_ALL),
             &mut focus,
@@ -7806,7 +8137,8 @@ mod tests {
         assert!(app.state.context_menu().is_none());
         assert!(focus.is_focused(ids::CHAT_INPUT));
 
-        app.state.open_context_menu(TextTarget::Source, (10, 10));
+        app.state
+            .open_context_menu(TextTarget::Source, (10, 10), None);
         app.event(
             Event::KeyDown {
                 key: "Escape".to_owned(),
@@ -7860,7 +8192,8 @@ mod tests {
             app.state.active_editor.doc_revision += 1;
             let len = app.state.source_text().len();
             app.state.select_document_range(0, len);
-            app.state.open_context_menu(TextTarget::Source, (10, 10));
+            app.state
+                .open_context_menu(TextTarget::Source, (10, 10), None);
 
             app.handle_click(Some(id), &mut focus, &mut measurer);
             assert_eq!(app.state.active_editor.lines, expected);
@@ -8121,7 +8454,8 @@ mod tests {
     #[test]
     fn left_click_outside_dismisses_context_menu() {
         let mut app = test_app();
-        app.state.open_context_menu(TextTarget::Wysiwyg, (10, 10));
+        app.state
+            .open_context_menu(TextTarget::Wysiwyg, (10, 10), None);
         let mut focus = FocusState::default();
         let mut measurer = rr_shell::ApproxMeasurer;
 

@@ -161,6 +161,21 @@ pub const CONTEXT_MENU_SELECT_ALL: WidgetId = WidgetId::new(CONTEXT_MENU_BASE + 
 pub const CONTEXT_MENU_ORDERED_LIST: WidgetId = WidgetId::new(CONTEXT_MENU_BASE + 7);
 pub const CONTEXT_MENU_UNORDERED_LIST: WidgetId = WidgetId::new(CONTEXT_MENU_BASE + 8);
 pub const CONTEXT_MENU_TASK_LIST: WidgetId = WidgetId::new(CONTEXT_MENU_BASE + 9);
+/// Ids for the table operations shown in place of the list items when the menu opens over a table.
+pub const CONTEXT_MENU_INSERT_ROW_ABOVE: WidgetId = WidgetId::new(CONTEXT_MENU_BASE + 10);
+pub const CONTEXT_MENU_INSERT_ROW_BELOW: WidgetId = WidgetId::new(CONTEXT_MENU_BASE + 11);
+pub const CONTEXT_MENU_INSERT_COLUMN_LEFT: WidgetId = WidgetId::new(CONTEXT_MENU_BASE + 12);
+pub const CONTEXT_MENU_INSERT_COLUMN_RIGHT: WidgetId = WidgetId::new(CONTEXT_MENU_BASE + 13);
+pub const CONTEXT_MENU_DELETE_ROW: WidgetId = WidgetId::new(CONTEXT_MENU_BASE + 14);
+pub const CONTEXT_MENU_DELETE_COLUMN: WidgetId = WidgetId::new(CONTEXT_MENU_BASE + 15);
+pub const CONTEXT_MENU_TABLE_ITEMS: [WidgetId; 6] = [
+    CONTEXT_MENU_INSERT_ROW_ABOVE,
+    CONTEXT_MENU_INSERT_ROW_BELOW,
+    CONTEXT_MENU_INSERT_COLUMN_LEFT,
+    CONTEXT_MENU_INSERT_COLUMN_RIGHT,
+    CONTEXT_MENU_DELETE_ROW,
+    CONTEXT_MENU_DELETE_COLUMN,
+];
 /// Id range for floating selection-toolbar buttons, in the same order as the buttons in `pl_ui::selection_toolbar`.
 const SELECTION_TOOLBAR_BASE: u64 = 620;
 pub const SELECTION_TOOL_BOLD: WidgetId = WidgetId::new(SELECTION_TOOLBAR_BASE);
@@ -646,7 +661,7 @@ pub fn context_menu_index(id: WidgetId) -> Option<usize> {
     parse_index(
         id,
         CONTEXT_MENU_BASE,
-        CONTEXT_MENU_BASE + CONTEXT_MENU_ITEMS.len() as u64,
+        CONTEXT_MENU_BASE + CONTEXT_MENU_ITEMS.len() as u64 + CONTEXT_MENU_TABLE_ITEMS.len() as u64,
     )
 }
 

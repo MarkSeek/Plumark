@@ -430,7 +430,7 @@ pub fn context_menu_rect(state: &AppState) -> Option<RectI> {
         anchor,
         (
             pl_ui::context_menu::MENU_WIDTH,
-            pl_ui::context_menu::menu_height(),
+            pl_ui::context_menu::menu_height(state),
         ),
     ))
 }
@@ -2422,7 +2422,7 @@ mod tests {
         state.resize(1112, 647);
         let width = state.canvas_width();
         let height = state.canvas_height();
-        state.open_context_menu(TextTarget::Source, (width + 40, height + 40));
+        state.open_context_menu(TextTarget::Source, (width + 40, height + 40), None);
         let rect = context_menu_rect(&state).unwrap();
         assert!(rect.x >= 0 && rect.y >= 0);
         assert!(rect.right() <= width);
@@ -2496,7 +2496,7 @@ mod tests {
         let mut state = AppState::default();
         state.resize(1112, 647);
         state.set_mode(ViewMode::Source);
-        state.open_context_menu(TextTarget::Source, (250, 200));
+        state.open_context_menu(TextTarget::Source, (250, 200), None);
         let cache = MarkdownCache::new();
         let layout_cache = wysiwyg::LayoutCache::new();
         let source_cache = source_editor::SourceLayoutCache::new();

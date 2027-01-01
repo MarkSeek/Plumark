@@ -613,11 +613,25 @@ impl ChatMessageSelection {
     }
 }
 
+/// Table the context menu was opened over, capturing the clicked cell for row/column operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableMenuContext {
+    /// Source byte range of the table block.
+    pub block_start: usize,
+    pub block_end: usize,
+    /// Clicked row index including the header row (0 = header).
+    pub row: usize,
+    /// Clicked column index.
+    pub col: usize,
+}
+
 /// Currently open context menu, recording its target and popup anchor (logical-pixel coordinates).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextMenuState {
     pub target: TextTarget,
     pub anchor: (i32, i32),
+    /// Set when the menu was opened over a table; the list items are replaced by table operations.
+    pub table: Option<TableMenuContext>,
 }
 
 /// Floating selection toolbar, recording its target input box and mouse anchor (logical-pixel coordinates).
@@ -2075,7 +2089,13 @@ impl AppState {
     }
 
     /// Open the context menu at a logical-pixel coordinate, applying it to the given input box.
-    pub fn open_context_menu(&mut self, target: TextTarget, anchor: (i32, i32)) {
+    /// `table` carries the clicked table cell when the menu was opened over a table.
+    pub fn open_context_menu(
+        &mut self,
+        target: TextTarget,
+        anchor: (i32, i32),
+        table: Option<TableMenuContext>,
+    ) {
         self.tab_menu = None;
         self.tab_context_menu = None;
         self.close_selection_toolbar();
@@ -2083,7 +2103,11 @@ impl AppState {
         self.close_link_edit();
         self.close_chat_mode_menu();
         self.close_code_language_menu();
-        self.context_menu = Some(ContextMenuState { target, anchor });
+        self.context_menu = Some(ContextMenuState {
+            target,
+            anchor,
+            table,
+        });
     }
 
     /// Close the context menu.

@@ -216,6 +216,14 @@ fn lookup(source: &str) -> Option<&'static str> {
         "Paste" => "粘贴",
         "Select All" => "全选",
 
+        // Context menu table operations
+        "Insert Row Above" => "上方插入行",
+        "Insert Row Below" => "下方插入行",
+        "Insert Column Left" => "左侧插入列",
+        "Insert Column Right" => "右侧插入列",
+        "Delete Row" => "删除行",
+        "Delete Column" => "删除列",
+
         // Selection toolbar
         "Bold" => "加粗",
         "Italic" => "斜体",
