@@ -287,6 +287,137 @@ fn is_fence(line: &str) -> bool {
     trimmed.starts_with("```") || trimmed.starts_with("~~~")
 }
 
+/// Fence delimiter and length of a fenced code-block line.
+fn fence_marker(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let marker = trimmed.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let count = trimmed
+        .chars()
+        .take_while(|character| *character == marker)
+        .count();
+    (count >= 3).then_some((marker, count))
+}
+
+/// Fence that is open immediately before `offset`, so a selection starting inside a code block does not format its lines.
+fn open_fence_before(source: &str, offset: usize) -> Option<(char, usize)> {
+    let mut fence = None;
+    let mut cursor = 0;
+    while cursor < offset {
+        let line_end = source[cursor..offset]
+            .find('\n')
+            .map_or(offset, |index| cursor + index);
+        let line = &source[cursor..line_end];
+        if let Some((marker, count)) = fence {
+            if fence_marker(line).is_some_and(|(other, len)| other == marker && len >= count) {
+                fence = None;
+            }
+        } else {
+            fence = fence_marker(line);
+        }
+        cursor = line_end + 1;
+    }
+    fence
+}
+
+/// Build non-overlapping source edits that apply inline markers to each line of a multi-line selection.
+///
+/// Leading indentation, blockquote, heading, and list markers are preserved and fenced code
+/// blocks are left untouched, so the resulting Markdown stays valid for every block. When
+/// every non-empty line is already formatted, the markers are removed instead; mixed selections
+/// are uniformly formatted.
+fn multiline_markdown_edits(
+    source: &str,
+    start: usize,
+    end: usize,
+    prefix: &str,
+    suffix: &str,
+) -> Vec<(usize, usize, String)> {
+    struct LineContent {
+        start: usize,
+        end: usize,
+        unwrap_from: usize,
+        unwrap_to: usize,
+        wrapped: bool,
+    }
+
+    let mut lines = Vec::new();
+    let mut fence = open_fence_before(source, start);
+    let mut cursor = start;
+    while cursor < end {
+        let line_end = source[cursor..end]
+            .find('\n')
+            .map_or(end, |index| cursor + index);
+        let crlf = line_end > cursor && source.as_bytes()[line_end - 1] == b'\r';
+        let content_end = if crlf { line_end - 1 } else { line_end };
+        let line = &source[cursor..content_end];
+        if let Some((marker, count)) = fence {
+            if fence_marker(line).is_some_and(|(other, len)| other == marker && len >= count) {
+                fence = None;
+            }
+        } else if let Some(marker) = fence_marker(line) {
+            fence = Some(marker);
+        } else {
+            let content_start = cursor + (line.len() - strip_block_markers(line).len());
+            if content_start < content_end && !source[content_start..content_end].trim().is_empty()
+            {
+                let content = &source[content_start..content_end];
+                let inner_wrapped = content.len() >= prefix.len() + suffix.len()
+                    && content.starts_with(prefix)
+                    && content.ends_with(suffix);
+                let outer_wrapped = !inner_wrapped
+                    && content_start.checked_sub(prefix.len()).is_some_and(|from| {
+                        source.get(from..content_start) == Some(prefix)
+                            && content_end
+                                .checked_add(suffix.len())
+                                .and_then(|to| source.get(content_end..to))
+                                == Some(suffix)
+                    });
+                lines.push(LineContent {
+                    start: content_start,
+                    end: content_end,
+                    unwrap_from: if outer_wrapped {
+                        content_start - prefix.len()
+                    } else {
+                        content_start
+                    },
+                    unwrap_to: if outer_wrapped {
+                        content_end + suffix.len()
+                    } else {
+                        content_end
+                    },
+                    wrapped: inner_wrapped || outer_wrapped,
+                });
+            }
+        }
+        cursor = if line_end < end { line_end + 1 } else { end };
+    }
+
+    let all_wrapped = !lines.is_empty() && lines.iter().all(|line| line.wrapped);
+    lines
+        .into_iter()
+        .filter(|line| all_wrapped || !line.wrapped)
+        .map(|line| {
+            let content = &source[line.start..line.end];
+            if all_wrapped {
+                let inner = if content.len() >= prefix.len() + suffix.len()
+                    && content.starts_with(prefix)
+                    && content.ends_with(suffix)
+                {
+                    &content[prefix.len()..content.len() - suffix.len()]
+                } else {
+                    content
+                };
+                (line.unwrap_from, line.unwrap_to, inner.to_owned())
+            } else {
+                (line.start, line.end, format!("{prefix}{content}{suffix}"))
+            }
+        })
+        .collect()
+}
+
 /// Rewrite each line of a block to the target type; code blocks are wrapped with their original language tag.
 fn convert_block_lines(lines: &mut Vec<String>, first: usize, last: usize, kind: BlockConvertKind) {
     let language = lines[first..=last]
@@ -3844,6 +3975,9 @@ impl PlumarkApp {
     }
 
     /// Wrap the selection with Markdown markers; pressing again removes them.
+    ///
+    /// A selection spanning multiple lines is formatted per line because CommonMark
+    /// emphasis cannot cross block boundaries (paragraphs, lists, headings, quotes).
     fn toggle_markdown(
         &mut self,
         prefix: &str,
@@ -3862,6 +3996,27 @@ impl PlumarkApp {
         let end = end.min(source.len());
         let start = start.min(end);
         let selected = &source[start..end];
+
+        if selected.contains('\n') {
+            let edits = multiline_markdown_edits(&source, start, end, prefix, suffix);
+            if edits.is_empty() {
+                return;
+            }
+            let from = start.min(edits.iter().map(|edit| edit.0).min().unwrap_or(start));
+            let to = end.max(edits.iter().map(|edit| edit.1).max().unwrap_or(end));
+            let mut replacement = String::with_capacity(to - from);
+            let mut pos = from;
+            for (edit_from, edit_to, text) in edits {
+                replacement.push_str(&source[pos..edit_from]);
+                replacement.push_str(&text);
+                pos = edit_to;
+            }
+            replacement.push_str(&source[pos..to]);
+            self.state.replace_document_bytes(from, to, &replacement);
+            self.state
+                .select_document_range(from, from + replacement.len());
+            return;
+        }
 
         if selected.len() >= prefix.len() + suffix.len()
             && selected.starts_with(prefix)
@@ -7707,6 +7862,189 @@ mod tests {
             app.handle_click(Some(id), &mut focus, &mut measurer);
             assert_eq!(app.state.active_editor.lines[0], expected);
         }
+    }
+
+    /// Inline span texts matching a style predicate, used to verify parsed Markdown formatting.
+    fn styled_texts(
+        doc: &pl_markdown::RenderDoc,
+        predicate: impl Fn(&pl_markdown::SpanStyle) -> bool,
+    ) -> Vec<String> {
+        doc.blocks
+            .iter()
+            .filter_map(|block| match &block.content {
+                pl_markdown::BlockContent::Inlines(spans) => Some(spans),
+                _ => None,
+            })
+            .flatten()
+            .filter(|span| predicate(&span.style))
+            .map(|span| span.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn selection_toolbar_bolds_multiple_paragraphs_and_toggles_off() {
+        let mut app = test_app();
+        let source = "First paragraph.\n\nSecond paragraph.";
+        app.state.active_editor.lines = vec![
+            "First paragraph.".into(),
+            String::new(),
+            "Second paragraph.".into(),
+        ]
+        .into();
+        app.state.active_editor.doc_revision += 1;
+        app.state.select_document_range(0, source.len());
+        app.state
+            .open_selection_toolbar(TextTarget::Source, (300, 200));
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+
+        app.handle_click(Some(ids::SELECTION_TOOL_BOLD), &mut focus, &mut measurer);
+        assert_eq!(
+            app.state.source_text(),
+            "**First paragraph.**\n\n**Second paragraph.**"
+        );
+        assert_eq!(
+            styled_texts(&pl_markdown::parse(&app.state.source_text()), |style| {
+                style.bold
+            }),
+            ["First paragraph.", "Second paragraph."]
+        );
+
+        app.handle_click(Some(ids::SELECTION_TOOL_BOLD), &mut focus, &mut measurer);
+        assert_eq!(app.state.source_text(), source);
+        assert!(
+            styled_texts(&pl_markdown::parse(&app.state.source_text()), |style| {
+                style.bold
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn bold_and_italic_shortcuts_format_multiple_list_items() {
+        for (key, marker, bold, italic) in [("b", "**", true, false), ("i", "*", false, true)] {
+            let mut app = test_app();
+            let source = "- first\n- second\n- third";
+            app.state.active_editor.lines =
+                vec!["- first".into(), "- second".into(), "- third".into()].into();
+            app.state.active_editor.doc_revision += 1;
+            app.state.select_document_range(0, source.len());
+            let mut focus = FocusState::default();
+            focus.focus(ids::EDITOR);
+
+            press_ctrl(&mut app, key, &mut focus);
+            let expected = format!(
+                "- {marker}first{marker}\n- {marker}second{marker}\n- {marker}third{marker}"
+            );
+            assert_eq!(app.state.source_text(), expected);
+            let doc = pl_markdown::parse(&app.state.source_text());
+            assert_eq!(
+                styled_texts(&doc, |style| style.bold == bold && style.italic == italic),
+                ["first", "second", "third"]
+            );
+
+            press_ctrl(&mut app, key, &mut focus);
+            assert_eq!(app.state.source_text(), source);
+        }
+    }
+
+    #[test]
+    fn multiline_formatting_preserves_block_markers_and_unifies_mixed_lines() {
+        let mut app = test_app();
+        app.state.active_editor.lines =
+            vec!["> quoted".into(), "1. ordered".into(), "- [ ] task".into()].into();
+        app.state.active_editor.doc_revision += 1;
+        app.state
+            .select_document_range(0, app.state.source_text().len());
+        let mut focus = FocusState::default();
+        focus.focus(ids::EDITOR);
+
+        press_ctrl(&mut app, "b", &mut focus);
+        assert_eq!(
+            app.state.source_text(),
+            "> **quoted**\n1. **ordered**\n- [ ] **task**"
+        );
+        assert_eq!(
+            styled_texts(&pl_markdown::parse(&app.state.source_text()), |style| {
+                style.bold
+            }),
+            ["quoted", "ordered", "task"]
+        );
+
+        let mut app = test_app();
+        app.state.active_editor.lines = vec!["**already**".into(), "plain".into()].into();
+        app.state.active_editor.doc_revision += 1;
+        app.state
+            .select_document_range(0, app.state.source_text().len());
+        let mut focus = FocusState::default();
+        focus.focus(ids::EDITOR);
+
+        press_ctrl(&mut app, "b", &mut focus);
+        assert_eq!(app.state.source_text(), "**already**\n**plain**");
+        press_ctrl(&mut app, "b", &mut focus);
+        assert_eq!(app.state.source_text(), "already\nplain");
+    }
+
+    #[test]
+    fn multiline_formatting_handles_partial_utf8_and_crlf_selections() {
+        let mut app = test_app();
+        let source = "abc def\n€€€ ghi";
+        app.state.active_editor.lines = vec!["abc def".into(), "€€€ ghi".into()].into();
+        app.state.active_editor.doc_revision += 1;
+        app.state
+            .select_document_range(4, source.find(" ghi").unwrap());
+        let mut focus = FocusState::default();
+        focus.focus(ids::EDITOR);
+
+        press_ctrl(&mut app, "b", &mut focus);
+        assert_eq!(app.state.source_text(), "abc **def**\n**€€€** ghi");
+        assert_eq!(
+            styled_texts(&pl_markdown::parse(&app.state.source_text()), |style| {
+                style.bold
+            }),
+            ["def", "€€€"]
+        );
+
+        let mut app = test_app();
+        app.state.active_editor.lines = vec!["first\r".into(), "second".into()].into();
+        app.state.active_editor.doc_revision += 1;
+        let len = app.state.source_text().len();
+        app.state.select_document_range(0, len);
+        let mut focus = FocusState::default();
+        focus.focus(ids::EDITOR);
+
+        press_ctrl(&mut app, "i", &mut focus);
+        assert_eq!(app.state.source_text(), "*first*\r\n*second*");
+        press_ctrl(&mut app, "i", &mut focus);
+        assert_eq!(app.state.source_text(), "first\r\nsecond");
+    }
+
+    #[test]
+    fn multiline_formatting_skips_fenced_code_blocks() {
+        let mut app = test_app();
+        let source = "Paragraph.\n\n```rust\nlet x = 1;\n```\n\nAfter.";
+        app.state.active_editor.lines = vec![
+            "Paragraph.".into(),
+            String::new(),
+            "```rust".into(),
+            "let x = 1;".into(),
+            "```".into(),
+            String::new(),
+            "After.".into(),
+        ]
+        .into();
+        app.state.active_editor.doc_revision += 1;
+        app.state.select_document_range(0, source.len());
+        let mut focus = FocusState::default();
+        focus.focus(ids::EDITOR);
+
+        press_ctrl(&mut app, "b", &mut focus);
+        assert_eq!(
+            app.state.source_text(),
+            "**Paragraph.**\n\n```rust\nlet x = 1;\n```\n\n**After.**"
+        );
+        press_ctrl(&mut app, "b", &mut focus);
+        assert_eq!(app.state.source_text(), source);
     }
 
     #[test]
