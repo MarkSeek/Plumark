@@ -148,10 +148,16 @@ fn draw_code_controls(
             || state.is_hovered(language_id)
             || state.is_hovered(copy_id);
 
-        frame.hit_rect(
-            ids::code_block_hover(start),
-            RectI::new(block.x, top, block.width, block.height),
-        );
+        // Skip the header controls when the block top is scrolled above the pane:
+        // they would be drawn over the tab bar / title bar, and clipping here is off.
+        if top < pane.y {
+            continue;
+        }
+
+        let hover_rect = RectI::new(block.x, top, block.width, block.height).intersection(pane);
+        if let Some(hover_rect) = hover_rect {
+            frame.hit_rect(ids::code_block_hover(start), hover_rect);
+        }
         pl_ui::draw_language_button(
             frame,
             language_rect,
