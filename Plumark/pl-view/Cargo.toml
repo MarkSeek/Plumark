@@ -11,6 +11,7 @@ pl-i18n = { path = "../pl-i18n" }
 pl-doc = { path = "../pl-doc" }
 pl-markdown = { path = "../pl-markdown" }
 pl-math = { path = "../pl-math" }
+pl-mermaid = { path = "../pl-mermaid" }
 pl-edit = { path = "../pl-edit" }
 pl-highlight = { path = "../pl-highlight" }
 pl-theme = { path = "../pl-theme" }

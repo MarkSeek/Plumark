@@ -87,6 +87,7 @@ pub fn render_commands(
                 thickness,
                 color,
             } => rasterizer.stroke_line_smooth(*x0, *y0, *x1, *y1, *thickness, *color),
+            DrawCommand::FillPolygon { points, color } => rasterizer.fill_polygon(points, *color),
             DrawCommand::Image {
                 x,
                 y,

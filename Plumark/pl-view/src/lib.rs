@@ -511,6 +511,7 @@ fn apply_theme_to_commands(commands: &mut [DrawCommand]) {
             | DrawCommand::RoundRect { color, .. }
             | DrawCommand::Line { color, .. }
             | DrawCommand::SmoothLine { color, .. }
+            | DrawCommand::FillPolygon { color, .. }
             | DrawCommand::Text { color, .. } => *color = pl_theme::resolve_color(*color),
             _ => {}
         }

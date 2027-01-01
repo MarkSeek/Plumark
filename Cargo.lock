@@ -1566,6 +1566,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pl-mermaid"
+version = "0.1.0"
+dependencies = [
+ "rr-core",
+ "rr-text",
+]
+
+[[package]]
 name = "pl-plugin"
 version = "0.1.0"
 dependencies = [
@@ -1632,6 +1640,7 @@ dependencies = [
  "pl-i18n",
  "pl-markdown",
  "pl-math",
+ "pl-mermaid",
  "pl-theme",
  "pl-ui",
  "rr-core",

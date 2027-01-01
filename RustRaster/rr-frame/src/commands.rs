@@ -38,6 +38,11 @@ pub enum DrawCommand {
         thickness: f32,
         color: Color,
     },
+    /// Filled convex or simple polygon in subpixel coordinates, scanline rasterized with antialiased edges, used for diagram shapes.
+    FillPolygon {
+        points: Vec<(f32, f32)>,
+        color: Color,
+    },
     Image {
         x: i32,
         y: i32,

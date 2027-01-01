@@ -131,6 +131,14 @@ impl Frame {
         });
     }
 
+    /// Draw a filled polygon (simple, non-self-intersecting) with antialiased edges, used for diagram shapes.
+    pub fn fill_polygon(&mut self, points: &[(f32, f32)], color: Color) {
+        self.commands.push(DrawCommand::FillPolygon {
+            points: points.to_vec(),
+            color,
+        });
+    }
+
     /// Draw an antialiased subpixel line segment, without rounding endpoints or line width to integers.
     pub fn smooth_line(
         &mut self,

@@ -26,6 +26,8 @@ use rr_widget::{
 pub enum BlockVisual {
     Text,
     Code,
+    /// A successfully rendered Mermaid diagram block.
+    Diagram,
     Quote,
     Table,
     Image,
@@ -134,6 +136,8 @@ pub struct LaidBlock {
     pub cells: Vec<LaidTableCell>,
     /// Bitmap of a successfully loaded image block, scaled proportionally to the available width when drawn.
     pub image: Option<Arc<RgbaImage>>,
+    /// Layout result of a successfully rendered Mermaid diagram block; `None` for other blocks.
+    pub mermaid: Option<Arc<pl_mermaid::MermaidLayout>>,
     /// Blockquote bars, from outermost to innermost; empty for non-quote blocks.
     pub quote_bars: Vec<LaidQuoteBar>,
     pub source: Range<usize>,
@@ -199,8 +203,23 @@ const TABLE_CELL_PADDING: i32 = 5;
 const TABLE_BOTTOM_GAP: i32 = 12;
 /// Maximum height of an image preview; larger images are scaled down proportionally.
 const IMAGE_MAX_HEIGHT: i32 = 320;
+/// Inner padding around a rendered Mermaid diagram inside its block box.
+const DIAGRAM_PADDING: i32 = 10;
 /// Font size of a level-one heading.
 const HEADING_1_FONT_SIZE: f32 = 30.0;
+
+/// Diagram colors assembled from the dark-palette theme tokens; the light theme is
+/// produced later by `pl_theme::resolve_color` when commands are converted.
+fn mermaid_theme() -> pl_mermaid::MermaidTheme {
+    pl_mermaid::MermaidTheme {
+        node_fill: pl_theme::ELEVATED,
+        node_stroke: pl_theme::BORDER,
+        text: pl_theme::TEXT,
+        line: pl_theme::QUOTE,
+        accent: pl_theme::ACCENT,
+        band: pl_theme::CODE_BLOCK_BG,
+    }
+}
 
 /// Layout coordinates are always generated in an unscrolled state; scrolling only translates during drawing and hit testing, avoiding a full re-layout on every scroll step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1434,6 +1453,7 @@ fn layout_blocks(
         let mut cells = Vec::new();
         let mut table_width: Option<i32> = None;
         let mut image = None;
+        let mut mermaid = None;
 
         match &block.kind {
             BlockKind::Heading(level) => {
@@ -1875,6 +1895,53 @@ fn layout_blocks(
                 y += lines.len() as i32 * pl_theme::wysiwyg_line_height() + 8;
             }
             BlockKind::Code => {
+                // A mermaid block renders as a diagram when its source parses; otherwise
+                // it falls through to the ordinary code-block path below.
+                if let BlockContent::Code { lang, lines } = &block.content {
+                    if lang.eq_ignore_ascii_case("mermaid") && !lines.is_empty() {
+                        let diagram_source = lines.join("\n");
+                        if let Ok(diagram) = pl_mermaid::render(
+                            &diagram_source,
+                            block_width,
+                            pl_theme::body_font_size(),
+                            measurer,
+                            &mermaid_theme(),
+                        ) {
+                            visual = BlockVisual::Diagram;
+                            let diagram_height = diagram.height.ceil() as i32;
+                            mermaid = Some(Arc::new(diagram));
+                            push_caret_anchor(
+                                &mut result,
+                                block_x + 10,
+                                y + DIAGRAM_PADDING + pl_theme::wysiwyg_line_height()
+                                    - TEXT_BASELINE_INSET,
+                                pl_theme::body_font_size(),
+                                block.source.start.min(source.len()),
+                            );
+                            y += DIAGRAM_PADDING * 2 + diagram_height + 6;
+                            result.blocks.push(LaidBlock {
+                                y: block_y,
+                                height: (y - block_y).max(1),
+                                x: block_x,
+                                width: block_width as i32,
+                                visual,
+                                grid,
+                                row_lines,
+                                cells,
+                                image,
+                                mermaid,
+                                quote_bars,
+                                source: block.source.clone(),
+                                details_start: block.details_start,
+                                details_summary: block.details_summary,
+                                details_collapsed: block
+                                    .details_start
+                                    .is_some_and(|start| collapsed.contains(&start)),
+                            });
+                            continue;
+                        }
+                    }
+                }
                 visual = BlockVisual::Code;
                 let pending_here = env
                     .pending_hard_break
@@ -2126,6 +2193,7 @@ fn layout_blocks(
             row_lines,
             cells,
             image,
+            mermaid,
             quote_bars,
             source: block.source.clone(),
             details_start: block.details_start,
@@ -2187,6 +2255,263 @@ fn push_footnote_hits(result: &mut DocLayout) {
         result
             .footnote_hits
             .push(FootnoteHit { rect, target, role });
+    }
+}
+
+/// Render one Mermaid diagram layout into draw commands. Shape coordinates are relative
+/// to the diagram box origin `(origin_x, origin_y)`; fills are emitted in model order
+/// (pie slices and legend swatches before their labels), and text labels are centered
+/// on their anchor x using the live text measurer.
+fn draw_mermaid_diagram(
+    frame: &mut Frame,
+    origin_x: i32,
+    origin_y: i32,
+    diagram: &pl_mermaid::MermaidLayout,
+    measurer: &mut dyn TextMeasurer,
+) {
+    let offset_x = origin_x as f32;
+    let offset_y = origin_y as f32;
+    let offset_points = |points: &[(f32, f32)]| -> Vec<(f32, f32)> {
+        points
+            .iter()
+            .map(|(x, y)| (x + offset_x, y + offset_y))
+            .collect()
+    };
+    for shape in &diagram.shapes {
+        match shape {
+            pl_mermaid::Shape::Rect {
+                x,
+                y,
+                width,
+                height,
+                radius,
+                fill,
+                stroke,
+                thickness,
+            } => {
+                let rect = RectI::new(
+                    (offset_x + x).round() as i32,
+                    (offset_y + y).round() as i32,
+                    width.round().max(1.0) as i32,
+                    height.round().max(1.0) as i32,
+                );
+                if let Some(color) = fill {
+                    frame.round_rect(rect, radius.round().max(0.0) as i32, *color);
+                }
+                if let Some(color) = stroke {
+                    let (x0, y0) = (rect.x as f32, rect.y as f32);
+                    let (x1, y1) = (rect.right() as f32, rect.bottom() as f32);
+                    for ((ax, ay), (bx, by)) in [
+                        ((x0, y0), (x1, y0)),
+                        ((x1, y0), (x1, y1)),
+                        ((x1, y1), (x0, y1)),
+                        ((x0, y1), (x0, y0)),
+                    ] {
+                        frame.smooth_line(ax, ay, bx, by, *thickness, *color);
+                    }
+                }
+            }
+            pl_mermaid::Shape::Ellipse { .. }
+            | pl_mermaid::Shape::Diamond { .. }
+            | pl_mermaid::Shape::Polygon { .. } => {
+                if let (Some(points), Some(color)) = (shape.fill_points(), shape_fill(shape)) {
+                    frame.fill_polygon(&offset_points(&points), color);
+                }
+                if let Some(color) = shape_stroke(shape) {
+                    for ((x0, y0), (x1, y1)) in shape.stroke_segments() {
+                        frame.smooth_line(
+                            x0 + offset_x,
+                            y0 + offset_y,
+                            x1 + offset_x,
+                            y1 + offset_y,
+                            shape_thickness(shape),
+                            color,
+                        );
+                    }
+                }
+            }
+            pl_mermaid::Shape::Polyline {
+                points,
+                thickness,
+                dash,
+                color,
+                arrow,
+            } => {
+                let points = offset_points(points);
+                for ((x0, y0), (x1, y1)) in dash_segments(&points, *dash) {
+                    frame.smooth_line(x0, y0, x1, y1, *thickness, *color);
+                }
+                draw_arrow_head(frame, &points, *arrow, *color);
+            }
+        }
+    }
+    for label in &diagram.texts {
+        let width = measurer.measure(&label.text, label.font_size, None);
+        let x = (offset_x + label.x - width / 2.0).round() as i32;
+        let baseline = (offset_y + label.baseline).round() as i32;
+        frame.text_styled(
+            x,
+            baseline,
+            label.text.clone(),
+            label.font_size,
+            label.color,
+            None,
+            if label.bold { BOLD_WEIGHT } else { 0 },
+            false,
+        );
+    }
+}
+
+/// Interior fill color of a diagram shape.
+fn shape_fill(shape: &pl_mermaid::Shape) -> Option<Color> {
+    match shape {
+        pl_mermaid::Shape::Rect { fill, .. }
+        | pl_mermaid::Shape::Ellipse { fill, .. }
+        | pl_mermaid::Shape::Diamond { fill, .. }
+        | pl_mermaid::Shape::Polygon { fill, .. } => *fill,
+        pl_mermaid::Shape::Polyline { .. } => None,
+    }
+}
+
+/// Outline color of a diagram shape.
+fn shape_stroke(shape: &pl_mermaid::Shape) -> Option<Color> {
+    match shape {
+        pl_mermaid::Shape::Rect { stroke, .. }
+        | pl_mermaid::Shape::Ellipse { stroke, .. }
+        | pl_mermaid::Shape::Diamond { stroke, .. }
+        | pl_mermaid::Shape::Polygon { stroke, .. } => *stroke,
+        pl_mermaid::Shape::Polyline { .. } => None,
+    }
+}
+
+/// Stroke thickness of a fillable diagram shape.
+fn shape_thickness(shape: &pl_mermaid::Shape) -> f32 {
+    match shape {
+        pl_mermaid::Shape::Rect { thickness, .. }
+        | pl_mermaid::Shape::Ellipse { thickness, .. }
+        | pl_mermaid::Shape::Diamond { thickness, .. }
+        | pl_mermaid::Shape::Polygon { thickness, .. } => *thickness,
+        pl_mermaid::Shape::Polyline { .. } => 1.4,
+    }
+}
+
+/// Split a polyline into stroke segments; dashed lines are cut into dash/gap pieces.
+fn dash_segments(points: &[(f32, f32)], dash: Option<(f32, f32)>) -> Vec<((f32, f32), (f32, f32))> {
+    let Some((dash_length, gap_length)) = dash else {
+        return points
+            .windows(2)
+            .map(|window| (window[0], window[1]))
+            .collect();
+    };
+    let mut segments = Vec::new();
+    for window in points.windows(2) {
+        let (ax, ay) = window[0];
+        let (bx, by) = window[1];
+        let length = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+        if length < 0.01 {
+            continue;
+        }
+        let unit = ((bx - ax) / length, (by - ay) / length);
+        let mut walked = 0.0f32;
+        let mut drawing = true;
+        while walked < length {
+            let piece = (length - walked).min(if drawing { dash_length } else { gap_length });
+            let start = (ax + unit.0 * walked, ay + unit.1 * walked);
+            let end = (
+                ax + unit.0 * (walked + piece),
+                ay + unit.1 * (walked + piece),
+            );
+            if drawing {
+                segments.push((start, end));
+            }
+            walked += piece;
+            drawing = !drawing;
+        }
+    }
+    segments
+}
+
+/// Draw an arrow head at the last point of a polyline, oriented along its final segment.
+fn draw_arrow_head(
+    frame: &mut Frame,
+    points: &[(f32, f32)],
+    arrow: pl_mermaid::ArrowHead,
+    color: Color,
+) {
+    let Some((tail, tip)) =
+        (points.len() >= 2).then(|| (points[points.len() - 2], points[points.len() - 1]))
+    else {
+        return;
+    };
+    let mut dir = (tip.0 - tail.0, tip.1 - tail.1);
+    let length = (dir.0.powi(2) + dir.1.powi(2)).sqrt();
+    if length < 0.01 {
+        return;
+    }
+    dir = (dir.0 / length, dir.1 / length);
+    let perp = (-dir.1, dir.0);
+    let head = 8.0f32;
+    let half = 3.5f32;
+    match arrow {
+        pl_mermaid::ArrowHead::None => {}
+        pl_mermaid::ArrowHead::Normal => {
+            let base = (tip.0 - dir.0 * head, tip.1 - dir.1 * head);
+            frame.fill_polygon(
+                &[
+                    tip,
+                    (base.0 + perp.0 * half, base.1 + perp.1 * half),
+                    (base.0 - perp.0 * half, base.1 - perp.1 * half),
+                ],
+                color,
+            );
+        }
+        pl_mermaid::ArrowHead::Open => {
+            let base = (tip.0 - dir.0 * head, tip.1 - dir.1 * head);
+            frame.smooth_line(
+                tip.0,
+                tip.1,
+                base.0 + perp.0 * half,
+                base.1 + perp.1 * half,
+                1.4,
+                color,
+            );
+            frame.smooth_line(
+                tip.0,
+                tip.1,
+                base.0 - perp.0 * half,
+                base.1 - perp.1 * half,
+                1.4,
+                color,
+            );
+        }
+        pl_mermaid::ArrowHead::Cross => {
+            frame.smooth_line(
+                tip.0 - dir.0 * 4.0 + perp.0 * 4.0,
+                tip.1 - dir.1 * 4.0 + perp.1 * 4.0,
+                tip.0 + dir.0 * 4.0 - perp.0 * 4.0,
+                tip.1 + dir.1 * 4.0 - perp.1 * 4.0,
+                1.6,
+                color,
+            );
+            frame.smooth_line(
+                tip.0 - dir.0 * 4.0 - perp.0 * 4.0,
+                tip.1 - dir.1 * 4.0 - perp.1 * 4.0,
+                tip.0 + dir.0 * 4.0 + perp.0 * 4.0,
+                tip.1 + dir.1 * 4.0 + perp.1 * 4.0,
+                1.6,
+                color,
+            );
+        }
+        pl_mermaid::ArrowHead::Circle => {
+            let segments = 14;
+            let points: Vec<(f32, f32)> = (0..segments)
+                .map(|index| {
+                    let angle = std::f32::consts::TAU * index as f32 / segments as f32;
+                    (tip.0 + 3.2 * angle.cos(), tip.1 + 3.2 * angle.sin())
+                })
+                .collect();
+            frame.fill_polygon(&points, color);
+        }
     }
 }
 
@@ -2270,6 +2595,7 @@ fn push_empty_line(
         row_lines: Vec::new(),
         cells: Vec::new(),
         image: None,
+        mermaid: None,
         quote_bars: Vec::new(),
         source: blank.offset..blank.offset,
         details_start: None,
@@ -2995,6 +3321,22 @@ pub fn draw(
                     4,
                     pl_theme::CODE_BLOCK_BG,
                 );
+            }
+            BlockVisual::Diagram => {
+                frame.round_rect(
+                    RectI::new(block.x, block_y, width, block.height),
+                    4,
+                    pl_theme::CODE_BLOCK_BG,
+                );
+                if let Some(diagram) = &block.mermaid {
+                    draw_mermaid_diagram(
+                        frame,
+                        block.x + DIAGRAM_PADDING,
+                        block_y + DIAGRAM_PADDING,
+                        diagram,
+                        measurer,
+                    );
+                }
             }
             BlockVisual::Quote => {}
             BlockVisual::Rule => {
@@ -6374,5 +6716,94 @@ mod tests {
             );
             previous = offset;
         }
+    }
+
+    /// Lay out a single-code-block source and return the laid block plus layout.
+    fn laid_mermaid(source: &str) -> DocLayout {
+        let doc = pl_markdown::parse(source);
+        let rect = RectI::new(12, 20, 520, 400);
+        let mut measurer = rr_text::ApproxMeasurer;
+        layout(&doc, source, rect, 0, &mut measurer)
+    }
+
+    #[test]
+    fn mermaid_block_renders_as_a_diagram() {
+        let source =
+            "```mermaid\nflowchart TD\nA[开始] --> B{是否登录}\nB -->|是| C[进入系统]\n```";
+        let laid = laid_mermaid(source);
+        let block = laid
+            .blocks
+            .iter()
+            .find(|block| block.visual == BlockVisual::Diagram)
+            .expect("mermaid block should render as a diagram");
+        let diagram = block.mermaid.as_ref().expect("diagram attached");
+        assert!(
+            diagram
+                .shapes
+                .iter()
+                .any(|shape| matches!(shape, pl_mermaid::Shape::Diamond { .. })),
+            "the decision node must be a diamond"
+        );
+        assert!(!diagram.texts.is_empty());
+    }
+
+    #[test]
+    fn invalid_mermaid_falls_back_to_a_code_block() {
+        let source = "```mermaid\nflowchart TD\nA[未闭合\n```";
+        let laid = laid_mermaid(source);
+        assert!(
+            laid.blocks
+                .iter()
+                .any(|block| block.visual == BlockVisual::Code && block.mermaid.is_none()),
+            "unparsable mermaid falls back to a plain code block"
+        );
+    }
+
+    #[test]
+    fn non_mermaid_code_blocks_are_unaffected() {
+        let laid = laid_mermaid("```rust\nfn main() {}\n```");
+        assert!(
+            laid.blocks
+                .iter()
+                .all(|block| block.visual == BlockVisual::Code && block.mermaid.is_none()),
+            "ordinary code blocks stay code blocks"
+        );
+    }
+
+    #[test]
+    fn diagram_draw_commands_are_emitted() {
+        use rr_core::RectI;
+        let source = "```mermaid\nsequenceDiagram\nA->>B: hi\n```";
+        let laid = laid_mermaid(source);
+        let block = laid
+            .blocks
+            .iter()
+            .find(|block| block.visual == BlockVisual::Diagram)
+            .expect("diagram block");
+        let diagram = block.mermaid.as_ref().expect("diagram attached");
+        let mut frame = Frame::new();
+        let mut measurer = rr_text::ApproxMeasurer;
+        draw_mermaid_diagram(
+            &mut frame,
+            block.x + DIAGRAM_PADDING,
+            block.y + DIAGRAM_PADDING,
+            diagram,
+            &mut measurer,
+        );
+        assert!(
+            frame
+                .commands
+                .iter()
+                .any(|command| matches!(command, DrawCommand::SmoothLine { .. })),
+            "lifelines and messages draw as smooth lines"
+        );
+        assert!(
+            frame
+                .commands
+                .iter()
+                .any(|command| matches!(command, DrawCommand::FillPolygon { .. })),
+            "arrow heads draw as filled polygons"
+        );
+        let _ = RectI::new(0, 0, 1, 1);
     }
 }

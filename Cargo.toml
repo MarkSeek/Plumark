@@ -36,6 +36,7 @@ members = [
     "Plumark/pl-app",
     "Plumark/pl-emoji",
     "Plumark/pl-math",
+    "Plumark/pl-mermaid",
     "Plumark/pl-plugin",
     "Plumark/pl-sync",
     "Plumark/pl-agent"

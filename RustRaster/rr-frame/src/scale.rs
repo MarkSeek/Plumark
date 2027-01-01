@@ -71,6 +71,10 @@ pub fn scale_commands(commands: &[DrawCommand], scale: f32) -> Vec<DrawCommand> 
                 thickness: thickness * scale,
                 color: *color,
             },
+            DrawCommand::FillPolygon { points, color } => DrawCommand::FillPolygon {
+                points: points.iter().map(|(x, y)| (x * scale, y * scale)).collect(),
+                color: *color,
+            },
             DrawCommand::Image {
                 x,
                 y,
