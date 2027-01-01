@@ -251,51 +251,54 @@ pub const SLASH_SELECTED_BG: Color = Color::rgba(123, 134, 232, 48);
 pub mod light {
     use rr_core::Color;
 
-    pub const WINDOW: Color = Color::rgb(250, 250, 252);
-    pub const PANEL: Color = Color::rgb(255, 255, 255);
-    pub const ELEVATED: Color = Color::rgb(245, 246, 249);
-    pub const INPUT: Color = Color::rgb(238, 240, 245);
-    pub const BORDER: Color = Color::rgb(214, 218, 228);
-    pub const DIVIDER: Color = Color::rgb(226, 229, 236);
-    pub const QUOTE: Color = Color::rgb(168, 176, 196);
-    pub const TEXT: Color = Color::rgb(30, 34, 44);
+    /// Dimmed-light scale: backgrounds sit below pure white on a cool neutral ramp,
+    /// following the industry "light dimmed" practice (GitHub Light Dimmed, Slack),
+    /// which reduces glare while keeping the same relative lightness order as before.
+    pub const WINDOW: Color = Color::rgb(244, 245, 248);
+    pub const PANEL: Color = Color::rgb(248, 249, 251);
+    pub const ELEVATED: Color = Color::rgb(239, 241, 245);
+    pub const INPUT: Color = Color::rgb(232, 234, 240);
+    pub const BORDER: Color = Color::rgb(205, 209, 219);
+    pub const DIVIDER: Color = Color::rgb(217, 220, 228);
+    pub const QUOTE: Color = Color::rgb(150, 158, 176);
+    pub const TEXT: Color = Color::rgb(28, 32, 42);
     /// Shares the value with syntax-highlight PLAIN, to avoid mapping one dark value
     /// to two different light values.
-    pub const TEXT_SECONDARY: Color = Color::rgb(68, 76, 94);
-    pub const TEXT_MUTED: Color = Color::rgb(116, 124, 142);
-    pub const TEXT_FAINT: Color = Color::rgb(150, 157, 172);
-    pub const ICON: Color = Color::rgb(92, 102, 124);
+    pub const TEXT_SECONDARY: Color = Color::rgb(60, 68, 86);
+    pub const TEXT_MUTED: Color = Color::rgb(106, 114, 132);
+    pub const TEXT_FAINT: Color = Color::rgb(138, 145, 160);
+    pub const ICON: Color = Color::rgb(84, 94, 116);
     pub const ACCENT: Color = Color::rgb(58, 78, 190);
     pub const SELECTION: Color = Color::rgb(168, 182, 246);
     pub const SELECTION_DIM: Color = Color::rgb(214, 222, 250);
-    pub const SIDEBAR_SELECTION: Color = Color::rgb(226, 232, 252);
+    pub const SIDEBAR_SELECTION: Color = Color::rgb(224, 230, 250);
     pub const SELECTION_TEXT: Color = Color::rgb(24, 30, 52);
     pub const CODE: Color = Color::rgb(154, 88, 30);
     pub const LINK: Color = Color::rgb(32, 98, 172);
     pub const SEARCH_HIGHLIGHT: Color = Color::rgba(255, 205, 90, 110);
     pub const SEARCH_HIGHLIGHT_STRONG: Color = Color::rgba(255, 190, 70, 170);
     pub const CURSOR: Color = Color::rgb(48, 64, 140);
-    pub const HOVER: Color = Color::rgb(232, 236, 244);
+    pub const HOVER: Color = Color::rgb(228, 231, 238);
     pub const WINDOW_CLOSE_HOVER: Color = Color::rgb(204, 48, 36);
     pub const ACTIVE: Color = Color::rgb(216, 222, 236);
-    pub const TOKEN_QUOTE: Color = Color::rgb(110, 118, 136);
+    pub const TOKEN_QUOTE: Color = Color::rgb(104, 112, 130);
     /// Shares its dark value with SELECTION_DIM, and the light value is kept the same
     /// too, so value-based conversion cannot produce two different results.
     pub const MESSAGE_USER: Color = SELECTION_DIM;
     pub const CHAT_COMPOSER_BG: Color = INPUT;
-    pub const SOURCE_GUTTER: Color = Color::rgb(242, 244, 248);
-    pub const SCROLL_TRACK: Color = Color::rgb(240, 242, 247);
-    pub const SCROLL_THUMB: Color = Color::rgb(176, 184, 200);
-    pub const TREE_SCROLL_TRACK: Color = Color::rgb(248, 249, 251);
-    pub const TREE_SCROLL_THUMB: Color = Color::rgb(206, 212, 224);
-    pub const CODE_BLOCK_BG: Color = Color::rgb(243, 245, 249);
-    pub const TABLE_GRID: Color = Color::rgb(206, 212, 224);
-    pub const IMAGE_PLACEHOLDER: Color = Color::rgb(235, 238, 244);
-    pub const SPLIT_DIVIDER: Color = Color::rgb(214, 220, 232);
-    pub const FOCUS_PANE: Color = Color::rgb(200, 212, 242);
-    pub const CALENDAR_OUTSIDE_CELL: Color = Color::rgb(250, 251, 253);
-    pub const CALENDAR_TODAY_CELL: Color = Color::rgb(222, 230, 252);
-    pub const CALENDAR_HOVER: Color = Color::rgb(232, 236, 246);
+    pub const SOURCE_GUTTER: Color = Color::rgb(238, 240, 244);
+    pub const SCROLL_TRACK: Color = Color::rgb(235, 237, 242);
+    pub const SCROLL_THUMB: Color = Color::rgb(168, 176, 192);
+    pub const TREE_SCROLL_TRACK: Color = Color::rgb(243, 244, 247);
+    pub const TREE_SCROLL_THUMB: Color = Color::rgb(198, 204, 216);
+    pub const CODE_BLOCK_BG: Color = Color::rgb(236, 238, 243);
+    pub const TABLE_GRID: Color = Color::rgb(198, 204, 216);
+    pub const IMAGE_PLACEHOLDER: Color = Color::rgb(228, 231, 238);
+    pub const SPLIT_DIVIDER: Color = Color::rgb(206, 212, 224);
+    pub const FOCUS_PANE: Color = Color::rgb(194, 206, 236);
+    pub const CALENDAR_OUTSIDE_CELL: Color = Color::rgb(245, 246, 249);
+    pub const CALENDAR_TODAY_CELL: Color = Color::rgb(216, 224, 248);
+    pub const CALENDAR_HOVER: Color = Color::rgb(226, 230, 240);
     pub const SLASH_BADGE_TEXT_BG: Color = Color::rgba(58, 78, 190, 28);
     pub const SLASH_BADGE_LIST_BG: Color = Color::rgba(30, 136, 92, 26);
     pub const SLASH_BADGE_LIST: Color = Color::rgb(28, 128, 88);

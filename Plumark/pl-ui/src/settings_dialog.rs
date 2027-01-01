@@ -309,11 +309,12 @@ fn draw_categories(frame: &mut Frame, state: &AppState, dialog: RectI) {
                 pl_theme::ICON
             },
         );
+        let label = pl_i18n::tr(category.label());
         text(
             frame,
             rect.x + 25,
             rect.y + 23,
-            category.label(),
+            &label,
             pl_theme::FONT_HINT,
             if *category == state.settings.category && !searching {
                 pl_theme::TEXT
