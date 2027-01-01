@@ -2,7 +2,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use crate::incremental::incremental_parse;
+use crate::incremental::{incremental_parse, incremental_parse_owned};
 use crate::model::RenderDoc;
 use crate::parser::parse;
 
@@ -58,19 +58,23 @@ impl MarkdownCache {
         if let Some(doc) = self.lookup(doc_index, version) {
             return doc;
         }
-        let base = self
-            .entries
-            .borrow()
-            .iter()
-            .rev()
-            .find(|entry| entry.doc_index == doc_index)
-            .map(|entry| (entry.source.clone(), Rc::clone(&entry.doc)));
-        let parsed = Rc::new(
-            base.and_then(|(previous_source, previous_doc)| {
-                incremental_parse(&previous_source, &previous_doc, source)
-            })
-            .unwrap_or_else(|| parse(source)),
-        );
+        // Take ownership of the previous parse when no layout still shares it, so
+        // localized edits can rebase suffix blocks in place without cloning them.
+        let base = {
+            let mut entries = self.entries.borrow_mut();
+            entries
+                .iter()
+                .rposition(|entry| entry.doc_index == doc_index)
+                .map(|index| entries.remove(index))
+        };
+        let parsed = Rc::new(match base {
+            Some(entry) => match Rc::try_unwrap(entry.doc) {
+                Ok(owned) => incremental_parse_owned(&entry.source, owned, source),
+                Err(shared) => incremental_parse(&entry.source, &shared, source)
+                    .unwrap_or_else(|| parse(source)),
+            },
+            None => parse(source),
+        });
         self.store(CacheEntry {
             doc_index,
             version,

@@ -11,7 +11,9 @@ pub mod parser;
 
 pub use cache::MarkdownCache;
 pub use html::{inline_tag, InlineTag};
-pub use incremental::incremental_safe;
+pub use incremental::{
+    block_local_safe, incremental_safe, localized_edit_boundaries, LocalizedEdit,
+};
 pub use model::{
     apply_heading_style, heading_weight, BlockContent, BlockKind, Footnote,
     FootnoteDefinitionMarker, FootnoteRole, HtmlColor, InlineSpan, RenderBlock, RenderDoc,

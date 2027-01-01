@@ -3,6 +3,7 @@
 //! Long lines are wrapped into multiple visual lines by the available width; drawing, selection, hit testing, and scrolling all share one visual-line table.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use pl_core::{scrollbar_geometry, AppState};
@@ -39,17 +40,21 @@ struct VisualMetrics {
     advances: Vec<f32>,
 }
 
-/// Result of one source layout pass, shared by wrapping, selection measurement, and hit testing.
-#[derive(Debug, Clone, Default)]
-pub struct SourceLayout {
-    pub visuals: Vec<VisualLine>,
-    /// Syntax token colors for each source line; empty for lines outside fenced code blocks.
-    pub line_colors: Vec<Vec<Option<Color>>>,
+/// Wrapped byte ranges and per-character advances of one source line.
+/// Shared across revisions so editing one line does not re-measure the rest of the document.
+#[derive(Debug, Clone)]
+struct LineWrap {
+    text: String,
+    segments: Vec<(usize, usize)>,
     metrics: Vec<VisualMetrics>,
 }
 
-impl SourceLayout {
-    fn push_visual(&mut self, line: usize, chars: &[LineChar]) {
+impl LineWrap {
+    fn push_visual(
+        segments: &mut Vec<(usize, usize)>,
+        metrics: &mut Vec<VisualMetrics>,
+        chars: &[LineChar],
+    ) {
         let start = chars.first().map_or(0, |character| character.start);
         let end = chars.last().map_or(0, |character| character.end);
         let mut offsets = Vec::with_capacity(chars.len() + 1);
@@ -62,13 +67,90 @@ impl SourceLayout {
             offsets.push(character.end);
             advances.push(width);
         }
-        self.visuals.push(VisualLine { line, start, end });
-        self.metrics.push(VisualMetrics { offsets, advances });
+        segments.push((start, end));
+        metrics.push(VisualMetrics { offsets, advances });
+    }
+
+    fn measure(line: &str, max_width: f32, measurer: &mut dyn TextMeasurer) -> Self {
+        let chars: Vec<LineChar> = line
+            .char_indices()
+            .map(|(offset, character)| {
+                let end = offset + character.len_utf8();
+                LineChar {
+                    start: offset,
+                    end,
+                    width: measurer.measure(&line[offset..end], pl_theme::body_font_size(), None),
+                    whitespace: character == ' ' || character == '\t',
+                }
+            })
+            .collect();
+        let mut segments = Vec::new();
+        let mut metrics = Vec::new();
+        if chars.is_empty() {
+            Self::push_visual(&mut segments, &mut metrics, &[]);
+            return Self {
+                text: line.to_owned(),
+                segments,
+                metrics,
+            };
+        }
+
+        let mut start_index = 0usize;
+        let mut width = 0.0f32;
+        let mut last_break: Option<usize> = None;
+        for (index, character) in chars.iter().enumerate() {
+            if width + character.width > max_width && index > start_index {
+                let break_index = last_break
+                    .filter(|&position| position > start_index)
+                    .unwrap_or(index);
+                Self::push_visual(
+                    &mut segments,
+                    &mut metrics,
+                    &chars[start_index..break_index],
+                );
+                start_index = break_index;
+                width = chars[start_index..=index]
+                    .iter()
+                    .map(|item| item.width)
+                    .sum();
+                last_break = None;
+            } else {
+                width += character.width;
+            }
+            if character.whitespace {
+                last_break = Some(index + 1);
+            }
+        }
+        Self::push_visual(&mut segments, &mut metrics, &chars[start_index..]);
+        Self {
+            text: line.to_owned(),
+            segments,
+            metrics,
+        }
+    }
+}
+
+/// Result of one source layout pass, shared by wrapping, selection measurement, and hit testing.
+#[derive(Debug, Clone, Default)]
+pub struct SourceLayout {
+    pub visuals: Vec<VisualLine>,
+    /// Syntax token colors for each source line; empty for lines outside fenced code blocks.
+    pub line_colors: Vec<Vec<Option<Color>>>,
+    line_wraps: Vec<Rc<LineWrap>>,
+    /// `visual_start[i]` is the first visual index belonging to source line `i`.
+    visual_start: Vec<usize>,
+}
+
+impl SourceLayout {
+    fn visual_metrics(&self, visual_index: usize) -> Option<&VisualMetrics> {
+        let visual = *self.visuals.get(visual_index)?;
+        let local = visual_index.checked_sub(*self.visual_start.get(visual.line)?)?;
+        self.line_wraps.get(visual.line)?.metrics.get(local)
     }
 
     /// Width of the text before a given byte offset within a visual line.
     fn prefix_width(&self, visual_index: usize, byte_end: usize) -> f32 {
-        let Some(metrics) = self.metrics.get(visual_index) else {
+        let Some(metrics) = self.visual_metrics(visual_index) else {
             return 0.0;
         };
         let position = metrics
@@ -81,7 +163,7 @@ impl SourceLayout {
 
     /// Byte offset corresponding to a horizontal coordinate within a visual line, using cached glyph advances to decide character midpoints.
     pub(crate) fn offset_at_x(&self, visual_index: usize, relative_x: f32) -> usize {
-        let Some(metrics) = self.metrics.get(visual_index) else {
+        let Some(metrics) = self.visual_metrics(visual_index) else {
             return 0;
         };
         let mut offset = metrics.offsets[0];
@@ -102,6 +184,8 @@ impl SourceLayout {
 }
 
 const SOURCE_CACHE_LIMIT: usize = 6;
+/// Maximum number of distinct line wraps retained across edits in one document.
+const LINE_WRAP_CACHE_LIMIT: usize = 20_000;
 /// Upper and lower glyph bounds relative to the baseline; scaled with the font size to cover the full glyph.
 const SOURCE_ASCENT: i32 = 16;
 const SOURCE_DESCENT: i32 = 4;
@@ -126,10 +210,74 @@ struct SourceLayoutEntry {
     layout: Rc<SourceLayout>,
 }
 
-/// Cache source layout by document version and text area, avoiding repeated text measurement during drag selection.
+/// Fast 64-bit FNV-1a hash used to index cached line wraps.
+fn line_hash(line: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in line.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Per-document cache of wrapped lines, keyed by line content hash and wrap width.
+#[derive(Debug, Default)]
+struct LineWrapStore {
+    doc_index: Option<usize>,
+    width_bits: u32,
+    font_bits: u32,
+    entries: HashMap<u64, Rc<LineWrap>>,
+    order: VecDeque<u64>,
+}
+
+impl LineWrapStore {
+    fn prepare(&mut self, doc_index: usize, max_width: f32, font_size: f32) {
+        let width_bits = max_width.to_bits();
+        let font_bits = font_size.to_bits();
+        if self.doc_index == Some(doc_index)
+            && self.width_bits == width_bits
+            && self.font_bits == font_bits
+        {
+            return;
+        }
+        self.entries.clear();
+        self.order.clear();
+        self.doc_index = Some(doc_index);
+        self.width_bits = width_bits;
+        self.font_bits = font_bits;
+    }
+
+    fn get(&self, line: &str, hash: u64) -> Option<Rc<LineWrap>> {
+        self.entries
+            .get(&hash)
+            .filter(|wrap| wrap.text == line)
+            .map(Rc::clone)
+    }
+
+    fn insert(&mut self, hash: u64, wrap: LineWrap) -> Rc<LineWrap> {
+        let shared = Rc::new(wrap);
+        if let Some(previous) = self.entries.insert(hash, Rc::clone(&shared)) {
+            if previous.text != shared.text {
+                self.order.retain(|key| *key != hash);
+                self.order.push_back(hash);
+            }
+        } else {
+            self.order.push_back(hash);
+        }
+        while self.order.len() > LINE_WRAP_CACHE_LIMIT {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        shared
+    }
+}
+
+/// Cache source layout by document version and text area, reusing per-line wraps across edits.
 #[derive(Debug, Default)]
 pub struct SourceLayoutCache {
     entries: RefCell<Vec<SourceLayoutEntry>>,
+    line_wraps: RefCell<LineWrapStore>,
 }
 
 impl SourceLayoutCache {
@@ -159,7 +307,21 @@ impl SourceLayoutCache {
         } else {
             100_000.0
         };
-        let layout = Rc::new(build_source_layout(lines, max_width, measurer));
+        let font_size = pl_theme::body_font_size();
+        let mut store = self.line_wraps.borrow_mut();
+        store.prepare(doc_index, max_width, font_size);
+        let line_wraps: Vec<Rc<LineWrap>> = lines
+            .iter()
+            .map(|line| {
+                let hash = line_hash(line);
+                match store.get(line, hash) {
+                    Some(cached) => cached,
+                    None => store.insert(hash, LineWrap::measure(line, max_width, measurer)),
+                }
+            })
+            .collect();
+        drop(store);
+        let layout = Rc::new(assemble_source_layout(lines, line_wraps));
         self.store(SourceLayoutEntry {
             key,
             layout: Rc::clone(&layout),
@@ -201,56 +363,57 @@ pub fn wrap_lines(
     build_source_layout(lines, max_width, measurer).visuals
 }
 
+fn line_has_code_fence(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let marker = trimmed.as_bytes().first().copied();
+    matches!(marker, Some(b'`' | b'~'))
+        && trimmed
+            .bytes()
+            .take_while(|&byte| Some(byte) == marker)
+            .count()
+            >= 3
+}
+
+fn line_colors(lines: &[String]) -> Vec<Vec<Option<Color>>> {
+    if lines.iter().any(|line| line_has_code_fence(line)) {
+        source_line_colors(lines)
+    } else {
+        Vec::new()
+    }
+}
+
+fn assemble_source_layout(lines: &[String], line_wraps: Vec<Rc<LineWrap>>) -> SourceLayout {
+    let mut visuals = Vec::new();
+    let mut visual_start = Vec::with_capacity(line_wraps.len() + 1);
+    visual_start.push(0);
+    for (line_index, wrap) in line_wraps.iter().enumerate() {
+        for &(start, end) in &wrap.segments {
+            visuals.push(VisualLine {
+                line: line_index,
+                start,
+                end,
+            });
+        }
+        visual_start.push(visuals.len());
+    }
+    SourceLayout {
+        visuals,
+        line_colors: line_colors(lines),
+        line_wraps,
+        visual_start,
+    }
+}
+
 fn build_source_layout(
     lines: &[String],
     max_width: f32,
     measurer: &mut dyn TextMeasurer,
 ) -> SourceLayout {
-    let mut result = SourceLayout::default();
-    result.line_colors = source_line_colors(lines);
-    for (line_index, line) in lines.iter().enumerate() {
-        let chars: Vec<LineChar> = line
-            .char_indices()
-            .map(|(offset, character)| {
-                let end = offset + character.len_utf8();
-                LineChar {
-                    start: offset,
-                    end,
-                    width: measurer.measure(&line[offset..end], pl_theme::body_font_size(), None),
-                    whitespace: character == ' ' || character == '\t',
-                }
-            })
-            .collect();
-        if chars.is_empty() {
-            result.push_visual(line_index, &[]);
-            continue;
-        }
-
-        let mut start_index = 0usize;
-        let mut width = 0.0f32;
-        let mut last_break: Option<usize> = None;
-        for (index, character) in chars.iter().enumerate() {
-            if width + character.width > max_width && index > start_index {
-                let break_index = last_break
-                    .filter(|&position| position > start_index)
-                    .unwrap_or(index);
-                result.push_visual(line_index, &chars[start_index..break_index]);
-                start_index = break_index;
-                width = chars[start_index..=index]
-                    .iter()
-                    .map(|item| item.width)
-                    .sum();
-                last_break = None;
-            } else {
-                width += character.width;
-            }
-            if character.whitespace {
-                last_break = Some(index + 1);
-            }
-        }
-        result.push_visual(line_index, &chars[start_index..]);
-    }
-    result
+    let wraps = lines
+        .iter()
+        .map(|line| Rc::new(LineWrap::measure(line, max_width, measurer)))
+        .collect();
+    assemble_source_layout(lines, wraps)
 }
 
 /// Visual line containing the caret byte offset; a wrap point belongs to the following visual line.
@@ -677,8 +840,14 @@ mod tests {
         assert!(Rc::ptr_eq(&first, &second));
 
         let revised = cache.get_or_layout(0, 2, &lines, text_rect, true, &mut measurer);
-        assert!(measurer.calls > after_first);
+        assert_eq!(measurer.calls, after_first);
         assert!(!Rc::ptr_eq(&first, &revised));
+
+        let mut edited = lines.clone();
+        edited[0].push('x');
+        let edited_layout = cache.get_or_layout(0, 3, &edited, text_rect, true, &mut measurer);
+        assert_eq!(measurer.calls, after_first + "textx".len());
+        assert_ne!(edited_layout.visuals[0].end, first.visuals[0].end);
     }
 
     #[test]

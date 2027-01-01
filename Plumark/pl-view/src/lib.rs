@@ -1441,14 +1441,11 @@ fn draw_layout(
         let (source, rendered) = panes(state);
         let source_focused = focus.is_focused(ids::EDITOR);
         let wysiwyg_focused = focus.is_focused(ids::WYSIWYG_PANE);
-        let source_scrolls =
-            source_editor::source_max_scroll(state, source, source_cache, measurer) > 0;
-        let wysiwyg_scrolls = wysiwyg_max_scroll(state, cache, layout_cache, measurer) > 0;
 
         match state.mode {
             ViewMode::Source => {
                 frame.hit_rect(ids::EDITOR, source);
-                if source_scrolls {
+                if source_editor::source_max_scroll(state, source, source_cache, measurer) > 0 {
                     frame.hit_rect(
                         ids::DOC_SCROLL,
                         RectI::new(source.right() - 14, source.y, 14, source.height),
@@ -1465,7 +1462,7 @@ fn draw_layout(
             }
             ViewMode::Wysiwyg => {
                 frame.hit_rect(ids::WYSIWYG_PANE, rendered);
-                if wysiwyg_scrolls {
+                if wysiwyg_max_scroll(state, cache, layout_cache, measurer) > 0 {
                     frame.hit_rect(
                         ids::WYSIWYG_SCROLL,
                         RectI::new(rendered.right() - 14, rendered.y, 14, rendered.height),
@@ -1484,13 +1481,13 @@ fn draw_layout(
             ViewMode::Split => {
                 frame.hit_rect(ids::EDITOR, source);
                 frame.hit_rect(ids::WYSIWYG_PANE, rendered);
-                if source_scrolls {
+                if source_editor::source_max_scroll(state, source, source_cache, measurer) > 0 {
                     frame.hit_rect(
                         ids::DOC_SCROLL,
                         RectI::new(source.right() - 14, source.y, 14, source.height),
                     );
                 }
-                if wysiwyg_scrolls {
+                if wysiwyg_max_scroll(state, cache, layout_cache, measurer) > 0 {
                     frame.hit_rect(
                         ids::WYSIWYG_SCROLL,
                         RectI::new(rendered.right() - 14, rendered.y, 14, rendered.height),

@@ -154,7 +154,7 @@ pub(crate) fn incremental_parse(
     source: &str,
 ) -> Option<RenderDoc> {
     if !incremental_safe(source) || !incremental_safe(previous_source) {
-        return None;
+        return localized_parse(previous_source, previous_doc, source);
     }
     let old_segments = segments(previous_source);
     let new_segments = segments(source);
@@ -231,6 +231,346 @@ pub(crate) fn incremental_parse(
     })
 }
 
+/// Maximum lines to walk from an edit before giving up on finding a safe block boundary.
+const BOUNDARY_SCAN_LIMIT: usize = 128;
+/// Maximum size of the changed middle region for localized incremental parsing.
+const LOCALIZED_EDIT_LIMIT: usize = 4096;
+
+/// Whether all block constructs in `source` are local to blank-line-separated regions.
+///
+/// Fenced code, HTML blocks, math blocks, link reference definitions, and footnotes
+/// can affect parsing outside their own region, so those documents still use a full parse.
+pub fn block_local_safe(source: &str) -> bool {
+    !source.contains("```")
+        && !source.contains("~~~")
+        && !source.contains("[^")
+        && !source.contains("]:")
+        && !source.contains("$$")
+        && !source.contains('<')
+}
+
+fn common_prefix(a: &str, b: &str) -> usize {
+    let mut offset = 0;
+    while offset < a.len() && offset < b.len() && a.as_bytes()[offset] == b.as_bytes()[offset] {
+        offset += 1;
+    }
+    offset
+}
+
+fn common_suffix(a: &str, b: &str, prefix: usize) -> usize {
+    let mut count = 0;
+    let mut left = a[prefix..].bytes().rev();
+    let mut right = b[prefix..].bytes().rev();
+    while let (Some(x), Some(y)) = (left.next(), right.next()) {
+        if x != y {
+            break;
+        }
+        count += 1;
+    }
+    while count > 0
+        && (!a.is_char_boundary(a.len() - count) || !b.is_char_boundary(b.len() - count))
+    {
+        count -= 1;
+    }
+    count
+}
+
+fn line_start_before(source: &str, offset: usize) -> usize {
+    if offset == 0 {
+        return 0;
+    }
+    let mut cursor = offset - 1;
+    if source.as_bytes()[cursor] == b'\n' {
+        if cursor == 0 {
+            return 0;
+        }
+        cursor -= 1;
+    }
+    while cursor > 0 && source.as_bytes()[cursor] != b'\n' {
+        cursor -= 1;
+    }
+    if source.as_bytes()[cursor] == b'\n' {
+        cursor + 1
+    } else {
+        0
+    }
+}
+
+fn line_at(source: &str, offset: usize) -> &str {
+    let end = source[offset..]
+        .find('\n')
+        .map_or(source.len(), |index| offset + index);
+    source[offset..end].trim_end_matches('\r')
+}
+
+fn next_line_start(source: &str, offset: usize) -> Option<usize> {
+    if offset >= source.len() {
+        return None;
+    }
+    let line = line_at(source, offset);
+    let mut next = offset + line.len();
+    if source.as_bytes().get(next) == Some(&b'\n') {
+        next += 1;
+    }
+    (next > offset).then_some(next)
+}
+
+fn ordered_list_marker(line: &str) -> bool {
+    let mut bytes = line.bytes();
+    let digits = bytes
+        .by_ref()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    digits > 0 && matches!(bytes.next(), Some(b'.' | b')')) && matches!(bytes.next(), Some(b' '))
+}
+
+/// Whether a line can continue a multi-line block construct (list, quote, fence, HTML, math, indented code).
+fn block_continuation_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    indent >= 4
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || trimmed.starts_with('>')
+        || trimmed.starts_with('<')
+        || trimmed.starts_with("```")
+        || trimmed.starts_with("~~~")
+        || trimmed.starts_with("$$")
+        || ordered_list_marker(trimmed)
+}
+
+/// Whether `offset` (a line start) separates two independent top-level blocks.
+fn safe_boundary(source: &str, offset: usize) -> bool {
+    if offset == 0 || offset == source.len() {
+        return true;
+    }
+    if !source.is_char_boundary(offset) || !line_at(source, offset).trim().is_empty() {
+        return false;
+    }
+    let mut before = line_start_before(source, offset);
+    while before > 0 {
+        let prev = line_start_before(source, before);
+        if !line_at(source, prev).trim().is_empty() {
+            if block_continuation_line(line_at(source, prev)) {
+                return false;
+            }
+            break;
+        }
+        before = prev;
+    }
+    let mut after = offset;
+    while let Some(next) = next_line_start(source, after) {
+        after = next;
+        let text = line_at(source, after);
+        if !text.trim().is_empty() {
+            return !block_continuation_line(text);
+        }
+    }
+    true
+}
+
+fn boundary_before(source: &str, offset: usize) -> Option<usize> {
+    let mut cursor = line_start_before(source, offset);
+    for _ in 0..BOUNDARY_SCAN_LIMIT {
+        if safe_boundary(source, cursor) {
+            return Some(cursor);
+        }
+        if cursor == 0 {
+            break;
+        }
+        cursor = line_start_before(source, cursor);
+    }
+    None
+}
+
+fn line_start_containing(source: &str, offset: usize) -> usize {
+    if offset == 0 || source.is_empty() {
+        return 0;
+    }
+    let mut cursor = offset.min(source.len() - 1);
+    while cursor > 0 && source.as_bytes()[cursor] != b'\n' {
+        cursor -= 1;
+    }
+    if source.as_bytes()[cursor] == b'\n' {
+        cursor + 1
+    } else {
+        0
+    }
+}
+
+fn boundary_after(source: &str, offset: usize) -> Option<usize> {
+    let mut cursor = line_start_containing(source, offset);
+    for _ in 0..BOUNDARY_SCAN_LIMIT {
+        if safe_boundary(source, cursor) {
+            return Some(cursor);
+        }
+        cursor = next_line_start(source, cursor)?;
+    }
+    None
+}
+
+fn max_quote_group(blocks: &[RenderBlock]) -> usize {
+    blocks
+        .iter()
+        .map(|block| block.quote_groups.last().copied().unwrap_or(0))
+        .max()
+        .unwrap_or(0)
+}
+
+fn shift_quote_groups(blocks: &mut [RenderBlock], shift: usize) {
+    if shift == 0 {
+        return;
+    }
+    for block in blocks {
+        for group in &mut block.quote_groups {
+            *group += shift;
+        }
+    }
+}
+
+/// Safe top-level block boundaries around a localized edit, shared by incremental
+/// parsing and layout so both reuse the same prefix and suffix.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalizedEdit {
+    pub old_prefix_end: usize,
+    pub old_suffix_start: usize,
+    pub new_prefix_end: usize,
+    pub new_suffix_start: usize,
+}
+
+/// Find safe top-level block boundaries around a localized edit.
+pub fn localized_edit_boundaries(previous_source: &str, source: &str) -> Option<LocalizedEdit> {
+    if !block_local_safe(previous_source) || !block_local_safe(source) {
+        return None;
+    }
+    let prefix = common_prefix(previous_source, source);
+    let suffix = common_suffix(previous_source, source, prefix);
+    let old_edit_start = prefix;
+    let old_edit_end = previous_source.len().saturating_sub(suffix);
+    if old_edit_end < old_edit_start {
+        return None;
+    }
+    let changed = (old_edit_end - old_edit_start).max(source.len().saturating_sub(prefix + suffix));
+    if changed > LOCALIZED_EDIT_LIMIT {
+        return None;
+    }
+    let delta = source.len() as isize - previous_source.len() as isize;
+    let old_prefix_end = boundary_before(previous_source, old_edit_start)?;
+    let old_suffix_start = boundary_after(previous_source, old_edit_end)?;
+    let new_prefix_end = old_prefix_end;
+    let new_suffix_start = (old_suffix_start as isize + delta) as usize;
+    if new_suffix_start > source.len()
+        || source[..new_prefix_end] != previous_source[..old_prefix_end]
+        || source[new_suffix_start..] != previous_source[old_suffix_start..]
+    {
+        return None;
+    }
+    Some(LocalizedEdit {
+        old_prefix_end,
+        old_suffix_start,
+        new_prefix_end,
+        new_suffix_start,
+    })
+}
+
+struct LocalizedPlan {
+    new_prefix_end: usize,
+    new_suffix_start: usize,
+    prefix_blocks: usize,
+    suffix_blocks: usize,
+    base_groups: usize,
+    old_mid_groups: usize,
+    delta: isize,
+}
+
+fn localized_plan(
+    previous_source: &str,
+    previous_doc: &RenderDoc,
+    source: &str,
+) -> Option<LocalizedPlan> {
+    let bounds = localized_edit_boundaries(previous_source, source)?;
+    let old_prefix_end = bounds.old_prefix_end;
+    let old_suffix_start = bounds.old_suffix_start;
+    let new_prefix_end = bounds.new_prefix_end;
+    let new_suffix_start = bounds.new_suffix_start;
+    let delta = source.len() as isize - previous_source.len() as isize;
+    let prefix_blocks = previous_doc
+        .blocks
+        .iter()
+        .take_while(|block| block.source.start < old_prefix_end)
+        .count();
+    let suffix_blocks = if old_suffix_start >= previous_source.len() {
+        previous_doc.blocks.len()
+    } else {
+        prefix_blocks
+            + previous_doc.blocks[prefix_blocks..]
+                .iter()
+                .position(|block| block.source.start >= old_suffix_start)?
+    };
+    if prefix_blocks > 0 && previous_doc.blocks[prefix_blocks - 1].source.end > old_prefix_end {
+        return None;
+    }
+    let base_groups = max_quote_group(&previous_doc.blocks[..prefix_blocks]);
+    let old_mid_groups = max_quote_group(&previous_doc.blocks[prefix_blocks..suffix_blocks])
+        .saturating_sub(base_groups);
+    Some(LocalizedPlan {
+        new_prefix_end,
+        new_suffix_start,
+        prefix_blocks,
+        suffix_blocks,
+        base_groups,
+        old_mid_groups,
+        delta,
+    })
+}
+
+/// Replace the old middle blocks in place with the re-parsed middle of `source`.
+fn apply_localized(plan: &LocalizedPlan, blocks: &mut Vec<RenderBlock>, source: &str) -> bool {
+    let mut middle_doc = parse(&source[plan.new_prefix_end..plan.new_suffix_start]);
+    if max_quote_group(&middle_doc.blocks) != plan.old_mid_groups {
+        return false;
+    }
+    shift_quote_groups(&mut middle_doc.blocks, plan.base_groups);
+    rebase_blocks(&mut middle_doc.blocks, plan.new_prefix_end as isize);
+    rebase_blocks(&mut blocks[plan.suffix_blocks..], plan.delta);
+    let tail = blocks.split_off(plan.suffix_blocks);
+    blocks.truncate(plan.prefix_blocks);
+    blocks.extend(middle_doc.blocks);
+    blocks.extend(tail);
+    true
+}
+
+/// Incrementally re-parse a localized edit inside a document with lists, tables, or quotes.
+fn localized_parse(
+    previous_source: &str,
+    previous_doc: &RenderDoc,
+    source: &str,
+) -> Option<RenderDoc> {
+    let plan = localized_plan(previous_source, previous_doc, source)?;
+    let mut doc = previous_doc.clone();
+    if !apply_localized(&plan, &mut doc.blocks, source) {
+        return None;
+    }
+    doc.footnotes.clear();
+    Some(doc)
+}
+
+/// Incrementally re-parse using ownership of the previous document, avoiding suffix clones.
+pub(crate) fn incremental_parse_owned(
+    previous_source: &str,
+    mut previous_doc: RenderDoc,
+    source: &str,
+) -> RenderDoc {
+    if let Some(plan) = localized_plan(previous_source, &previous_doc, source) {
+        if apply_localized(&plan, &mut previous_doc.blocks, source) {
+            previous_doc.footnotes.clear();
+            return previous_doc;
+        }
+    }
+    parse(source)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,7 +579,7 @@ mod tests {
         let expected = parse(after);
         let previous = parse(before);
         let actual = incremental_parse(before, &previous, after)
-            .expect("incremental parse should be eligible");
+            .unwrap_or_else(|| panic!("incremental parse should be eligible for {after:?}"));
         assert_eq!(
             actual.blocks.len(),
             expected.blocks.len(),
@@ -350,5 +690,49 @@ mod tests {
         assert!(!incremental_safe(
             "<details><summary>x</summary>y</details>"
         ));
+    }
+
+    #[test]
+    fn localized_parse_matches_full_parse_with_lists_tables_and_quotes() {
+        let base = concat!(
+            "# Heading\n\n",
+            "Intro paragraph with **bold** and `code`.\n\n",
+            "- first item\n- second item\n- third item\n\n",
+            "| Path | Purpose |\n| --- | --- |\n| `a.md` | Index |\n| `b.md` | Notes |\n\n",
+            "1. Step one\n2. Step two\n3. Step three\n\n",
+            "> Tip: keep notes short.\n\n",
+            "## Next\n\n",
+            "Closing paragraph with [a link](https://example.com).\n",
+        );
+        let edits = [
+            base.replacen("Intro paragraph", "Updated intro paragraph", 1),
+            base.replacen("second item", "second edited item", 1),
+            base.replacen("`a.md`", "`c.md`", 1),
+            base.replacen("Step two", "Step two!", 1),
+            base.replacen("keep notes short", "keep notes organized", 1),
+            base.replacen("Closing paragraph", "Final paragraph", 1),
+            format!("{base}\n\nAppended paragraph.\n"),
+            base.replacen("- third item", "- third item\n- fourth item", 1),
+        ];
+        for after in edits {
+            assert_parity(base, &after);
+            let previous = parse(base);
+            let owned = incremental_parse_owned(base, previous, &after);
+            assert_eq!(owned.blocks.len(), parse(&after).blocks.len());
+        }
+    }
+
+    #[test]
+    fn block_local_safe_accepts_lists_tables_and_quotes_but_rejects_global_state() {
+        assert!(block_local_safe(
+            "- item\n\n> quote\n\n| a | b |\n|---|---|\n| 1 | 2 |"
+        ));
+        assert!(!block_local_safe("```rust\nfn main() {}\n```"));
+        assert!(!block_local_safe("[ref]: https://example.com\n\n[ref]"));
+        assert!(!block_local_safe("[^1] and [^1]: note"));
+        assert!(!block_local_safe(
+            "<details><summary>x</summary>y</details>"
+        ));
+        assert!(!block_local_safe("$$x + y$$"));
     }
 }

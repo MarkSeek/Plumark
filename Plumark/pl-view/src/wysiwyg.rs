@@ -211,11 +211,19 @@ struct LayoutKey {
     allow_remote: bool,
 }
 
+/// Minimal per-block metadata retained by the layout cache so the Markdown parse
+/// cache can exclusively own and update its `RenderDoc` on incremental edits.
+#[derive(Debug, Clone)]
+struct BlockMeta {
+    source: Range<usize>,
+    quote_groups: Vec<usize>,
+}
+
 #[derive(Debug, Clone)]
 struct LayoutEntry {
     key: LayoutKey,
     source: String,
-    doc: Rc<RenderDoc>,
+    block_meta: Rc<Vec<BlockMeta>>,
     layout: Rc<DocLayout>,
 }
 
@@ -342,7 +350,7 @@ impl LayoutCache {
                     Ok(mut owned) => {
                         if incremental_layout_in_place(
                             &entry.source,
-                            &entry.doc,
+                            &entry.block_meta,
                             &mut owned,
                             &request,
                             measurer,
@@ -351,7 +359,7 @@ impl LayoutCache {
                         }
                         let base = IncrementalLayoutBase {
                             source: &entry.source,
-                            doc: &entry.doc,
+                            block_meta: &entry.block_meta,
                             layout: &owned,
                         };
                         if let Some(composed) = incremental_layout(base, request, measurer) {
@@ -361,7 +369,7 @@ impl LayoutCache {
                     Err(shared) => {
                         let base = IncrementalLayoutBase {
                             source: &entry.source,
-                            doc: &entry.doc,
+                            block_meta: &entry.block_meta,
                             layout: &shared,
                         };
                         if let Some(composed) = incremental_layout(base, request, measurer) {
@@ -383,10 +391,19 @@ impl LayoutCache {
         });
         let shared = Rc::new(laid);
         let doc = markdown.shared_doc(doc_index, revision, source);
+        let block_meta = Rc::new(
+            doc.blocks
+                .iter()
+                .map(|block| BlockMeta {
+                    source: block.source.clone(),
+                    quote_groups: block.quote_groups.clone(),
+                })
+                .collect(),
+        );
         self.store(LayoutEntry {
             key,
             source: source.to_owned(),
-            doc,
+            block_meta,
             layout: Rc::clone(&shared),
         });
         shared
@@ -419,7 +436,7 @@ impl LayoutCache {
 /// ranges and no cross-block quote, list, footnote, or `<details>` state.
 struct IncrementalLayoutBase<'a> {
     source: &'a str,
-    doc: &'a RenderDoc,
+    block_meta: &'a [BlockMeta],
     layout: &'a DocLayout,
 }
 
@@ -568,17 +585,12 @@ fn rebase_hit_slice(hits: &mut [EmptyLineHit], source_shift: isize, y_shift: i32
 }
 
 fn blocks_compatible(
-    old: &RenderBlock,
+    old: &BlockMeta,
     old_source: &str,
     new: &RenderBlock,
     new_source: &str,
 ) -> bool {
-    old.kind == new.kind
-        && old.quote_depth == new.quote_depth
-        && old.quote_groups == new.quote_groups
-        && old.details_start == new.details_start
-        && old.details_summary == new.details_summary
-        && std::mem::discriminant(&old.content) == std::mem::discriminant(&new.content)
+    old.quote_groups == new.quote_groups
         && old_source.get(old.source.clone()) == new_source.get(new.source.clone())
 }
 
@@ -597,86 +609,70 @@ struct IncrementalPlan {
 
 fn plan_incremental_edit(
     base_source: &str,
-    base_doc: &RenderDoc,
+    old_blocks: &[BlockMeta],
     base_layout: &DocLayout,
     source: &str,
     doc: &RenderDoc,
 ) -> Option<IncrementalPlan> {
-    if !pl_markdown::incremental_safe(base_source) || !pl_markdown::incremental_safe(source) {
-        return None;
-    }
-    if base_layout.y_end < 0 {
-        return None;
-    }
-    let old_blocks = &base_doc.blocks;
+    let bounds = pl_markdown::localized_edit_boundaries(base_source, source)?;
     let new_blocks = &doc.blocks;
-    let mut prefix = 0usize;
-    while prefix < old_blocks.len()
-        && prefix < new_blocks.len()
-        && blocks_compatible(
-            &old_blocks[prefix],
-            base_source,
-            &new_blocks[prefix],
-            source,
-        )
-    {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while suffix < old_blocks.len() - prefix
-        && suffix < new_blocks.len() - prefix
-        && blocks_compatible(
-            &old_blocks[old_blocks.len() - 1 - suffix],
-            base_source,
-            &new_blocks[new_blocks.len() - 1 - suffix],
-            source,
-        )
-    {
-        suffix += 1;
-    }
+    let prefix = old_blocks
+        .iter()
+        .take_while(|block| block.source.start < bounds.old_prefix_end)
+        .count();
+    let old_suffix_block = if bounds.old_suffix_start >= base_source.len() {
+        old_blocks.len()
+    } else {
+        old_blocks
+            .iter()
+            .position(|block| block.source.start >= bounds.old_suffix_start)?
+    };
+    let new_suffix_block = if bounds.new_suffix_start >= source.len() {
+        new_blocks.len()
+    } else {
+        new_blocks
+            .iter()
+            .position(|block| block.source.start >= bounds.new_suffix_start)?
+    };
+    let suffix = old_blocks.len() - old_suffix_block;
     // Only reuse geometry when both sides are anchored by real blocks; prepends and
     // appends interact with trailing blank lines and use a full layout instead.
     if prefix == 0
         || suffix == 0
-        || prefix + suffix < 2
-        || prefix + suffix < old_blocks.len().min(new_blocks.len()) / 2
-        || prefix + suffix >= old_blocks.len() + new_blocks.len()
+        || prefix > old_suffix_block
+        || suffix != new_blocks.len() - new_suffix_block
     {
         return None;
     }
-    let old_mid_start = old_blocks
-        .get(prefix)
-        .map_or(base_source.len(), |block| block.source.start);
-    let old_suffix_start = suffix.checked_sub(1).map_or(base_source.len(), |index| {
-        old_blocks[old_blocks.len() - 1 - index].source.start
-    });
-    let new_suffix_start = suffix.checked_sub(1).map_or(source.len(), |index| {
-        new_blocks[new_blocks.len() - 1 - index].source.start
-    });
+    for index in 0..prefix {
+        if !blocks_compatible(&old_blocks[index], base_source, &new_blocks[index], source) {
+            return None;
+        }
+    }
+    for index in 0..suffix {
+        if !blocks_compatible(
+            &old_blocks[old_blocks.len() - 1 - index],
+            base_source,
+            &new_blocks[new_blocks.len() - 1 - index],
+            source,
+        ) {
+            return None;
+        }
+    }
+    let old_mid_start = old_blocks[prefix].source.start;
+    let old_suffix_start = old_blocks[old_suffix_block].source.start;
+    let new_suffix_start = new_blocks[new_blocks.len() - suffix].source.start;
     if old_mid_start > old_suffix_start {
         return None;
     }
-    let old_y_at_suffix = match suffix.checked_sub(1) {
-        Some(index) => {
-            let block_source = old_blocks[old_blocks.len() - 1 - index].source.clone();
-            base_layout
-                .blocks
-                .iter()
-                .find(|block| block.source == block_source)?
-                .y
-        }
-        None => base_layout.y_end,
-    };
-    let old_y_at_mid = if prefix < old_blocks.len() {
-        let mid_source = old_blocks[prefix].source.clone();
-        base_layout
+    let laid_y_at = |start: usize| {
+        let index = base_layout
             .blocks
-            .iter()
-            .find(|block| block.source == mid_source)?
-            .y
-    } else {
-        old_y_at_suffix
+            .partition_point(|block| block.source.start < start);
+        base_layout.blocks.get(index).map(|block| block.y)
     };
+    let old_y_at_suffix = laid_y_at(old_suffix_start)?;
+    let old_y_at_mid = laid_y_at(old_mid_start)?;
     if old_y_at_mid > old_y_at_suffix || old_y_at_suffix > base_layout.y_end {
         return None;
     }
@@ -726,7 +722,13 @@ fn incremental_layout(
     req: IncrementalLayoutRequest<'_>,
     measurer: &mut dyn TextMeasurer,
 ) -> Option<DocLayout> {
-    let plan = plan_incremental_edit(base.source, base.doc, base.layout, req.source, req.doc)?;
+    let plan = plan_incremental_edit(
+        base.source,
+        base.block_meta,
+        base.layout,
+        req.source,
+        req.doc,
+    )?;
     let (prefix_part, _) = LayoutPart::split_at(base.layout, plan.old_mid_start);
     let (_, mut suffix_part) = LayoutPart::split_at(base.layout, plan.old_suffix_start);
 
@@ -758,12 +760,13 @@ fn incremental_layout(
 /// be located with binary search and spliced without touching prefix or suffix items.
 fn incremental_layout_in_place(
     base_source: &str,
-    base_doc: &RenderDoc,
+    base_block_meta: &[BlockMeta],
     layout: &mut DocLayout,
     req: &IncrementalLayoutRequest<'_>,
     measurer: &mut dyn TextMeasurer,
 ) -> bool {
-    let Some(plan) = plan_incremental_edit(base_source, base_doc, layout, req.source, req.doc)
+    let Some(plan) =
+        plan_incremental_edit(base_source, base_block_meta, layout, req.source, req.doc)
     else {
         return false;
     };
@@ -3264,6 +3267,14 @@ mod tests {
         let mut measurer = rr_text::ApproxMeasurer;
         let old_layout = layout(&old_doc, before, rect, 0, &mut measurer);
         let expected = layout(&new_doc, after, rect, 0, &mut measurer);
+        let block_meta: Vec<BlockMeta> = old_doc
+            .blocks
+            .iter()
+            .map(|block| BlockMeta {
+                source: block.source.clone(),
+                quote_groups: block.quote_groups.clone(),
+            })
+            .collect();
         let request = IncrementalLayoutRequest {
             doc: &new_doc,
             source: after,
@@ -3275,7 +3286,7 @@ mod tests {
         let Some(actual) = incremental_layout(
             IncrementalLayoutBase {
                 source: before,
-                doc: &old_doc,
+                block_meta: &block_meta,
                 layout: &old_layout,
             },
             request,
@@ -3297,7 +3308,7 @@ mod tests {
         assert!(
             incremental_layout_in_place(
                 before,
-                &old_doc,
+                &block_meta,
                 &mut owned,
                 &in_place_request,
                 &mut measurer
@@ -3395,6 +3406,31 @@ mod tests {
             &base.replace("\n\nSecond paragraph.", ""),
         ));
         assert!(reused >= 4, "expected most local edits to reuse layout");
+    }
+
+    #[test]
+    fn incremental_layout_matches_full_layout_with_lists_tables_and_quotes() {
+        let base = concat!(
+            "# Heading\n\n",
+            "Intro paragraph.\n\n",
+            "- first item\n- second item\n\n",
+            "| Path | Purpose |\n| --- | --- |\n| `a.md` | Index |\n\n",
+            "> Tip: keep notes short.\n\n",
+            "## Next\n\n",
+            "Closing paragraph.\n",
+        );
+        assert!(assert_incremental_layout_parity(
+            base,
+            &base.replace("Intro paragraph", "Updated intro paragraph"),
+        ));
+        assert!(assert_incremental_layout_parity(
+            base,
+            &base.replace("keep notes short", "keep notes organized"),
+        ));
+        assert!(assert_incremental_layout_parity(
+            base,
+            &base.replace("`a.md`", "`c.md`"),
+        ));
     }
 
     #[test]
