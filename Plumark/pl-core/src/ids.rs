@@ -759,6 +759,61 @@ pub fn canvas_embedded_index(id: WidgetId) -> Option<usize> {
     parse_index(id, CANVAS_EMBEDDED_BASE, CANVAS_EMBEDDED_END)
 }
 
+/// Property controls in the Related panel's Canvas settings card (6500..6600).
+const CANVAS_PROP_STROKE_BASE: u64 = 6500;
+const CANVAS_PROP_STROKE_END: u64 = 6506;
+const CANVAS_PROP_FILL_BASE: u64 = 6510;
+const CANVAS_PROP_FILL_END: u64 = 6516;
+const CANVAS_PROP_WIDTH_BASE: u64 = 6520;
+const CANVAS_PROP_WIDTH_END: u64 = 6523;
+const CANVAS_PROP_DASH_BASE: u64 = 6530;
+const CANVAS_PROP_DASH_END: u64 = 6533;
+const CANVAS_PROP_ROUGH_BASE: u64 = 6540;
+const CANVAS_PROP_ROUGH_END: u64 = 6542;
+const CANVAS_PROP_CORNER_BASE: u64 = 6550;
+const CANVAS_PROP_CORNER_END: u64 = 6552;
+
+pub fn canvas_prop_stroke(index: usize) -> WidgetId {
+    WidgetId::new(CANVAS_PROP_STROKE_BASE + index as u64)
+}
+pub fn canvas_prop_stroke_index(id: WidgetId) -> Option<usize> {
+    parse_index(id, CANVAS_PROP_STROKE_BASE, CANVAS_PROP_STROKE_END)
+}
+pub fn canvas_prop_fill(index: usize) -> WidgetId {
+    WidgetId::new(CANVAS_PROP_FILL_BASE + index as u64)
+}
+pub fn canvas_prop_fill_index(id: WidgetId) -> Option<usize> {
+    parse_index(id, CANVAS_PROP_FILL_BASE, CANVAS_PROP_FILL_END)
+}
+pub fn canvas_prop_width(index: usize) -> WidgetId {
+    WidgetId::new(CANVAS_PROP_WIDTH_BASE + index as u64)
+}
+pub fn canvas_prop_width_index(id: WidgetId) -> Option<usize> {
+    parse_index(id, CANVAS_PROP_WIDTH_BASE, CANVAS_PROP_WIDTH_END)
+}
+pub fn canvas_prop_dash(index: usize) -> WidgetId {
+    WidgetId::new(CANVAS_PROP_DASH_BASE + index as u64)
+}
+pub fn canvas_prop_dash_index(id: WidgetId) -> Option<usize> {
+    parse_index(id, CANVAS_PROP_DASH_BASE, CANVAS_PROP_DASH_END)
+}
+pub fn canvas_prop_rough(index: usize) -> WidgetId {
+    WidgetId::new(CANVAS_PROP_ROUGH_BASE + index as u64)
+}
+pub fn canvas_prop_rough_index(id: WidgetId) -> Option<usize> {
+    parse_index(id, CANVAS_PROP_ROUGH_BASE, CANVAS_PROP_ROUGH_END)
+}
+pub fn canvas_prop_corner(index: usize) -> WidgetId {
+    WidgetId::new(CANVAS_PROP_CORNER_BASE + index as u64)
+}
+pub fn canvas_prop_corner_index(id: WidgetId) -> Option<usize> {
+    parse_index(id, CANVAS_PROP_CORNER_BASE, CANVAS_PROP_CORNER_END)
+}
+
+pub const CANVAS_PROP_OPACITY: WidgetId = WidgetId::new(6560);
+pub const CANVAS_PROP_BACK: WidgetId = WidgetId::new(6570);
+pub const CANVAS_PROP_FRONT: WidgetId = WidgetId::new(6571);
+
 #[cfg(test)]
 mod tests {
     use super::*;

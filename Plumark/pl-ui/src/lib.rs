@@ -4,6 +4,7 @@
 //! See plumark.md for the layering plan and responsibilities.
 
 pub mod block_handle;
+pub mod canvas_properties;
 pub mod chat;
 pub mod chat_history;
 pub mod chrome;

@@ -18,6 +18,7 @@ use rr_widget::{
     MenuItem, MenuStyle, TextInputMode, TextInputStyle,
 };
 
+use crate::canvas_properties;
 use crate::chrome::draw_window_controls;
 use crate::icons::{self, Icon};
 use crate::primitives::{
@@ -859,6 +860,9 @@ fn draw_related_content(frame: &mut Frame, rect: RectI, state: &AppState) {
     let list_rect = chat_list_rect(rect, state.chat_input_height);
     frame.push_clip(list_rect);
     let mut y = list_rect.y + 8 - state.related_scroll_y;
+    if state.mode == pl_core::ViewMode::Canvas {
+        y = canvas_properties::draw_canvas_properties_card(frame, list_rect, y, state);
+    }
     y = draw_related_group(
         frame,
         list_rect,

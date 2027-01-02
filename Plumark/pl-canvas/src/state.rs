@@ -8,8 +8,8 @@ use rr_input::{KeyModifiers, PointerButton};
 
 use crate::geometry::{aabb_of_points, apply_resize, hit_resize_handle, kind_aabb, translate_kind};
 use crate::model::{
-    CanvasCamera, CanvasDrag, CanvasScene, CanvasStyle, ElementKind, Point, ResizeHandle, Tool,
-    FILL_PALETTE, STROKE_PALETTE, WIDTH_PALETTE,
+    CanvasCamera, CanvasDrag, CanvasScene, CanvasStyle, ElementKind, Point, ResizeHandle,
+    StrokeStyle, Tool, FILL_PALETTE, STROKE_PALETTE, WIDTH_PALETTE,
 };
 use crate::serialize::{from_json, to_fenced_block, to_json};
 use crate::spatial::ElementIndex;
@@ -39,6 +39,8 @@ pub struct CanvasState {
     pub show_grid: bool,
     pub json_path: Option<PathBuf>,
     pub space_held: bool,
+    /// True while dragging the opacity slider in the Related properties card.
+    pub opacity_drag: bool,
     /// Last known logical-screen pointer position, used to place typed text.
     pub last_screen: Point,
     /// Bumped on committed scene mutations so the `rstar` index rebuilds lazily.
@@ -62,6 +64,7 @@ impl Clone for CanvasState {
             show_grid: self.show_grid,
             json_path: self.json_path.clone(),
             space_held: self.space_held,
+            opacity_drag: self.opacity_drag,
             last_screen: self.last_screen,
             revision: self.revision,
             undo: self.undo.clone(),
@@ -93,6 +96,7 @@ impl CanvasState {
             show_grid: true,
             json_path: None,
             space_held: false,
+            opacity_drag: false,
             last_screen: [0.0, 0.0],
             revision: 0,
             undo: Vec::new(),
@@ -188,6 +192,68 @@ impl CanvasState {
             self.style.stroke_width = width;
             self.apply_style_to_selection();
         }
+    }
+
+    pub fn set_stroke_style(&mut self, stroke_style: StrokeStyle) {
+        self.style.stroke_style = stroke_style;
+        self.apply_style_to_selection();
+    }
+
+    pub fn set_roughness(&mut self, roughness: bool) {
+        self.style.roughness = roughness;
+        self.apply_style_to_selection();
+    }
+
+    pub fn set_roundness(&mut self, roundness: bool) {
+        self.style.roundness = roundness;
+        self.apply_style_to_selection();
+    }
+
+    pub fn set_opacity(&mut self, opacity: u8) {
+        self.style.opacity = opacity.min(100);
+        self.apply_style_to_selection();
+    }
+
+    /// Move selected elements to the top of the z-order.
+    pub fn bring_to_front(&mut self) -> bool {
+        if self.selection.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        let mut selected = Vec::new();
+        let mut rest = Vec::new();
+        for element in self.scene.elements.drain(..) {
+            if self.selection.contains(&element.id) {
+                selected.push(element);
+            } else {
+                rest.push(element);
+            }
+        }
+        rest.extend(selected);
+        self.scene.elements = rest;
+        self.commit();
+        true
+    }
+
+    /// Move selected elements to the bottom of the z-order.
+    pub fn send_to_back(&mut self) -> bool {
+        if self.selection.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        let mut selected = Vec::new();
+        let mut rest = Vec::new();
+        for element in self.scene.elements.drain(..) {
+            if self.selection.contains(&element.id) {
+                selected.push(element);
+            } else {
+                rest.push(element);
+            }
+        }
+        selected.extend(rest);
+        self.scene.elements = selected;
+        self.commit();
+        true
     }
 
     fn apply_style_to_selection(&mut self) {

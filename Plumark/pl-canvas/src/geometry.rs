@@ -94,6 +94,48 @@ pub fn element_outline(kind: &ElementKind) -> Vec<Point> {
     }
 }
 
+/// Closed polygon approximating a rectangle with rounded corners.
+pub fn rounded_rect_points(x: f64, y: f64, w: f64, h: f64, radius: f64) -> Vec<Point> {
+    let (left, top) = (x.min(x + w), y.min(y + h));
+    let (right, bottom) = (x.max(x + w), y.max(y + h));
+    let r = radius.clamp(0.0, (right - left).min(bottom - top) * 0.5);
+    if r < 0.5 {
+        return vec![
+            [left, top],
+            [right, top],
+            [right, bottom],
+            [left, bottom],
+            [left, top],
+        ];
+    }
+    let corners = [
+        ([right - r, top + r], -std::f64::consts::FRAC_PI_2, 0.0),
+        ([right - r, bottom - r], 0.0, std::f64::consts::FRAC_PI_2),
+        (
+            [left + r, bottom - r],
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI,
+        ),
+        (
+            [left + r, top + r],
+            std::f64::consts::PI,
+            3.0 * std::f64::consts::FRAC_PI_2,
+        ),
+    ];
+    let segments = 6;
+    let mut points = Vec::with_capacity((segments + 1) * 4 + 1);
+    for (center, start, end) in corners {
+        for i in 0..=segments {
+            let a = start + (end - start) * i as f64 / segments as f64;
+            points.push([center[0] + r * a.cos(), center[1] + r * a.sin()]);
+        }
+    }
+    if let Some(first) = points.first().copied() {
+        points.push(first);
+    }
+    points
+}
+
 /// Closed polygon points for an ellipse.
 pub fn ellipse_points(x: f64, y: f64, w: f64, h: f64, segments: usize) -> Vec<Point> {
     let segments = segments.max(8);

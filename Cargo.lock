@@ -1649,6 +1649,7 @@ dependencies = [
 name = "pl-ui"
 version = "0.1.0"
 dependencies = [
+ "pl-canvas",
  "pl-core",
  "pl-emoji",
  "pl-i18n",

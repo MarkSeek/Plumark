@@ -5,7 +5,8 @@ use rr_frame::Frame;
 use rr_text::TextMeasurer;
 
 use crate::geometry::{
-    arrow_head_points, dash_segments, element_outline, resize_handle_positions, sketch_points,
+    arrow_head_points, dash_segments, element_outline, resize_handle_positions,
+    rounded_rect_points, sketch_points,
 };
 use crate::model::{
     CanvasCamera, CanvasDrag, CanvasElement, CanvasPreview, CanvasScene, ElementKind, Point,
@@ -216,13 +217,15 @@ fn draw_element(
             }
         }
         kind => {
-            let mut outline = element_outline(kind);
-            let roughness = match kind {
-                ElementKind::Freedraw { .. } => 0.0,
-                _ => 0.55,
+            let mut outline = match kind {
+                ElementKind::Rect { x, y, w, h } if element.style.roundness => {
+                    let radius = (w.abs().min(h.abs()) * 0.15).clamp(4.0, 28.0);
+                    rounded_rect_points(*x, *y, *w, *h, radius)
+                }
+                _ => element_outline(kind),
             };
-            if roughness > 0.0 {
-                outline = sketch_points(&outline, element.id, roughness);
+            if element.style.roughness && !matches!(kind, ElementKind::Freedraw { .. }) {
+                outline = sketch_points(&outline, element.id, 0.55);
             }
             let screen = transform(&outline, camera);
             if let Some(fill) = element.style.fill_color() {
@@ -236,9 +239,20 @@ fn draw_element(
                     frame.fill_polygon(&screen, fill);
                 }
             }
-            for pair in screen.windows(2) {
+            let dash = element.style.stroke_style.dash().map(|(d, g)| {
+                let scale = (element.style.stroke_width / 2.0).max(1.0);
+                (d * scale, g * scale)
+            });
+            for (a, b) in dash_segments(&outline, dash) {
+                let sa = camera.world_to_screen(a);
+                let sb = camera.world_to_screen(b);
                 frame.smooth_line(
-                    pair[0].0, pair[0].1, pair[1].0, pair[1].1, thickness, stroke,
+                    sa[0] as f32,
+                    sa[1] as f32,
+                    sb[0] as f32,
+                    sb[1] as f32,
+                    thickness,
+                    stroke,
                 );
             }
             if let ElementKind::Arrow { start, end } = kind {

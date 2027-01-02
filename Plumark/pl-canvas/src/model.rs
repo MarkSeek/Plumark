@@ -30,12 +30,50 @@ pub const WIDTH_PALETTE: [f32; 3] = [1.5, 2.5, 4.0];
 pub const MIN_ZOOM: f64 = 0.1;
 pub const MAX_ZOOM: f64 = 8.0;
 
+/// Stroke dash pattern, matching Excalidraw's solid / dashed / dotted styles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StrokeStyle {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+impl StrokeStyle {
+    pub const ALL: [StrokeStyle; 3] =
+        [StrokeStyle::Solid, StrokeStyle::Dashed, StrokeStyle::Dotted];
+
+    /// Dash and gap lengths in world units before zoom/scaling by stroke width.
+    pub fn dash(self) -> Option<(f32, f32)> {
+        match self {
+            StrokeStyle::Solid => None,
+            StrokeStyle::Dashed => Some((8.0, 6.0)),
+            StrokeStyle::Dotted => Some((1.5, 6.0)),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StrokeStyle::Solid => "Solid",
+            StrokeStyle::Dashed => "Dashed",
+            StrokeStyle::Dotted => "Dotted",
+        }
+    }
+}
+
 /// Style shared by every canvas element.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ElementStyle {
     pub stroke: Rgba,
     pub fill: Option<Rgba>,
     pub stroke_width: f32,
+    pub stroke_style: StrokeStyle,
+    /// Hand-drawn sketchy outline when true; crisp geometric outline when false.
+    pub roughness: bool,
+    /// Rounded corners on rectangles when true.
+    pub roundness: bool,
+    /// Opacity percentage (0..=100).
+    pub opacity: u8,
 }
 
 impl Default for ElementStyle {
@@ -44,6 +82,10 @@ impl Default for ElementStyle {
             stroke: STROKE_PALETTE[0],
             fill: None,
             stroke_width: WIDTH_PALETTE[1],
+            stroke_style: StrokeStyle::Solid,
+            roughness: true,
+            roundness: true,
+            opacity: 100,
         }
     }
 }
@@ -51,12 +93,20 @@ impl Default for ElementStyle {
 impl ElementStyle {
     /// Convert the packed stroke color into an engine color.
     pub fn stroke_color(self) -> Color {
-        Color::from_rgba_u32(self.stroke)
+        self.with_opacity(Color::from_rgba_u32(self.stroke))
     }
 
     /// Convert the packed fill color into an engine color, if filled.
     pub fn fill_color(self) -> Option<Color> {
-        self.fill.map(Color::from_rgba_u32)
+        self.fill
+            .map(|value| self.with_opacity(Color::from_rgba_u32(value)))
+    }
+
+    fn with_opacity(self, color: Color) -> Color {
+        if self.opacity >= 100 {
+            return color;
+        }
+        color.with_alpha((color.a as u16 * self.opacity.min(100) as u16 / 100) as u8)
     }
 }
 
@@ -397,6 +447,10 @@ pub struct CanvasStyle {
     pub stroke: Rgba,
     pub fill: Option<Rgba>,
     pub stroke_width: f32,
+    pub stroke_style: StrokeStyle,
+    pub roughness: bool,
+    pub roundness: bool,
+    pub opacity: u8,
     pub font_size: f32,
 }
 
@@ -407,6 +461,10 @@ impl Default for CanvasStyle {
             stroke: base.stroke,
             fill: base.fill,
             stroke_width: base.stroke_width,
+            stroke_style: base.stroke_style,
+            roughness: base.roughness,
+            roundness: base.roundness,
+            opacity: base.opacity,
             font_size: 20.0,
         }
     }
@@ -418,6 +476,10 @@ impl CanvasStyle {
             stroke: self.stroke,
             fill: self.fill,
             stroke_width: self.stroke_width,
+            stroke_style: self.stroke_style,
+            roughness: self.roughness,
+            roundness: self.roundness,
+            opacity: self.opacity,
         }
     }
 }

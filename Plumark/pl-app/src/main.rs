@@ -1170,7 +1170,8 @@ impl App for PlumarkApp {
             || self.state.dragging_splitter().is_some()
             || self.state.dragging_chat_input_resize()
             || self.state.settings.dragging_input.is_some()
-            || self.state.canvas.drag.is_active();
+            || self.state.canvas.drag.is_active()
+            || self.state.canvas.opacity_drag;
         let pointer_move = matches!(event, Event::PointerMove { .. });
         let is_wheel = matches!(event, Event::Wheel { .. });
         let hovered = self.state.hovered();
@@ -1625,6 +1626,10 @@ impl PlumarkApp {
             Event::PointerMove { x, y } => {
                 self.state.pointer = (x, y);
                 self.state.set_hovered(hit);
+                if self.state.canvas.opacity_drag {
+                    self.update_canvas_opacity(x);
+                    return;
+                }
                 if self.state.mode == ViewMode::Canvas {
                     self.state.canvas.last_screen = [x as f64, y as f64];
                 }
@@ -1748,6 +1753,11 @@ impl PlumarkApp {
                     if button == rr_input::PointerButton::Left {
                         self.handle_link_dialog_click(hit, focus, (x, y), measurer);
                     }
+                    return;
+                }
+                if hit == Some(ids::CANVAS_PROP_OPACITY) {
+                    self.state.canvas.opacity_drag = true;
+                    self.update_canvas_opacity(x);
                     return;
                 }
                 if self.state.mode == ViewMode::Canvas
@@ -1975,6 +1985,10 @@ impl PlumarkApp {
             }
             Event::PointerUp { x, y, .. } => {
                 self.state.pointer = (x, y);
+                if self.state.canvas.opacity_drag {
+                    self.state.canvas.opacity_drag = false;
+                    return;
+                }
                 if self.state.canvas.drag.is_active() {
                     self.state.canvas.pointer_up([x as f64, y as f64]);
                     return;
@@ -4088,6 +4102,9 @@ impl PlumarkApp {
         if self.state.mode == ViewMode::Canvas && self.handle_canvas_toolbar_click(id, focus) {
             return;
         }
+        if self.handle_canvas_property_click(id) {
+            return;
+        }
         if let Some(slot) = ids::canvas_embedded_index(id) {
             self.open_embedded_canvas(slot);
             return;
@@ -4894,6 +4911,49 @@ impl PlumarkApp {
             ids::CANVAS_LOAD_JSON => self.load_canvas_json(),
             ids::CANVAS_EMBED => self.embed_canvas_in_markdown(),
             _ => return false,
+        }
+        true
+    }
+
+    /// Map a pointer x coordinate inside the Related properties card to an opacity percentage.
+    fn update_canvas_opacity(&mut self, x: i32) {
+        let list = pl_ui::chat::chat_list_rect(
+            pl_ui::chat_panel_rect(&self.state),
+            self.state.chat_input_height,
+        );
+        let track =
+            pl_ui::canvas_properties::opacity_slider_rect(list, self.state.related_scroll_y);
+        let ratio = ((x - track.x) as f32 / track.width.max(1) as f32).clamp(0.0, 1.0);
+        self.state.canvas.set_opacity((ratio * 100.0).round() as u8);
+    }
+
+    /// Dispatch a click on the Excalidraw-style properties card in the Related panel.
+    fn handle_canvas_property_click(&mut self, id: WidgetId) -> bool {
+        if let Some(index) = ids::canvas_prop_stroke_index(id) {
+            self.state.canvas.set_stroke_index(index);
+        } else if let Some(index) = ids::canvas_prop_fill_index(id) {
+            self.state.canvas.set_fill_index(index);
+        } else if let Some(index) = ids::canvas_prop_width_index(id) {
+            self.state.canvas.set_width_index(index);
+        } else if let Some(index) = ids::canvas_prop_dash_index(id) {
+            if let Some(style) = pl_canvas::StrokeStyle::ALL.get(index).copied() {
+                self.state.canvas.set_stroke_style(style);
+            }
+        } else if let Some(index) = ids::canvas_prop_rough_index(id) {
+            self.state.canvas.set_roughness(index == 0);
+        } else if let Some(index) = ids::canvas_prop_corner_index(id) {
+            self.state.canvas.set_roundness(index == 1);
+        } else {
+            match id {
+                ids::CANVAS_PROP_OPACITY => self.update_canvas_opacity(self.state.pointer.0),
+                ids::CANVAS_PROP_BACK => {
+                    self.state.canvas.send_to_back();
+                }
+                ids::CANVAS_PROP_FRONT => {
+                    self.state.canvas.bring_to_front();
+                }
+                _ => return false,
+            }
         }
         true
     }
@@ -11242,5 +11302,104 @@ mod tests {
         app.open_embedded_canvas(0);
         assert_eq!(app.state.mode, ViewMode::Canvas);
         assert_eq!(app.state.canvas.scene.elements.len(), 1);
+    }
+
+    #[test]
+    fn canvas_properties_card_applies_style_and_opacity_drag() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+        let scroll_before = app.state.max_related_scroll();
+        app.state.set_mode(ViewMode::Canvas);
+        assert_eq!(app.state.side_panel_page, SidePanelPage::Related);
+        assert!(app.state.max_related_scroll() >= scroll_before);
+
+        app.state.canvas.set_tool(CanvasTool::Rect);
+        app.dispatch_event(
+            Event::PointerDown {
+                x: 200,
+                y: 200,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::CANVAS_PANE),
+            &mut measurer,
+        );
+        app.dispatch_event(
+            Event::PointerMove { x: 280, y: 260 },
+            &mut focus,
+            None,
+            &mut measurer,
+        );
+        app.dispatch_event(
+            Event::PointerUp {
+                x: 280,
+                y: 260,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            None,
+            &mut measurer,
+        );
+        let id = app.state.canvas.scene.elements[0].id;
+
+        for hit in [
+            ids::canvas_prop_stroke(1),
+            ids::canvas_prop_fill(2),
+            ids::canvas_prop_width(2),
+            ids::canvas_prop_dash(1),
+            ids::canvas_prop_rough(1),
+            ids::canvas_prop_corner(1),
+        ] {
+            assert!(app.handle_canvas_property_click(hit));
+        }
+        let style = app.state.canvas.scene.get(id).unwrap().style;
+        assert_eq!(style.stroke, pl_canvas::STROKE_PALETTE[1]);
+        assert_eq!(style.fill, pl_canvas::FILL_PALETTE[2]);
+        assert_eq!(style.stroke_style, pl_canvas::StrokeStyle::Dashed);
+        assert!(!style.roughness);
+        assert!(style.roundness);
+        assert_eq!(style.stroke_width, pl_canvas::WIDTH_PALETTE[2]);
+
+        let list = pl_ui::chat::chat_list_rect(
+            pl_ui::chat_panel_rect(&app.state),
+            app.state.chat_input_height,
+        );
+        let track = pl_ui::canvas_properties::opacity_slider_rect(list, app.state.related_scroll_y);
+        let target_x = track.x + track.width / 2;
+        app.dispatch_event(
+            Event::PointerDown {
+                x: target_x,
+                y: track.y + 8,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::CANVAS_PROP_OPACITY),
+            &mut measurer,
+        );
+        assert!(app.state.canvas.opacity_drag);
+        assert!((app.state.canvas.style.opacity as i32 - 50).abs() <= 3);
+        app.dispatch_event(
+            Event::PointerMove {
+                x: track.right(),
+                y: track.y + 8,
+            },
+            &mut focus,
+            None,
+            &mut measurer,
+        );
+        assert_eq!(app.state.canvas.style.opacity, 100);
+        app.dispatch_event(
+            Event::PointerUp {
+                x: track.right(),
+                y: track.y + 8,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            None,
+            &mut measurer,
+        );
+        assert!(!app.state.canvas.opacity_drag);
+        assert_eq!(app.state.canvas.scene.get(id).unwrap().style.opacity, 100);
     }
 }

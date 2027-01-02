@@ -1,233 +1,200 @@
-//! Self-drawn infinite-canvas toolbar and viewport layout.
+//! Excalidraw-style floating tool bar and bottom controls over the infinite canvas.
 
-use pl_canvas::{CanvasState, Tool, FILL_PALETTE, STROKE_PALETTE, WIDTH_PALETTE};
+use pl_canvas::{Tool, FILL_PALETTE, STROKE_PALETTE, WIDTH_PALETTE};
 use pl_core::{ids, AppState};
-use pl_ui::primitives::{approx_text_width, ink_baseline, text};
-use rr_core::{Color, RectI};
+use pl_ui::primitives::{approx_text_width, ink_baseline, outlined_panel, text};
+use rr_core::RectI;
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
 
 use crate::content_rect;
 
-/// Height of the three compact toolbar rows above the canvas viewport.
-const TOOLBAR_HEIGHT: i32 = 92;
-const ROW_HEIGHT: i32 = 28;
-const ROW_GAP: i32 = 3;
+const TOP_TOOLBAR_HEIGHT: i32 = 44;
+const TOP_BUTTON_WIDTH: i32 = 46;
+const BOTTOM_BAR_HEIGHT: i32 = 30;
 
-/// Drawable viewport of the infinite canvas in logical pixels.
+/// Drawable viewport of the infinite canvas: the full center content area.
 pub fn canvas_viewport(state: &AppState) -> RectI {
-    let content = content_rect(state);
-    RectI::new(
-        content.x,
-        content.y + TOOLBAR_HEIGHT,
-        content.width,
-        (content.height - TOOLBAR_HEIGHT).max(0),
-    )
+    content_rect(state)
 }
 
-/// Whether a logical-pixel point falls inside the canvas viewport (excluding the toolbar).
+/// Whether a logical-pixel point falls inside the canvas viewport.
 pub fn is_canvas_design_point(state: &AppState, point: (i32, i32)) -> bool {
     canvas_viewport(state).contains(point)
 }
 
-/// Draw the canvas and its toolbar, registering hit regions for the pane and controls.
+/// Draw the canvas and its floating tool bars, registering hit regions for all controls.
 pub fn draw_canvas(frame: &mut Frame, state: &AppState, measurer: &mut dyn TextMeasurer) {
-    let content = content_rect(state);
-    let toolbar = RectI::new(content.x, content.y, content.width, TOOLBAR_HEIGHT);
     let viewport = canvas_viewport(state);
     if viewport.width <= 0 || viewport.height <= 0 {
         return;
     }
     frame.hit_rect(ids::CANVAS_PANE, viewport);
     pl_canvas::draw_scene(frame, &state.canvas, viewport, measurer);
-    draw_toolbar(frame, state, toolbar);
+    draw_top_toolbar(frame, state, viewport);
+    draw_bottom_controls(frame, state, viewport);
 }
 
-fn draw_toolbar(frame: &mut Frame, state: &AppState, toolbar: RectI) {
-    let canvas: &CanvasState = &state.canvas;
-    frame.rect(toolbar, pl_theme::PANEL);
-    frame.smooth_line(
-        toolbar.x as f32,
-        (toolbar.y + toolbar.height - 1) as f32,
-        (toolbar.x + toolbar.width) as f32,
-        (toolbar.y + toolbar.height - 1) as f32,
-        1.0,
-        pl_theme::BORDER,
+fn short_tool_label(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Select => "Sel",
+        Tool::Hand => "Hand",
+        Tool::Rect => "Rect",
+        Tool::Ellipse => "Oval",
+        Tool::Diamond => "Dia",
+        Tool::Arrow => "Arrow",
+        Tool::Line => "Line",
+        Tool::Freedraw => "Pen",
+        Tool::Text => "Text",
+    }
+}
+
+fn centered_label(frame: &mut Frame, rect: RectI, label: &str, size: f32, color: rr_core::Color) {
+    let x = rect.x + ((rect.width as f32 - approx_text_width(label, size)) / 2.0).round() as i32;
+    text(
+        frame,
+        x,
+        ink_baseline(rect.y + rect.height / 2, size),
+        label,
+        size,
+        color,
     );
+}
 
-    let button =
-        |frame: &mut Frame, rect: RectI, id: rr_core::WidgetId, label: &str, active: bool| {
-            let hovered = state.is_hovered(id);
-            frame.round_rect(
-                rect,
-                pl_theme::RADIUS,
-                if active {
-                    pl_theme::ACTIVE
-                } else if hovered {
-                    pl_theme::HOVER
-                } else {
-                    pl_theme::ELEVATED
-                },
-            );
-            text(
-                frame,
-                rect.x
-                    + ((rect.width as f32 - approx_text_width(label, pl_theme::FONT_META)) / 2.0)
-                        .round() as i32,
-                ink_baseline(rect.y + rect.height / 2, pl_theme::FONT_META),
-                label,
-                pl_theme::FONT_META,
-                if active {
-                    pl_theme::ACCENT
-                } else {
-                    pl_theme::TEXT
-                },
-            );
-            frame.hit_rect(id, rect);
-        };
+fn draw_top_toolbar(frame: &mut Frame, state: &AppState, viewport: RectI) {
+    let canvas = &state.canvas;
+    let count = Tool::ALL.len() as i32;
+    let inner_width = count * TOP_BUTTON_WIDTH + 10;
+    if inner_width > viewport.width - 16 {
+        return;
+    }
+    let x = viewport.x + (viewport.width - inner_width) / 2;
+    let y = viewport.y + 10;
+    let toolbar = RectI::new(x, y, inner_width, TOP_TOOLBAR_HEIGHT);
+    outlined_panel(frame, toolbar, 10, pl_theme::ELEVATED, pl_theme::BORDER);
 
-    let swatch = |frame: &mut Frame,
-                  rect: RectI,
-                  id: rr_core::WidgetId,
-                  color: Option<u32>,
-                  active: bool| {
+    let mut bx = x + 5;
+    for (index, tool) in Tool::ALL.iter().enumerate() {
+        let id = ids::canvas_tool(index);
+        let active = canvas.tool == *tool;
         let hovered = state.is_hovered(id);
+        let rect = RectI::new(bx, y + 5, TOP_BUTTON_WIDTH - 2, TOP_TOOLBAR_HEIGHT - 10);
         frame.round_rect(
             rect,
-            4,
-            if active || hovered {
+            pl_theme::RADIUS,
+            if active {
                 pl_theme::ACTIVE
+            } else if hovered {
+                pl_theme::HOVER
             } else {
                 pl_theme::ELEVATED
             },
         );
-        let inner = RectI::new(rect.x + 3, rect.y + 3, rect.width - 6, rect.height - 6);
-        match color {
-            Some(rgba) => frame.round_rect(inner, 2, Color::from_rgba_u32(rgba)),
-            None => {
-                frame.round_rect(inner, 2, pl_theme::PANEL);
-                frame.smooth_line(
-                    inner.x as f32,
-                    inner.bottom() as f32,
-                    inner.right() as f32,
-                    inner.y as f32,
-                    1.0,
-                    pl_theme::TEXT_MUTED,
-                );
-            }
-        }
-        if active {
-            frame.round_rect(rect, 4, pl_theme::ACCENT.with_alpha(50));
-        }
-        frame.hit_rect(id, rect);
-    };
-
-    let x0 = toolbar.x + 8;
-    let y0 = toolbar.y + 4;
-
-    // Row 0: drawing tools and zoom indicator.
-    let mut x = x0;
-    for (index, tool) in Tool::ALL.iter().enumerate() {
-        button(
-            frame,
-            RectI::new(x, y0, 44, ROW_HEIGHT),
-            ids::canvas_tool(index),
-            tool.label(),
-            canvas.tool == *tool,
-        );
-        x += 46;
-    }
-    let zoom_text = format!("{}%", (canvas.camera.zoom * 100.0).round() as i32);
-    text(
-        frame,
-        x + 8,
-        ink_baseline(y0 + ROW_HEIGHT / 2, pl_theme::FONT_META),
-        &zoom_text,
-        pl_theme::FONT_META,
-        pl_theme::TEXT_SECONDARY,
-    );
-
-    // Row 1: stroke colors, fill colors, widths, and edit actions.
-    let y1 = y0 + ROW_HEIGHT + ROW_GAP;
-    let mut x = x0;
-    for (index, &color) in STROKE_PALETTE.iter().enumerate() {
-        swatch(
-            frame,
-            RectI::new(x, y1, 20, ROW_HEIGHT),
-            ids::canvas_stroke(index),
-            Some(color),
-            canvas.style.stroke == color,
-        );
-        x += 22;
-    }
-    x += 6;
-    for (index, &color) in FILL_PALETTE.iter().enumerate() {
-        swatch(
-            frame,
-            RectI::new(x, y1, 20, ROW_HEIGHT),
-            ids::canvas_fill(index),
-            color,
-            canvas.style.fill == color,
-        );
-        x += 22;
-    }
-    x += 6;
-    for (index, &width) in WIDTH_PALETTE.iter().enumerate() {
-        button(
-            frame,
-            RectI::new(x, y1, 26, ROW_HEIGHT),
-            ids::canvas_width(index),
-            &format!("{}", index + 1),
-            (canvas.style.stroke_width - width).abs() < 0.01,
-        );
-        x += 28;
-    }
-    x += 8;
-    let edit_actions: [(rr_core::WidgetId, &str, bool); 4] = [
-        (ids::CANVAS_UNDO, "Undo", canvas.can_undo()),
-        (ids::CANVAS_REDO, "Redo", canvas.can_redo()),
-        (ids::CANVAS_DELETE, "Del", !canvas.selection.is_empty()),
-        (ids::CANVAS_DUPLICATE, "Dup", !canvas.selection.is_empty()),
-    ];
-    for (id, label, enabled) in edit_actions {
-        let rect = RectI::new(x, y1, 40, ROW_HEIGHT);
-        if enabled {
-            button(frame, rect, id, label, false);
+        let color = if active {
+            pl_theme::ACCENT
         } else {
-            frame.round_rect(rect, pl_theme::RADIUS, pl_theme::ELEVATED);
-            text(
-                frame,
-                rect.x + 6,
-                ink_baseline(y1 + ROW_HEIGHT / 2, pl_theme::FONT_META),
-                label,
-                pl_theme::FONT_META,
-                pl_theme::TEXT_FAINT,
-            );
-        }
-        x += 42;
-    }
-
-    // Row 2: view and file actions.
-    let y2 = y1 + ROW_HEIGHT + ROW_GAP;
-    let mut x = x0;
-    let actions: [(rr_core::WidgetId, &str, bool); 7] = [
-        (ids::CANVAS_ZOOM_OUT, "-", false),
-        (ids::CANVAS_ZOOM_IN, "+", false),
-        (ids::CANVAS_FIT, "Fit", false),
-        (ids::CANVAS_GRID, "Grid", canvas.show_grid),
-        (ids::CANVAS_SAVE_JSON, "Save JSON", false),
-        (ids::CANVAS_LOAD_JSON, "Load JSON", false),
-        (ids::CANVAS_EMBED, "Embed in MD", false),
-    ];
-    for (id, label, active) in actions {
-        let width = 32 + (label.len() as i32) * 6;
-        button(
+            pl_theme::TEXT
+        };
+        centered_label(
             frame,
-            RectI::new(x, y2, width, ROW_HEIGHT),
-            id,
-            label,
-            active,
+            RectI::new(rect.x, rect.y + 1, rect.width, 16),
+            short_tool_label(*tool),
+            pl_theme::FONT_HINT - 2.0,
+            color,
         );
-        x += width + 4;
+        centered_label(
+            frame,
+            RectI::new(rect.x, rect.y + 15, rect.width, 12),
+            tool.shortcut(),
+            pl_theme::FONT_META - 2.0,
+            pl_theme::TEXT_MUTED,
+        );
+        frame.hit_rect(id, rect);
+        bx += TOP_BUTTON_WIDTH;
+    }
+}
+
+fn draw_bottom_controls(frame: &mut Frame, state: &AppState, viewport: RectI) {
+    let canvas = &state.canvas;
+    let y = viewport.bottom() - BOTTOM_BAR_HEIGHT - 10;
+    if y < viewport.y + TOP_TOOLBAR_HEIGHT + 10 {
+        return;
+    }
+    let items: Vec<(Option<rr_core::WidgetId>, String, bool)> = vec![
+        (Some(ids::CANVAS_UNDO), "Undo".into(), canvas.can_undo()),
+        (Some(ids::CANVAS_REDO), "Redo".into(), canvas.can_redo()),
+        (Some(ids::CANVAS_ZOOM_OUT), "-".into(), false),
+        (
+            None,
+            format!("{}%", (canvas.camera.zoom * 100.0).round() as i32),
+            false,
+        ),
+        (Some(ids::CANVAS_ZOOM_IN), "+".into(), false),
+        (Some(ids::CANVAS_FIT), "Fit".into(), false),
+        (Some(ids::CANVAS_GRID), "Grid".into(), canvas.show_grid),
+        (Some(ids::CANVAS_SAVE_JSON), "Save".into(), false),
+        (Some(ids::CANVAS_LOAD_JSON), "Load".into(), false),
+        (Some(ids::CANVAS_EMBED), "Embed".into(), false),
+        (
+            Some(ids::canvas_stroke(0)),
+            "Stroke".into(),
+            canvas.style.stroke == STROKE_PALETTE[0],
+        ),
+        (
+            Some(ids::canvas_fill(0)),
+            "Fill".into(),
+            canvas.style.fill == FILL_PALETTE[0],
+        ),
+        (
+            Some(ids::canvas_width(1)),
+            format!("W{}", canvas.style.stroke_width.round() as i32),
+            (canvas.style.stroke_width - WIDTH_PALETTE[1]).abs() < 0.01,
+        ),
+    ];
+
+    let widths: Vec<i32> = items
+        .iter()
+        .map(|(_, label, _)| {
+            (approx_text_width(label, pl_theme::FONT_META).ceil() as i32 + 12).max(26)
+        })
+        .collect();
+    let total: i32 = widths.iter().sum::<i32>() + (items.len() as i32 - 1) * 3 + 10;
+    let x0 = viewport.x + 10;
+    let bar = RectI::new(x0, y, total.min(viewport.width - 20), BOTTOM_BAR_HEIGHT);
+    outlined_panel(frame, bar, 8, pl_theme::ELEVATED, pl_theme::BORDER);
+
+    let mut bx = x0 + 5;
+    for ((id, label, active), width) in items.iter().zip(widths.iter()) {
+        if bx + width > bar.right() - 4 {
+            break;
+        }
+        let rect = RectI::new(bx, y + 3, *width, BOTTOM_BAR_HEIGHT - 6);
+        let hovered = id.is_some_and(|hit| state.is_hovered(hit));
+        frame.round_rect(
+            rect,
+            pl_theme::RADIUS,
+            if *active {
+                pl_theme::ACTIVE
+            } else if hovered {
+                pl_theme::HOVER
+            } else {
+                pl_theme::ELEVATED
+            },
+        );
+        centered_label(
+            frame,
+            rect,
+            label,
+            pl_theme::FONT_META,
+            if *active {
+                pl_theme::ACCENT
+            } else {
+                pl_theme::TEXT
+            },
+        );
+        if let Some(hit) = id {
+            frame.hit_rect(*hit, rect);
+        }
+        bx += width + 3;
     }
 }

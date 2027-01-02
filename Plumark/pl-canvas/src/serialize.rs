@@ -4,7 +4,7 @@
 
 use serde_json::{json, Value};
 
-use crate::model::{CanvasElement, CanvasScene, ElementKind, ElementStyle, Point};
+use crate::model::{CanvasElement, CanvasScene, ElementKind, ElementStyle, Point, StrokeStyle};
 
 /// Fenced code block language tag used for embedded canvas scenes.
 pub const FENCE_LANG: &str = "canvas";
@@ -108,6 +108,17 @@ fn element_to_value(element: &CanvasElement) -> Value {
         }
     }
     obj.insert("stroke_width".to_owned(), json!(element.style.stroke_width));
+    obj.insert(
+        "stroke_style".to_owned(),
+        json!(match element.style.stroke_style {
+            StrokeStyle::Solid => "solid",
+            StrokeStyle::Dashed => "dashed",
+            StrokeStyle::Dotted => "dotted",
+        }),
+    );
+    obj.insert("roughness".to_owned(), json!(element.style.roughness));
+    obj.insert("roundness".to_owned(), json!(element.style.roundness));
+    obj.insert("opacity".to_owned(), json!(element.style.opacity));
     match &element.kind {
         ElementKind::Rect { x, y, w, h }
         | ElementKind::Ellipse { x, y, w, h }
@@ -159,6 +170,24 @@ fn element_from_value(value: &Value) -> Result<CanvasElement, String> {
             Some(other) => Some(color(Some(other), "fill")?),
         },
         stroke_width: number(value.get("stroke_width"), "stroke_width")? as f32,
+        stroke_style: match value.get("stroke_style").and_then(Value::as_str) {
+            Some("dashed") => StrokeStyle::Dashed,
+            Some("dotted") => StrokeStyle::Dotted,
+            _ => StrokeStyle::Solid,
+        },
+        roughness: value
+            .get("roughness")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        roundness: value
+            .get("roundness")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        opacity: value
+            .get("opacity")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .min(100) as u8,
     };
     let kind = match kind_name {
         "rect" | "ellipse" | "diamond" => {
@@ -211,6 +240,10 @@ mod tests {
             stroke: 0xff1971c2,
             fill: Some(0xffffec99),
             stroke_width: 2.5,
+            stroke_style: StrokeStyle::Dashed,
+            roughness: false,
+            roundness: false,
+            opacity: 75,
         };
         scene.push(CanvasElement::new(
             1,

@@ -92,6 +92,8 @@ pub const RELATED_SECTION_HEADER_HEIGHT: i32 = 24;
 pub const RELATED_DETAIL_ROW_HEIGHT: i32 = 20;
 /// Outline/task row height in a Related card, slightly taller than a link row to add vertical padding around content.
 pub const RELATED_OUTLINE_ROW_HEIGHT: i32 = 24;
+/// Height of the Canvas properties card shown at the top of the Related page in Canvas mode.
+pub const CANVAS_PROPERTIES_CARD_HEIGHT: i32 = 404;
 
 /// Available chat body width = panel width - this value; shared by drawing and scroll estimation.
 pub const CHAT_TEXT_WIDTH_INSET: i32 = 76;
@@ -3551,6 +3553,10 @@ impl AppState {
         self.close_slash_menu();
         self.active_editor.editor_preedit.clear();
         self.active_editor.wysiwyg_preedit.clear();
+        if mode == ViewMode::Canvas {
+            // Canvas properties live in the Related panel, mirroring Excalidraw's property sidebar.
+            self.side_panel_page = SidePanelPage::Related;
+        }
     }
 
     /// Switch which pane receives input in Split mode.
@@ -4612,20 +4618,25 @@ impl AppState {
     /// Estimated maximum scroll offset of the Related page; list height matches `pl_ui::chat`'s content area.
     pub fn max_related_scroll(&self) -> i32 {
         let info = self.current_doc_info();
-        let content_height =
-            related_group_card_height(info.backlinks.len(), self.related_backlinks_expanded)
-                + related_group_card_height(info.outlinks.len(), self.related_outlinks_expanded)
-                + related_group_card_height_with_row(
-                    info.outline.len(),
-                    self.related_outline_expanded,
-                    RELATED_OUTLINE_ROW_HEIGHT,
-                )
-                + related_group_card_height_with_row(
-                    info.tasks.len(),
-                    self.related_tasks_expanded,
-                    RELATED_OUTLINE_ROW_HEIGHT,
-                )
-                + 24;
+        let canvas_card = if self.mode == ViewMode::Canvas {
+            CANVAS_PROPERTIES_CARD_HEIGHT + 8
+        } else {
+            0
+        };
+        let content_height = canvas_card
+            + related_group_card_height(info.backlinks.len(), self.related_backlinks_expanded)
+            + related_group_card_height(info.outlinks.len(), self.related_outlinks_expanded)
+            + related_group_card_height_with_row(
+                info.outline.len(),
+                self.related_outline_expanded,
+                RELATED_OUTLINE_ROW_HEIGHT,
+            )
+            + related_group_card_height_with_row(
+                info.tasks.len(),
+                self.related_tasks_expanded,
+                RELATED_OUTLINE_ROW_HEIGHT,
+            )
+            + 24;
         (content_height + 12 - 420).max(0)
     }
 
