@@ -10,7 +10,7 @@ use crate::geometry::{
 };
 use crate::model::{
     CanvasCamera, CanvasDrag, CanvasElement, CanvasPreview, CanvasScene, ElementKind, FillStyle,
-    Point,
+    Point, SnapAxis,
 };
 use crate::state::{build_element_kind, CanvasLinkEditor, CanvasState};
 
@@ -379,6 +379,7 @@ fn draw_overlays(
             }
         }
     }
+    draw_snap_guides(frame, canvas);
     match &canvas.drag {
         CanvasDrag::Marquee { start, current, .. } => {
             let rect = canvas.camera.world_rect_to_screen((*start, *current));
@@ -425,6 +426,121 @@ fn draw_overlays(
     if let Some(editor) = &canvas.link_editor {
         draw_link_editor(frame, editor, viewport, measurer);
     }
+}
+
+/// Draw Excalidraw-style alignment guides and snap-point crosses for the active drag.
+fn draw_snap_guides(frame: &mut Frame, canvas: &CanvasState) {
+    if canvas.snap_guides.is_empty() {
+        return;
+    }
+    let moving = match &canvas.drag {
+        CanvasDrag::Move { .. } => canvas.selection_bounds(),
+        CanvasDrag::Resize { element_id, .. } => canvas
+            .scene
+            .get(*element_id)
+            .map(|element| kind_aabb(&element.kind)),
+        _ => None,
+    };
+    let color = crate::theme::SNAP_GUIDE;
+    for guide in &canvas.snap_guides {
+        let mut min = match guide.axis {
+            SnapAxis::Vertical => guide.reference.0[1],
+            SnapAxis::Horizontal => guide.reference.0[0],
+        };
+        let mut max = match guide.axis {
+            SnapAxis::Vertical => guide.reference.1[1],
+            SnapAxis::Horizontal => guide.reference.1[0],
+        };
+        if let Some((lower, upper)) = moving {
+            let (move_min, move_max) = match guide.axis {
+                SnapAxis::Vertical => (lower[1], upper[1]),
+                SnapAxis::Horizontal => (lower[0], upper[0]),
+            };
+            min = min.min(move_min);
+            max = max.max(move_max);
+        }
+        match guide.axis {
+            SnapAxis::Vertical => {
+                let start = canvas.camera.world_to_screen([guide.position, min]);
+                let end = canvas.camera.world_to_screen([guide.position, max]);
+                frame.smooth_line(
+                    start[0] as f32,
+                    start[1] as f32,
+                    end[0] as f32,
+                    end[1] as f32,
+                    1.0,
+                    color,
+                );
+                for y in snap_anchor_coords(moving, guide.reference, SnapAxis::Vertical) {
+                    let point = canvas.camera.world_to_screen([guide.position, y]);
+                    draw_snap_cross(frame, point[0], point[1], color);
+                }
+            }
+            SnapAxis::Horizontal => {
+                let start = canvas.camera.world_to_screen([min, guide.position]);
+                let end = canvas.camera.world_to_screen([max, guide.position]);
+                frame.smooth_line(
+                    start[0] as f32,
+                    start[1] as f32,
+                    end[0] as f32,
+                    end[1] as f32,
+                    1.0,
+                    color,
+                );
+                for x in snap_anchor_coords(moving, guide.reference, SnapAxis::Horizontal) {
+                    let point = canvas.camera.world_to_screen([x, guide.position]);
+                    draw_snap_cross(frame, point[0], point[1], color);
+                }
+            }
+        }
+    }
+}
+
+/// World coordinates along the perpendicular axis where both elements have edges and centers.
+fn snap_anchor_coords(
+    moving: Option<(Point, Point)>,
+    reference: (Point, Point),
+    axis: SnapAxis,
+) -> Vec<f64> {
+    let mut values = Vec::new();
+    let mut push = |value: f64| {
+        if !values
+            .iter()
+            .any(|existing: &f64| (existing - value).abs() < 0.01)
+        {
+            values.push(value);
+        }
+    };
+    for (lower, upper) in moving.into_iter().chain(std::iter::once(reference)) {
+        let (min, max) = match axis {
+            SnapAxis::Vertical => (lower[1], upper[1]),
+            SnapAxis::Horizontal => (lower[0], upper[0]),
+        };
+        push(min);
+        push((min + max) * 0.5);
+        push(max);
+    }
+    values
+}
+
+fn draw_snap_cross(frame: &mut Frame, x: f64, y: f64, color: Color) {
+    let size = 3.0_f64;
+    frame.smooth_line(
+        (x - size) as f32,
+        (y - size) as f32,
+        (x + size) as f32,
+        (y + size) as f32,
+        1.0,
+        color,
+    );
+    frame.smooth_line(
+        (x - size) as f32,
+        (y + size) as f32,
+        (x + size) as f32,
+        (y - size) as f32,
+        1.0,
+        color,
+    );
 }
 
 fn draw_link_editor(

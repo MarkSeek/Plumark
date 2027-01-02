@@ -21,6 +21,8 @@ pub const ACCENT: Color = Color::rgb(123, 134, 232);
 pub const CODE_BLOCK_BG: Color = Color::rgb(24, 27, 34);
 /// Translucent frame marquee fill so shapes underneath stay visible while box-selecting.
 pub const MARQUEE_FILL: Color = Color::rgba(123, 134, 232, 56);
+/// Excalidraw-style red alignment guides shown while snapping to other elements.
+pub const SNAP_GUIDE: Color = Color::rgb(224, 90, 90);
 
 /// Excalidraw-style stroke palette for dark backgrounds: light ink and brighter accents.
 pub const STROKE_PALETTE_DARK: [Rgba; 6] = [

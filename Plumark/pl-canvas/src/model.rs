@@ -440,6 +440,25 @@ impl ResizeHandle {
     }
 }
 
+/// Orientation of an alignment guide shown while snapping to other elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapAxis {
+    /// Vertical line at a world x coordinate, indicating horizontal alignment.
+    Vertical,
+    /// Horizontal line at a world y coordinate, indicating vertical alignment.
+    Horizontal,
+}
+
+/// Active snap alignment between the moving selection and a stationary reference element.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnapGuide {
+    pub axis: SnapAxis,
+    /// World coordinate of the guide line (x for vertical, y for horizontal).
+    pub position: f64,
+    /// World-space bounding box of the stationary reference element.
+    pub reference: (Point, Point),
+}
+
 /// Current in-progress interaction.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CanvasDrag {

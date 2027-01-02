@@ -11,7 +11,8 @@ use crate::geometry::{
 };
 use crate::model::{
     CanvasCamera, CanvasDrag, CanvasScene, CanvasStyle, ElementKind, FillStyle, Point,
-    ResizeHandle, StrokeStyle, Tool, FILL_PALETTE, STROKE_PALETTE, WIDTH_PALETTE,
+    ResizeHandle, SnapAxis, SnapGuide, StrokeStyle, Tool, FILL_PALETTE, STROKE_PALETTE,
+    WIDTH_PALETTE,
 };
 use crate::serialize::{from_json, to_fenced_block, to_json};
 use crate::spatial::ElementIndex;
@@ -49,6 +50,8 @@ pub struct CanvasState {
     pub show_grid: bool,
     /// Whether dragging and resizing snap to other elements' edges and centers.
     pub snap_to_objects: bool,
+    /// Alignment guides produced by the current snap during a move or resize drag.
+    pub snap_guides: Vec<SnapGuide>,
     pub json_path: Option<PathBuf>,
     pub space_held: bool,
     /// True while dragging the opacity slider in the Related properties card.
@@ -76,6 +79,7 @@ impl Clone for CanvasState {
             preedit: self.preedit.clone(),
             show_grid: self.show_grid,
             snap_to_objects: self.snap_to_objects,
+            snap_guides: self.snap_guides.clone(),
             json_path: self.json_path.clone(),
             space_held: self.space_held,
             opacity_drag: self.opacity_drag,
@@ -110,6 +114,7 @@ impl CanvasState {
             preedit: String::new(),
             show_grid: true,
             snap_to_objects: true,
+            snap_guides: Vec::new(),
             json_path: None,
             space_held: false,
             opacity_drag: false,
@@ -183,6 +188,7 @@ impl CanvasState {
         }
         self.finish_text_edit();
         self.drag = CanvasDrag::None;
+        self.snap_guides.clear();
         self.tool = tool;
         if tool != Tool::Select {
             self.selection.clear();
@@ -370,6 +376,7 @@ impl CanvasState {
         modifiers: KeyModifiers,
     ) -> bool {
         self.last_screen = screen_point;
+        self.snap_guides.clear();
         if self.link_editor.is_some() {
             self.finish_link_edit(true);
         }
@@ -493,8 +500,17 @@ impl CanvasState {
                 let world = self.camera.screen_to_world(screen_point);
                 let mut dx = world[0] - start[0];
                 let mut dy = world[1] - start[1];
+                self.snap_guides.clear();
                 if self.snap_to_objects {
-                    let snap = snap_translation(&self.scene, self.camera.zoom, originals, dx, dy);
+                    let zoom = self.camera.zoom;
+                    let snap = snap_translation(
+                        &self.scene,
+                        zoom,
+                        originals,
+                        dx,
+                        dy,
+                        &mut self.snap_guides,
+                    );
                     dx += snap[0];
                     dy += snap[1];
                 }
@@ -513,8 +529,10 @@ impl CanvasState {
                 ..
             } => {
                 let world = self.camera.screen_to_world(screen_point);
+                self.snap_guides.clear();
                 let world = if self.snap_to_objects {
-                    snap_point(&self.scene, self.camera.zoom, *element_id, world)
+                    let zoom = self.camera.zoom;
+                    snap_point(&self.scene, zoom, *element_id, world, &mut self.snap_guides)
                 } else {
                     world
                 };
@@ -556,6 +574,7 @@ impl CanvasState {
     /// Finish an interaction and commit any scene mutation.
     pub fn pointer_up(&mut self, _screen_point: Point) -> bool {
         let drag = std::mem::replace(&mut self.drag, CanvasDrag::None);
+        self.snap_guides.clear();
         match drag {
             CanvasDrag::Draw {
                 tool,
@@ -785,6 +804,7 @@ impl CanvasState {
             "Delete" | "Backspace" => self.delete_selection(),
             "Escape" => {
                 self.drag = CanvasDrag::None;
+                self.snap_guides.clear();
                 self.selection.clear();
                 self.set_tool(Tool::Select);
                 true
@@ -961,6 +981,7 @@ impl CanvasState {
         self.scene = scene;
         self.selection.clear();
         self.drag = CanvasDrag::None;
+        self.snap_guides.clear();
         self.commit();
         self.fit_to_content(RectI::new(0, 0, 800, 600));
         Ok(())
@@ -1128,13 +1149,23 @@ impl CanvasState {
     }
 }
 
-/// Adjust a drag translation so the moving selection's edges or centers align with other elements.
+/// Closest snap alignment found for one axis: delta to apply, world coordinate of the guide, and the reference bounds.
+#[derive(Debug, Clone, Copy)]
+struct SnapCandidate {
+    delta: f64,
+    position: f64,
+    reference: (Point, Point),
+}
+
+/// Adjust a drag translation so the moving selection's edges or centers align with other elements,
+/// recording the active alignment guides in `guides`.
 fn snap_translation(
     scene: &CanvasScene,
     zoom: f64,
     originals: &[(u64, ElementKind)],
     dx: f64,
     dy: f64,
+    guides: &mut Vec<SnapGuide>,
 ) -> Point {
     let threshold = 6.0 / zoom.max(0.1);
     let mut moving: Option<(Point, Point)> = None;
@@ -1155,8 +1186,8 @@ fn snap_translation(
     };
     let sources_x = [lower[0], (lower[0] + upper[0]) * 0.5, upper[0]];
     let sources_y = [lower[1], (lower[1] + upper[1]) * 0.5, upper[1]];
-    let mut best_x: Option<f64> = None;
-    let mut best_y: Option<f64> = None;
+    let mut best_x: Option<SnapCandidate> = None;
+    let mut best_y: Option<SnapCandidate> = None;
     for element in &scene.elements {
         if originals.iter().any(|(id, _)| *id == element.id) {
             continue;
@@ -1169,8 +1200,14 @@ fn snap_translation(
                 other_upper[0],
             ] {
                 let delta = target - source;
-                if delta.abs() <= threshold && best_x.is_none_or(|best| delta.abs() < best.abs()) {
-                    best_x = Some(delta);
+                if delta.abs() <= threshold
+                    && best_x.is_none_or(|best| delta.abs() < best.delta.abs())
+                {
+                    best_x = Some(SnapCandidate {
+                        delta,
+                        position: target,
+                        reference: (other_lower, other_upper),
+                    });
                 }
             }
         }
@@ -1181,21 +1218,53 @@ fn snap_translation(
                 other_upper[1],
             ] {
                 let delta = target - source;
-                if delta.abs() <= threshold && best_y.is_none_or(|best| delta.abs() < best.abs()) {
-                    best_y = Some(delta);
+                if delta.abs() <= threshold
+                    && best_y.is_none_or(|best| delta.abs() < best.delta.abs())
+                {
+                    best_y = Some(SnapCandidate {
+                        delta,
+                        position: target,
+                        reference: (other_lower, other_upper),
+                    });
                 }
             }
         }
     }
-    [best_x.unwrap_or(0.0), best_y.unwrap_or(0.0)]
+    if let Some(best) = best_x {
+        guides.push(SnapGuide {
+            axis: SnapAxis::Vertical,
+            position: best.position,
+            reference: best.reference,
+        });
+    }
+    if let Some(best) = best_y {
+        guides.push(SnapGuide {
+            axis: SnapAxis::Horizontal,
+            position: best.position,
+            reference: best.reference,
+        });
+    }
+    [
+        best_x.map_or(0.0, |best| best.delta),
+        best_y.map_or(0.0, |best| best.delta),
+    ]
 }
 
-/// Snap a resize handle world point to other elements' edges or centers.
-fn snap_point(scene: &CanvasScene, zoom: f64, element_id: u64, point: Point) -> Point {
+/// Snap a resize handle world point to other elements' edges or centers,
+/// recording the active alignment guides in `guides`.
+fn snap_point(
+    scene: &CanvasScene,
+    zoom: f64,
+    element_id: u64,
+    point: Point,
+    guides: &mut Vec<SnapGuide>,
+) -> Point {
     let threshold = 6.0 / zoom.max(0.1);
     let mut result = point;
     let mut best_x = threshold + 1.0;
     let mut best_y = threshold + 1.0;
+    let mut match_x: Option<(f64, (Point, Point))> = None;
+    let mut match_y: Option<(f64, (Point, Point))> = None;
     for element in &scene.elements {
         if element.id == element_id {
             continue;
@@ -1206,6 +1275,7 @@ fn snap_point(scene: &CanvasScene, zoom: f64, element_id: u64, point: Point) -> 
             if delta.abs() <= threshold && delta.abs() < best_x {
                 best_x = delta.abs();
                 result[0] = target;
+                match_x = Some((target, (lower, upper)));
             }
         }
         for target in [lower[1], (lower[1] + upper[1]) * 0.5, upper[1]] {
@@ -1213,8 +1283,23 @@ fn snap_point(scene: &CanvasScene, zoom: f64, element_id: u64, point: Point) -> 
             if delta.abs() <= threshold && delta.abs() < best_y {
                 best_y = delta.abs();
                 result[1] = target;
+                match_y = Some((target, (lower, upper)));
             }
         }
+    }
+    if let Some((position, reference)) = match_x {
+        guides.push(SnapGuide {
+            axis: SnapAxis::Vertical,
+            position,
+            reference,
+        });
+    }
+    if let Some((position, reference)) = match_y {
+        guides.push(SnapGuide {
+            axis: SnapAxis::Horizontal,
+            position,
+            reference,
+        });
     }
     result
 }
@@ -1554,7 +1639,15 @@ mod tests {
                 h: 40.0
             }
         );
+        assert_eq!(canvas.snap_guides.len(), 2);
+        assert!(canvas.snap_guides.iter().any(|guide| {
+            guide.axis == SnapAxis::Vertical && (guide.position - 100.0).abs() < 1e-6
+        }));
+        assert!(canvas.snap_guides.iter().any(|guide| {
+            guide.axis == SnapAxis::Horizontal && (guide.position - 30.0).abs() < 1e-6
+        }));
         canvas.pointer_up([122.0, 31.5]);
+        assert!(canvas.snap_guides.is_empty());
 
         canvas.toggle_snap();
         canvas.scene.get_mut(1).unwrap().kind = ElementKind::Rect {
@@ -1576,7 +1669,76 @@ mod tests {
                 h: 40.0
             }
         );
+        assert!(canvas.snap_guides.is_empty());
         canvas.pointer_up([42.0, 12.0]);
+    }
+
+    #[test]
+    fn resize_snapping_records_guides_and_draws_them() {
+        struct FixedMeasurer;
+        impl rr_text::TextMeasurer for FixedMeasurer {
+            fn measure(
+                &mut self,
+                text: &str,
+                font_size: f32,
+                _font_id: Option<rr_core::FontId>,
+            ) -> f32 {
+                text.chars().count() as f32 * font_size * 0.6
+            }
+        }
+
+        let mut canvas = CanvasState::new();
+        for (id, x, y, w, h) in [(1, 0.0, 0.0, 40.0, 40.0), (2, 100.0, 0.0, 80.0, 40.0)] {
+            canvas.scene.push(crate::model::CanvasElement::new(
+                id,
+                ElementKind::Rect { x, y, w, h },
+                crate::model::ElementStyle::default(),
+            ));
+        }
+        canvas.selection = vec![1];
+        canvas.revision += 1;
+        canvas.set_tool(Tool::Select);
+        assert!(canvas.pointer_down([40.0, 40.0], PointerButton::Left, mods()));
+        assert!(canvas.pointer_move([97.0, 40.0]));
+
+        let element = canvas.scene.get(1).unwrap();
+        assert_eq!(
+            element.kind,
+            ElementKind::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 40.0
+            }
+        );
+        assert!(canvas.snap_guides.iter().any(|guide| {
+            guide.axis == SnapAxis::Vertical && (guide.position - 100.0).abs() < 1e-6
+        }));
+
+        let mut frame = rr_frame::Frame::new();
+        let mut measurer = FixedMeasurer;
+        crate::draw::draw_scene(
+            &mut frame,
+            &canvas,
+            RectI::new(0, 0, 800, 600),
+            &mut measurer,
+            false,
+        );
+        let guide_lines = frame
+            .commands
+            .iter()
+            .filter(|command| {
+                matches!(
+                    command,
+                    rr_frame::DrawCommand::SmoothLine { color, .. }
+                        if *color == crate::theme::SNAP_GUIDE
+                )
+            })
+            .count();
+        assert!(guide_lines >= 2, "expected guide line and snap crosses");
+
+        assert!(canvas.pointer_up([97.0, 40.0]));
+        assert!(canvas.snap_guides.is_empty());
     }
 
     #[test]
