@@ -4939,8 +4939,6 @@ impl PlumarkApp {
             if let Some(style) = pl_canvas::StrokeStyle::ALL.get(index).copied() {
                 self.state.canvas.set_stroke_style(style);
             }
-        } else if let Some(index) = ids::canvas_prop_rough_index(id) {
-            self.state.canvas.set_roughness(index == 0);
         } else if let Some(index) = ids::canvas_prop_corner_index(id) {
             self.state.canvas.set_roundness(index == 1);
         } else {
@@ -11348,7 +11346,6 @@ mod tests {
             ids::canvas_prop_fill(2),
             ids::canvas_prop_width(2),
             ids::canvas_prop_dash(1),
-            ids::canvas_prop_rough(1),
             ids::canvas_prop_corner(1),
         ] {
             assert!(app.handle_canvas_property_click(hit));
@@ -11357,7 +11354,6 @@ mod tests {
         assert_eq!(style.stroke, pl_canvas::STROKE_PALETTE[1]);
         assert_eq!(style.fill, pl_canvas::FILL_PALETTE[2]);
         assert_eq!(style.stroke_style, pl_canvas::StrokeStyle::Dashed);
-        assert!(!style.roughness);
         assert!(style.roundness);
         assert_eq!(style.stroke_width, pl_canvas::WIDTH_PALETTE[2]);
 

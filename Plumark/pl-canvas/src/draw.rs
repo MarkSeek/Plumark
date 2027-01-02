@@ -5,8 +5,8 @@ use rr_frame::Frame;
 use rr_text::TextMeasurer;
 
 use crate::geometry::{
-    arrow_head_points, dash_segments, element_outline, resize_handle_positions,
-    rounded_rect_points, sketch_points,
+    arrow_head_points, dash_segments, element_outline_for_scale, resize_handle_positions,
+    rounded_rect_points_for_scale,
 };
 use crate::model::{
     CanvasCamera, CanvasDrag, CanvasElement, CanvasPreview, CanvasScene, ElementKind, Point,
@@ -231,16 +231,13 @@ fn draw_element(
             }
         }
         kind => {
-            let mut outline = match kind {
+            let outline = match kind {
                 ElementKind::Rect { x, y, w, h } if element.style.roundness => {
                     let radius = (w.abs().min(h.abs()) * 0.15).clamp(4.0, 28.0);
-                    rounded_rect_points(*x, *y, *w, *h, radius)
+                    rounded_rect_points_for_scale(*x, *y, *w, *h, radius, camera.zoom)
                 }
-                _ => element_outline(kind),
+                _ => element_outline_for_scale(kind, camera.zoom),
             };
-            if element.style.roughness && !matches!(kind, ElementKind::Freedraw { .. }) {
-                outline = sketch_points(&outline, element.id, 0.55);
-            }
             let screen = transform(&outline, camera);
             if let Some(fill) = element.style.fill_color(dark) {
                 if matches!(
@@ -327,7 +324,7 @@ fn draw_overlays(
     match &canvas.drag {
         CanvasDrag::Marquee { start, current, .. } => {
             let rect = canvas.camera.world_rect_to_screen((*start, *current));
-            frame.rect(rect, crate::theme::SELECTION_DIM);
+            frame.rect(rect, crate::theme::MARQUEE_FILL);
             let dash: Vec<Point> = vec![
                 [rect.x as f64, rect.y as f64],
                 [(rect.x + rect.width) as f64, rect.y as f64],

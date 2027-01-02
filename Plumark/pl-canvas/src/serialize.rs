@@ -116,7 +116,6 @@ fn element_to_value(element: &CanvasElement) -> Value {
             StrokeStyle::Dotted => "dotted",
         }),
     );
-    obj.insert("roughness".to_owned(), json!(element.style.roughness));
     obj.insert("roundness".to_owned(), json!(element.style.roundness));
     obj.insert("opacity".to_owned(), json!(element.style.opacity));
     match &element.kind {
@@ -175,10 +174,6 @@ fn element_from_value(value: &Value) -> Result<CanvasElement, String> {
             Some("dotted") => StrokeStyle::Dotted,
             _ => StrokeStyle::Solid,
         },
-        roughness: value
-            .get("roughness")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
         roundness: value
             .get("roundness")
             .and_then(Value::as_bool)
@@ -241,7 +236,6 @@ mod tests {
             fill: Some(0xffffec99),
             stroke_width: 2.5,
             stroke_style: StrokeStyle::Dashed,
-            roughness: false,
             roundness: false,
             opacity: 75,
         };

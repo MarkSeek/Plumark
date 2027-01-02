@@ -199,11 +199,6 @@ impl CanvasState {
         self.apply_style_to_selection();
     }
 
-    pub fn set_roughness(&mut self, roughness: bool) {
-        self.style.roughness = roughness;
-        self.apply_style_to_selection();
-    }
-
     pub fn set_roundness(&mut self, roundness: bool) {
         self.style.roundness = roundness;
         self.apply_style_to_selection();

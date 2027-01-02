@@ -68,8 +68,6 @@ pub struct ElementStyle {
     pub fill: Option<Rgba>,
     pub stroke_width: f32,
     pub stroke_style: StrokeStyle,
-    /// Hand-drawn sketchy outline when true; crisp geometric outline when false.
-    pub roughness: bool,
     /// Rounded corners on rectangles when true.
     pub roundness: bool,
     /// Opacity percentage (0..=100).
@@ -83,7 +81,6 @@ impl Default for ElementStyle {
             fill: None,
             stroke_width: WIDTH_PALETTE[1],
             stroke_style: StrokeStyle::Solid,
-            roughness: true,
             roundness: true,
             opacity: 100,
         }
@@ -449,7 +446,6 @@ pub struct CanvasStyle {
     pub fill: Option<Rgba>,
     pub stroke_width: f32,
     pub stroke_style: StrokeStyle,
-    pub roughness: bool,
     pub roundness: bool,
     pub opacity: u8,
     pub font_size: f32,
@@ -463,7 +459,6 @@ impl Default for CanvasStyle {
             fill: base.fill,
             stroke_width: base.stroke_width,
             stroke_style: base.stroke_style,
-            roughness: base.roughness,
             roundness: base.roundness,
             opacity: base.opacity,
             font_size: 20.0,
@@ -478,7 +473,6 @@ impl CanvasStyle {
             fill: self.fill,
             stroke_width: self.stroke_width,
             stroke_style: self.stroke_style,
-            roughness: self.roughness,
             roundness: self.roundness,
             opacity: self.opacity,
         }

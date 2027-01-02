@@ -96,6 +96,19 @@ pub fn element_outline(kind: &ElementKind) -> Vec<Point> {
 
 /// Closed polygon approximating a rectangle with rounded corners.
 pub fn rounded_rect_points(x: f64, y: f64, w: f64, h: f64, radius: f64) -> Vec<Point> {
+    rounded_rect_points_for_scale(x, y, w, h, radius, 1.0)
+}
+
+/// Closed polygon approximating a rectangle with rounded corners, refining corner arcs
+/// so their chords stay a couple of pixels long at the given screen scale.
+pub fn rounded_rect_points_for_scale(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    scale: f64,
+) -> Vec<Point> {
     let (left, top) = (x.min(x + w), y.min(y + h));
     let (right, bottom) = (x.max(x + w), y.max(y + h));
     let r = radius.clamp(0.0, (right - left).min(bottom - top) * 0.5);
@@ -122,7 +135,9 @@ pub fn rounded_rect_points(x: f64, y: f64, w: f64, h: f64, radius: f64) -> Vec<P
             3.0 * std::f64::consts::FRAC_PI_2,
         ),
     ];
-    let segments = 6;
+    let scale = scale.max(0.01);
+    let arc_length = std::f64::consts::FRAC_PI_2 * r * scale;
+    let segments = ((arc_length / 2.5).ceil() as usize).clamp(6, 96);
     let mut points = Vec::with_capacity((segments + 1) * 4 + 1);
     for (center, start, end) in corners {
         for i in 0..=segments {
@@ -134,6 +149,24 @@ pub fn rounded_rect_points(x: f64, y: f64, w: f64, h: f64, radius: f64) -> Vec<P
         points.push(first);
     }
     points
+}
+
+/// Outline for drawing at a given screen scale: curved shapes get dense enough sampling
+/// for their chords to stay under a few screen pixels, so ellipses look round at any zoom.
+pub fn element_outline_for_scale(kind: &ElementKind, scale: f64) -> Vec<Point> {
+    match kind {
+        ElementKind::Ellipse { x, y, w, h } => {
+            let scale = scale.max(0.01);
+            let rx = w.abs() * 0.5 * scale;
+            let ry = h.abs() * 0.5 * scale;
+            // Ramanujan's ellipse perimeter approximation in screen pixels.
+            let perimeter = std::f64::consts::PI
+                * (3.0 * (rx + ry) - ((3.0 * rx + ry) * (rx + 3.0 * ry)).max(0.0).sqrt());
+            let segments = ((perimeter / 2.5).ceil() as usize).clamp(64, 720);
+            ellipse_points(*x, *y, *w, *h, segments)
+        }
+        _ => element_outline(kind),
+    }
 }
 
 /// Closed polygon points for an ellipse.
@@ -274,6 +307,8 @@ pub fn hit_element(element: &CanvasElement, p: Point, tolerance: f64) -> bool {
 }
 
 /// Split `points` into dash/gap segments when `dash` is `Some((dash_len, gap_len))`.
+/// The dash phase carries across consecutive polyline edges so dashed and dotted
+/// curved outlines stay continuous instead of restarting at every sample point.
 pub fn dash_segments(points: &[Point], dash: Option<(f32, f32)>) -> Vec<(Point, Point)> {
     let Some((dash_len, gap_len)) = dash else {
         return points.windows(2).map(|w| (w[0], w[1])).collect();
@@ -282,6 +317,7 @@ pub fn dash_segments(points: &[Point], dash: Option<(f32, f32)>) -> Vec<(Point, 
     let gap_len = gap_len.max(0.5) as f64;
     let period = dash_len + gap_len;
     let mut result = Vec::new();
+    let mut phase = 0.0_f64;
     for pair in points.windows(2) {
         let a = pair[0];
         let b = pair[1];
@@ -295,16 +331,28 @@ pub fn dash_segments(points: &[Point], dash: Option<(f32, f32)>) -> Vec<(Point, 
         let uy = dy / len;
         let mut dist = 0.0;
         while dist < len {
-            let phase = dist % period;
-            if phase < dash_len {
-                let end = (dist + (dash_len - phase)).min(len);
-                result.push((
-                    [a[0] + ux * dist, a[1] + uy * dist],
-                    [a[0] + ux * end, a[1] + uy * end],
-                ));
-                dist = end;
+            let cycle = phase % period;
+            if cycle < dash_len {
+                let step = (dash_len - cycle).min(len - dist);
+                if step > 1e-9 {
+                    let end = dist + step;
+                    result.push((
+                        [a[0] + ux * dist, a[1] + uy * dist],
+                        [a[0] + ux * end, a[1] + uy * end],
+                    ));
+                    dist = end;
+                    phase += step;
+                } else {
+                    phase += 1e-9;
+                }
             } else {
-                dist += period - phase;
+                let step = (period - cycle).min(len - dist);
+                if step > 1e-9 {
+                    dist += step;
+                    phase += step;
+                } else {
+                    phase += 1e-9;
+                }
             }
         }
     }
@@ -478,35 +526,6 @@ pub fn apply_resize(kind: &ElementKind, handle: ResizeHandle, target: Point) -> 
     }
 }
 
-/// Deterministic small jitter giving strokes a hand-drawn Excalidraw-like feel.
-/// Pure integer hashing keeps `pl-canvas` free of random-number dependencies.
-pub fn sketch_points(points: &[Point], seed: u64, roughness: f64) -> Vec<Point> {
-    if roughness <= 0.0 || points.len() < 2 {
-        return points.to_vec();
-    }
-    let mut out = Vec::with_capacity(points.len());
-    for (i, p) in points.iter().enumerate() {
-        let h1 = hash_u64(
-            seed.wrapping_mul(6364136223846793005)
-                .wrapping_add(i as u64 * 2 + 1),
-        );
-        let h2 = hash_u64(
-            seed.wrapping_mul(6364136223846793005)
-                .wrapping_add(i as u64 * 2 + 2),
-        );
-        let dx = ((h1 as f64 / u64::MAX as f64) * 2.0 - 1.0) * roughness;
-        let dy = ((h2 as f64 / u64::MAX as f64) * 2.0 - 1.0) * roughness;
-        out.push([p[0] + dx, p[1] + dy]);
-    }
-    out
-}
-
-fn hash_u64(mut x: u64) -> u64 {
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-    x ^ (x >> 31)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,6 +573,21 @@ mod tests {
     }
 
     #[test]
+    fn dash_phase_continues_across_polyline_edges() {
+        let segs = dash_segments(&[[0.0, 0.0], [1.0, 0.0], [3.0, 0.0]], Some((2.0, 2.0)));
+        let total: f64 = segs
+            .iter()
+            .map(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1]))
+            .sum();
+        assert!((total - 2.0).abs() < 1e-6, "dash length was {total}");
+        let max_x = segs
+            .iter()
+            .map(|(_, b)| b[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!((max_x - 2.0).abs() < 1e-6, "dash extended to {max_x}");
+    }
+
+    #[test]
     fn resize_and_translate() {
         let kind = ElementKind::Rect {
             x: 0.0,
@@ -569,9 +603,24 @@ mod tests {
     }
 
     #[test]
-    fn sketch_is_deterministic() {
-        let a = sketch_points(&[[0.0, 0.0], [10.0, 10.0]], 42, 1.5);
-        let b = sketch_points(&[[0.0, 0.0], [10.0, 10.0]], 42, 1.5);
-        assert_eq!(a, b);
+    fn ellipse_sampling_refines_for_screen_size() {
+        let kind = ElementKind::Ellipse {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 200.0,
+        };
+        let outline = element_outline_for_scale(&kind, 1.0);
+        assert!(outline.len() >= 200, "outline has {} points", outline.len());
+        let max_chord = outline
+            .windows(2)
+            .map(|pair| (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]))
+            .fold(0.0, f64::max);
+        assert!(max_chord <= 2.6, "chord {max_chord}");
+        for p in &outline {
+            let nx = (p[0] - 100.0) / 100.0;
+            let ny = (p[1] - 100.0) / 100.0;
+            assert!((nx * nx + ny * ny - 1.0).abs() < 1e-6);
+        }
     }
 }

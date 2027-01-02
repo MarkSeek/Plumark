@@ -15,7 +15,7 @@ const CARD_LEFT_PAD: i32 = 12;
 /// Slider track rectangle in screen coordinates, shared by drawing and drag handling.
 pub fn opacity_slider_rect(list_rect: RectI, related_scroll_y: i32) -> RectI {
     let card_y = list_rect.y - related_scroll_y;
-    let slider_y = card_y + CARD_TOP_PAD + ROW_STRIDE * 6 + 18;
+    let slider_y = card_y + CARD_TOP_PAD + ROW_STRIDE * 5 + 18;
     RectI::new(
         list_rect.x + CARD_LEFT_PAD,
         slider_y,
@@ -117,23 +117,6 @@ pub fn draw_canvas_properties_card(
                 state.is_hovered(id),
             );
             x += 56;
-        }
-        row_y += ROW_STRIDE;
-
-        section_label(frame, card, row_y, "STROKE SHARPNESS");
-        let mut x = card.x + CARD_LEFT_PAD;
-        for (index, (label, rough)) in [("Rough", true), ("Sharp", false)].iter().enumerate() {
-            let id = ids::canvas_prop_rough(index);
-            let rect = RectI::new(x, row_y + 18, 76, 24);
-            choice(
-                frame,
-                rect,
-                id,
-                label,
-                style.roughness == *rough,
-                state.is_hovered(id),
-            );
-            x += 80;
         }
         row_y += ROW_STRIDE;
 

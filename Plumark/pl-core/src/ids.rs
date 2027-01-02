@@ -768,8 +768,6 @@ const CANVAS_PROP_WIDTH_BASE: u64 = 6520;
 const CANVAS_PROP_WIDTH_END: u64 = 6523;
 const CANVAS_PROP_DASH_BASE: u64 = 6530;
 const CANVAS_PROP_DASH_END: u64 = 6533;
-const CANVAS_PROP_ROUGH_BASE: u64 = 6540;
-const CANVAS_PROP_ROUGH_END: u64 = 6542;
 const CANVAS_PROP_CORNER_BASE: u64 = 6550;
 const CANVAS_PROP_CORNER_END: u64 = 6552;
 
@@ -796,12 +794,6 @@ pub fn canvas_prop_dash(index: usize) -> WidgetId {
 }
 pub fn canvas_prop_dash_index(id: WidgetId) -> Option<usize> {
     parse_index(id, CANVAS_PROP_DASH_BASE, CANVAS_PROP_DASH_END)
-}
-pub fn canvas_prop_rough(index: usize) -> WidgetId {
-    WidgetId::new(CANVAS_PROP_ROUGH_BASE + index as u64)
-}
-pub fn canvas_prop_rough_index(id: WidgetId) -> Option<usize> {
-    parse_index(id, CANVAS_PROP_ROUGH_BASE, CANVAS_PROP_ROUGH_END)
 }
 pub fn canvas_prop_corner(index: usize) -> WidgetId {
     WidgetId::new(CANVAS_PROP_CORNER_BASE + index as u64)

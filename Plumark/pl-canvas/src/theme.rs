@@ -15,8 +15,9 @@ use crate::model::{Rgba, FILL_PALETTE, STROKE_PALETTE};
 pub const INPUT: Color = Color::rgb(38, 42, 52);
 pub const BORDER: Color = Color::rgb(48, 52, 62);
 pub const ACCENT: Color = Color::rgb(123, 134, 232);
-pub const SELECTION_DIM: Color = Color::rgb(62, 70, 122);
 pub const CODE_BLOCK_BG: Color = Color::rgb(24, 27, 34);
+/// Translucent frame marquee fill so shapes underneath stay visible while box-selecting.
+pub const MARQUEE_FILL: Color = Color::rgba(123, 134, 232, 56);
 
 /// Excalidraw-style stroke palette for dark backgrounds: light ink and brighter accents.
 pub const STROKE_PALETTE_DARK: [Rgba; 6] = [
@@ -83,5 +84,10 @@ mod tests {
         let custom = 0xff123456;
         assert_eq!(resolve_stroke(custom, true), custom);
         assert_eq!(resolve_fill(Some(custom), true), Some(custom));
+    }
+
+    #[test]
+    fn marquee_fill_is_translucent() {
+        assert!(MARQUEE_FILL.a > 0 && MARQUEE_FILL.a < 120);
     }
 }
