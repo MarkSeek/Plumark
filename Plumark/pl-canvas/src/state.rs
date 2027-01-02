@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use rr_core::RectI;
 use rr_input::{KeyModifiers, PointerButton};
 
-use crate::geometry::{aabb_of_points, apply_resize, hit_resize_handle, kind_aabb, translate_kind};
+use crate::geometry::{
+    aabb_of_points, apply_resize, hit_resize_handle, kind_aabb, scene_bounds, translate_kind,
+};
 use crate::model::{
     CanvasCamera, CanvasDrag, CanvasScene, CanvasStyle, ElementKind, FillStyle, Point,
     ResizeHandle, StrokeStyle, Tool, FILL_PALETTE, STROKE_PALETTE, WIDTH_PALETTE,
@@ -45,6 +47,8 @@ pub struct CanvasState {
     pub link_editor: Option<CanvasLinkEditor>,
     pub preedit: String,
     pub show_grid: bool,
+    /// Whether dragging and resizing snap to other elements' edges and centers.
+    pub snap_to_objects: bool,
     pub json_path: Option<PathBuf>,
     pub space_held: bool,
     /// True while dragging the opacity slider in the Related properties card.
@@ -71,6 +75,7 @@ impl Clone for CanvasState {
             link_editor: self.link_editor.clone(),
             preedit: self.preedit.clone(),
             show_grid: self.show_grid,
+            snap_to_objects: self.snap_to_objects,
             json_path: self.json_path.clone(),
             space_held: self.space_held,
             opacity_drag: self.opacity_drag,
@@ -104,6 +109,7 @@ impl CanvasState {
             link_editor: None,
             preedit: String::new(),
             show_grid: true,
+            snap_to_objects: true,
             json_path: None,
             space_held: false,
             opacity_drag: false,
@@ -370,11 +376,7 @@ impl CanvasState {
         if self.text_editor.is_some() {
             self.finish_text_edit();
         }
-        if button == PointerButton::Middle
-            || self.tool == Tool::Hand
-            || self.space_held
-            || button == PointerButton::Right
-        {
+        if button == PointerButton::Middle || self.tool == Tool::Hand || self.space_held {
             self.drag = CanvasDrag::Pan {
                 last_screen: screen_point,
             };
@@ -489,8 +491,13 @@ impl CanvasState {
             }
             CanvasDrag::Move { start, originals } => {
                 let world = self.camera.screen_to_world(screen_point);
-                let dx = world[0] - start[0];
-                let dy = world[1] - start[1];
+                let mut dx = world[0] - start[0];
+                let mut dy = world[1] - start[1];
+                if self.snap_to_objects {
+                    let snap = snap_translation(&self.scene, self.camera.zoom, originals, dx, dy);
+                    dx += snap[0];
+                    dy += snap[1];
+                }
                 for (id, original) in originals.iter() {
                     if let Some(element) = self.scene.get_mut(*id) {
                         element.kind = original.clone();
@@ -506,6 +513,11 @@ impl CanvasState {
                 ..
             } => {
                 let world = self.camera.screen_to_world(screen_point);
+                let world = if self.snap_to_objects {
+                    snap_point(&self.scene, self.camera.zoom, *element_id, world)
+                } else {
+                    world
+                };
                 if let Some(element) = self.scene.get_mut(*element_id) {
                     element.kind = apply_resize(original, *handle, world);
                 }
@@ -589,6 +601,89 @@ impl CanvasState {
         true
     }
 
+    /// Toggle the dot grid overlay and return its new visibility.
+    pub fn toggle_grid(&mut self) -> bool {
+        self.show_grid = !self.show_grid;
+        self.show_grid
+    }
+
+    /// Toggle snapping to other elements and return the new setting.
+    pub fn toggle_snap(&mut self) -> bool {
+        self.snap_to_objects = !self.snap_to_objects;
+        self.snap_to_objects
+    }
+
+    /// Scene copied by clipboard export actions: selected elements, or the whole scene when nothing is selected.
+    pub fn export_scene(&self) -> CanvasScene {
+        if self.selection.is_empty() {
+            return self.scene.clone();
+        }
+        CanvasScene {
+            version: self.scene.version,
+            elements: self
+                .scene
+                .elements
+                .iter()
+                .filter(|element| self.selection.contains(&element.id))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Paste clipboard text at a screen point: a canvas JSON scene is merged with new ids,
+    /// while any other non-empty text becomes a new text element centered on that point.
+    pub fn paste_text(&mut self, text: &str, screen_point: Point) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(scene) = parse_clipboard_scene(trimmed) {
+            if !scene.elements.is_empty() {
+                return self.paste_scene(scene, screen_point);
+            }
+        }
+        let world = self.camera.screen_to_world(screen_point);
+        self.push_undo();
+        let id = self.scene.next_id();
+        let style = self.style.element_style();
+        let (width, height) = text_bounds(trimmed, self.style.font_size);
+        self.scene.push(crate::model::CanvasElement::new(
+            id,
+            ElementKind::Text {
+                x: world[0],
+                y: world[1],
+                width,
+                height,
+                font_size: self.style.font_size,
+                text: trimmed.to_owned(),
+            },
+            style,
+        ));
+        self.selection = vec![id];
+        self.commit();
+        true
+    }
+
+    fn paste_scene(&mut self, mut pasted: CanvasScene, screen_point: Point) -> bool {
+        let world = self.camera.screen_to_world(screen_point);
+        let (lower, upper) = scene_bounds(&pasted).unwrap_or((world, world));
+        let center = [(lower[0] + upper[0]) * 0.5, (lower[1] + upper[1]) * 0.5];
+        let (dx, dy) = (world[0] - center[0], world[1] - center[1]);
+        self.push_undo();
+        let mut next_id = self.scene.next_id();
+        let mut new_ids = Vec::new();
+        for mut element in pasted.elements.drain(..) {
+            translate_kind(&mut element.kind, dx, dy);
+            element.id = next_id;
+            next_id += 1;
+            new_ids.push(element.id);
+            self.scene.push(element);
+        }
+        self.selection = new_ids;
+        self.commit();
+        true
+    }
+
     pub fn zoom_by(&mut self, viewport: RectI, factor: f64) {
         let center = [
             viewport.x as f64 + viewport.width as f64 * 0.5,
@@ -660,6 +755,10 @@ impl CanvasState {
             return self.text_editor_key(key, text);
         }
         let lower = key.to_ascii_lowercase();
+        if modifiers.alt && lower == "s" {
+            self.toggle_snap();
+            return true;
+        }
         if modifiers.control || modifiers.meta {
             match lower.as_str() {
                 "z" => {
@@ -673,6 +772,10 @@ impl CanvasState {
                 "a" => return self.select_all(),
                 "0" => {
                     self.camera.zoom = 1.0;
+                    return true;
+                }
+                "'" | "quote" => {
+                    self.toggle_grid();
                     return true;
                 }
                 _ => return false,
@@ -1025,6 +1128,109 @@ impl CanvasState {
     }
 }
 
+/// Adjust a drag translation so the moving selection's edges or centers align with other elements.
+fn snap_translation(
+    scene: &CanvasScene,
+    zoom: f64,
+    originals: &[(u64, ElementKind)],
+    dx: f64,
+    dy: f64,
+) -> Point {
+    let threshold = 6.0 / zoom.max(0.1);
+    let mut moving: Option<(Point, Point)> = None;
+    for (_, original) in originals {
+        let mut kind = original.clone();
+        translate_kind(&mut kind, dx, dy);
+        let (lower, upper) = kind_aabb(&kind);
+        moving = Some(match moving {
+            None => (lower, upper),
+            Some((old_lower, old_upper)) => (
+                [old_lower[0].min(lower[0]), old_lower[1].min(lower[1])],
+                [old_upper[0].max(upper[0]), old_upper[1].max(upper[1])],
+            ),
+        });
+    }
+    let Some((lower, upper)) = moving else {
+        return [0.0, 0.0];
+    };
+    let sources_x = [lower[0], (lower[0] + upper[0]) * 0.5, upper[0]];
+    let sources_y = [lower[1], (lower[1] + upper[1]) * 0.5, upper[1]];
+    let mut best_x: Option<f64> = None;
+    let mut best_y: Option<f64> = None;
+    for element in &scene.elements {
+        if originals.iter().any(|(id, _)| *id == element.id) {
+            continue;
+        }
+        let (other_lower, other_upper) = kind_aabb(&element.kind);
+        for source in sources_x {
+            for target in [
+                other_lower[0],
+                (other_lower[0] + other_upper[0]) * 0.5,
+                other_upper[0],
+            ] {
+                let delta = target - source;
+                if delta.abs() <= threshold && best_x.is_none_or(|best| delta.abs() < best.abs()) {
+                    best_x = Some(delta);
+                }
+            }
+        }
+        for source in sources_y {
+            for target in [
+                other_lower[1],
+                (other_lower[1] + other_upper[1]) * 0.5,
+                other_upper[1],
+            ] {
+                let delta = target - source;
+                if delta.abs() <= threshold && best_y.is_none_or(|best| delta.abs() < best.abs()) {
+                    best_y = Some(delta);
+                }
+            }
+        }
+    }
+    [best_x.unwrap_or(0.0), best_y.unwrap_or(0.0)]
+}
+
+/// Snap a resize handle world point to other elements' edges or centers.
+fn snap_point(scene: &CanvasScene, zoom: f64, element_id: u64, point: Point) -> Point {
+    let threshold = 6.0 / zoom.max(0.1);
+    let mut result = point;
+    let mut best_x = threshold + 1.0;
+    let mut best_y = threshold + 1.0;
+    for element in &scene.elements {
+        if element.id == element_id {
+            continue;
+        }
+        let (lower, upper) = kind_aabb(&element.kind);
+        for target in [lower[0], (lower[0] + upper[0]) * 0.5, upper[0]] {
+            let delta = target - point[0];
+            if delta.abs() <= threshold && delta.abs() < best_x {
+                best_x = delta.abs();
+                result[0] = target;
+            }
+        }
+        for target in [lower[1], (lower[1] + upper[1]) * 0.5, upper[1]] {
+            let delta = target - point[1];
+            if delta.abs() <= threshold && delta.abs() < best_y {
+                best_y = delta.abs();
+                result[1] = target;
+            }
+        }
+    }
+    result
+}
+
+/// Parse a shared scene from either a fenced `canvas` block or raw scene JSON.
+fn parse_clipboard_scene(text: &str) -> Option<CanvasScene> {
+    if let Some(rest) = text.strip_prefix("```canvas") {
+        let body = rest.strip_suffix("```").unwrap_or(rest).trim();
+        return from_json(body).ok();
+    }
+    if text.starts_with('{') {
+        return from_json(text).ok();
+    }
+    None
+}
+
 fn text_bounds(text: &str, font_size: f32) -> (f64, f64) {
     let lines = text.lines().count().max(1) as f64;
     let longest = text
@@ -1279,5 +1485,119 @@ mod tests {
         let json = canvas.to_json();
         assert!(canvas.load_json(&json).is_ok());
         assert_eq!(canvas.scene.elements.len(), 1);
+    }
+
+    #[test]
+    fn paste_text_and_scene_json_with_new_ids() {
+        let mut canvas = CanvasState::new();
+        assert!(canvas.paste_text("plain <text>", [50.0, 60.0]));
+        assert_eq!(canvas.scene.elements.len(), 1);
+        assert_eq!(canvas.selection.len(), 1);
+        let json = canvas.to_json();
+        assert!(canvas.paste_text(&json, [200.0, 200.0]));
+        assert_eq!(canvas.scene.elements.len(), 2);
+        let ids: Vec<u64> = canvas.scene.elements.iter().map(|e| e.id).collect();
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(canvas.selection, vec![ids[1]]);
+        let fenced = crate::serialize::to_fenced_block(&canvas.scene);
+        assert!(canvas.paste_text(&fenced, [300.0, 300.0]));
+        assert_eq!(canvas.scene.elements.len(), 4);
+        assert!(!canvas.paste_text("  ", [0.0, 0.0]));
+    }
+
+    #[test]
+    fn grid_and_snap_toggles_react_to_shortcuts() {
+        let mut canvas = CanvasState::new();
+        let grid = canvas.show_grid;
+        let control = KeyModifiers {
+            control: true,
+            ..mods()
+        };
+        assert!(canvas.key_down("'", control, None));
+        assert_eq!(canvas.show_grid, !grid);
+        let snap = canvas.snap_to_objects;
+        let alt = KeyModifiers {
+            alt: true,
+            ..mods()
+        };
+        assert!(canvas.key_down("s", alt, None));
+        assert_eq!(canvas.snap_to_objects, !snap);
+        assert_eq!(canvas.toggle_grid(), grid);
+        assert_eq!(canvas.toggle_snap(), snap);
+    }
+
+    #[test]
+    fn dragging_snaps_to_other_elements_and_can_be_disabled() {
+        let mut canvas = CanvasState::new();
+        for (id, x, y) in [(1, 0.0, 0.0), (2, 100.0, 30.0)] {
+            canvas.scene.push(crate::model::CanvasElement::new(
+                id,
+                ElementKind::Rect {
+                    x,
+                    y,
+                    w: 80.0,
+                    h: 40.0,
+                },
+                crate::model::ElementStyle::default(),
+            ));
+        }
+        canvas.selection = vec![1];
+        canvas.revision += 1;
+        canvas.pointer_down([20.0, 0.0], PointerButton::Left, mods());
+        canvas.pointer_move([122.0, 31.5]);
+        assert_eq!(
+            canvas.scene.get(1).unwrap().kind,
+            ElementKind::Rect {
+                x: 100.0,
+                y: 30.0,
+                w: 80.0,
+                h: 40.0
+            }
+        );
+        canvas.pointer_up([122.0, 31.5]);
+
+        canvas.toggle_snap();
+        canvas.scene.get_mut(1).unwrap().kind = ElementKind::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 80.0,
+            h: 40.0,
+        };
+        canvas.revision += 1;
+        canvas.selection = vec![1];
+        canvas.pointer_down([20.0, 0.0], PointerButton::Left, mods());
+        canvas.pointer_move([42.0, 12.0]);
+        assert_eq!(
+            canvas.scene.get(1).unwrap().kind,
+            ElementKind::Rect {
+                x: 22.0,
+                y: 12.0,
+                w: 80.0,
+                h: 40.0
+            }
+        );
+        canvas.pointer_up([42.0, 12.0]);
+    }
+
+    #[test]
+    fn export_scene_prefers_selection() {
+        let mut canvas = CanvasState::new();
+        for id in [1, 2] {
+            canvas.scene.push(crate::model::CanvasElement::new(
+                id,
+                ElementKind::Rect {
+                    x: id as f64 * 10.0,
+                    y: 0.0,
+                    w: 20.0,
+                    h: 20.0,
+                },
+                crate::model::ElementStyle::default(),
+            ));
+        }
+        assert_eq!(canvas.export_scene().elements.len(), 2);
+        canvas.selection = vec![2];
+        let exported = canvas.export_scene();
+        assert_eq!(exported.elements.len(), 1);
+        assert_eq!(exported.elements[0].id, 2);
     }
 }

@@ -88,6 +88,7 @@ impl AppState {
     /// Open the link toolbar at the given mouse position, closing other overlays that could obscure it.
     pub fn open_link_toolbar(&mut self, link: LinkInfo, anchor: (i32, i32)) {
         self.close_context_menu();
+        self.close_canvas_context_menu();
         self.close_tree_menu();
         self.close_tab_menu();
         self.close_tab_context_menu();
@@ -108,6 +109,7 @@ impl AppState {
     pub fn open_link_edit(&mut self, link: LinkInfo, label: String) {
         self.close_link_toolbar();
         self.close_context_menu();
+        self.close_canvas_context_menu();
         self.close_selection_toolbar();
         let destination = link.destination.clone();
         self.link_edit = Some(LinkEditState::new(link, label, destination));

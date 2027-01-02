@@ -185,6 +185,7 @@ impl AppState {
     pub fn open_search(&mut self) {
         self.search.open();
         self.context_menu = None;
+        self.canvas_context_menu = None;
         self.tree_menu = None;
         self.tab_menu = None;
         self.close_link_toolbar();

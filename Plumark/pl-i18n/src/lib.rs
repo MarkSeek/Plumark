@@ -216,6 +216,13 @@ fn lookup(source: &str) -> Option<&'static str> {
         "Paste" => "粘贴",
         "Select All" => "全选",
 
+        // Canvas context menu
+        "Copy as PNG" => "复制为 PNG",
+        "Copy as SVG" => "复制为 SVG",
+        "Select all" => "全选",
+        "Show grid" => "显示网格",
+        "Snap to objects" => "吸附到对象",
+
         // Context menu table operations
         "Insert Row Above" => "上方插入行",
         "Insert Row Below" => "下方插入行",

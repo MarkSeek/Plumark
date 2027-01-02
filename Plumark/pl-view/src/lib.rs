@@ -436,6 +436,12 @@ pub fn context_menu_rect(state: &AppState) -> Option<RectI> {
     ))
 }
 
+/// Logical-pixel rectangle of the canvas blank-area context menu, flipped near the right/bottom edge.
+pub fn canvas_context_menu_rect(state: &AppState) -> Option<RectI> {
+    let menu = state.canvas_context_menu()?;
+    Some(pl_ui::canvas_context_menu::menu_rect(state, menu.anchor))
+}
+
 /// Logical-pixel rectangle of the slash-command menu, placed below the caret and flipped
 /// above or clamped when it would overflow the canvas.
 pub fn slash_menu_rect(state: &AppState) -> Option<RectI> {
@@ -1564,6 +1570,9 @@ fn draw_layout(
             pl_ui::context_menu::draw_context_menu(frame, state, rect, menu.target);
         }
     }
+    if let Some(rect) = canvas_context_menu_rect(state) {
+        pl_ui::draw_canvas_context_menu(frame, state, rect);
+    }
     if let Some(rect) = block_menu_rect(state) {
         pl_ui::block_handle::draw(frame, state, rect, block_convert_menu_rect(state));
     }
@@ -2429,6 +2438,19 @@ mod tests {
         let height = state.canvas_height();
         state.open_context_menu(TextTarget::Source, (width + 40, height + 40), None);
         let rect = context_menu_rect(&state).unwrap();
+        assert!(rect.x >= 0 && rect.y >= 0);
+        assert!(rect.right() <= width);
+        assert!(rect.bottom() <= height);
+    }
+
+    #[test]
+    fn canvas_context_menu_flips_inside_design_canvas() {
+        let mut state = AppState::default();
+        state.resize(1112, 647);
+        let width = state.canvas_width();
+        let height = state.canvas_height();
+        state.open_canvas_context_menu((width + 40, height + 40));
+        let rect = canvas_context_menu_rect(&state).unwrap();
         assert!(rect.x >= 0 && rect.y >= 0);
         assert!(rect.right() <= width);
         assert!(rect.bottom() <= height);

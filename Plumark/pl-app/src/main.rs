@@ -1622,6 +1622,7 @@ impl PlumarkApp {
                 self.state.resize(width, height);
                 self.state.cancel_tab_drag();
                 self.state.close_context_menu();
+                self.state.close_canvas_context_menu();
                 self.state.close_tab_menu();
                 self.state.close_slash_menu();
             }
@@ -1764,10 +1765,24 @@ impl PlumarkApp {
                     return;
                 }
                 if self.state.mode == ViewMode::Canvas
-                    && (hit == Some(ids::CANVAS_PANE)
-                        || button == rr_input::PointerButton::Middle
-                        || (button == rr_input::PointerButton::Right
-                            && pl_view::canvas::is_canvas_design_point(&self.state, (x, y))))
+                    && button == rr_input::PointerButton::Right
+                    && pl_view::canvas::is_canvas_design_point(&self.state, (x, y))
+                    && matches!(hit, None | Some(ids::CANVAS_PANE))
+                {
+                    let anchor = pl_view::viewport_to_design(&self.state, (x, y));
+                    self.state.open_canvas_context_menu(anchor);
+                    focus.focus(ids::CANVAS_PANE);
+                    return;
+                }
+                if button == rr_input::PointerButton::Left
+                    && self.state.canvas_context_menu().is_some()
+                    && hit.and_then(ids::canvas_menu_index).is_none()
+                {
+                    self.state.close_canvas_context_menu();
+                    return;
+                }
+                if self.state.mode == ViewMode::Canvas
+                    && (hit == Some(ids::CANVAS_PANE) || button == rr_input::PointerButton::Middle)
                 {
                     if button == rr_input::PointerButton::Left
                         && self.state.modifiers.control
@@ -1859,6 +1874,10 @@ impl PlumarkApp {
                         self.handle_block_menu_action(index, focus);
                         return;
                     }
+                    if let Some(index) = hit.and_then(ids::canvas_menu_index) {
+                        self.handle_canvas_menu_action(index, focus);
+                        return;
+                    }
                     if let Some(index) = hit.and_then(ids::block_convert_index) {
                         self.handle_block_convert_action(index, focus);
                         return;
@@ -1889,10 +1908,12 @@ impl PlumarkApp {
                         || hit.and_then(ids::tab_context_menu_index).is_some()
                         || hit.and_then(ids::chat_mode_menu_index).is_some()
                         || hit.and_then(ids::code_language_menu_index).is_some()
+                        || hit.and_then(ids::canvas_menu_index).is_some()
                         || hit.and_then(ids::code_language_toggle_offset).is_some()
                         || hit.and_then(ids::code_copy_offset).is_some();
                     if !on_menu
                         && (self.state.context_menu().is_some()
+                            || self.state.canvas_context_menu().is_some()
                             || self.state.block_menu().is_some()
                             || self.state.tree_menu().is_some()
                             || self.state.tab_menu().is_some()
@@ -1902,6 +1923,7 @@ impl PlumarkApp {
                             || self.state.slash_menu().is_some())
                     {
                         self.state.close_context_menu();
+                        self.state.close_canvas_context_menu();
                         self.state.close_block_menu();
                         self.state.close_tree_menu();
                         self.state.close_tab_menu();
@@ -2091,6 +2113,7 @@ impl PlumarkApp {
                 if self.state.mode == ViewMode::Canvas
                     && pl_view::canvas::is_canvas_design_point(&self.state, self.state.pointer)
                 {
+                    self.state.close_canvas_context_menu();
                     self.state.canvas.wheel(
                         [self.state.pointer.0 as f64, self.state.pointer.1 as f64],
                         -delta,
@@ -2219,6 +2242,10 @@ impl PlumarkApp {
                     self.state.modifiers.meta = true;
                 }
                 if self.state.mode == ViewMode::Canvas {
+                    if key == "Escape" && self.state.canvas_context_menu().is_some() {
+                        self.state.close_canvas_context_menu();
+                        return;
+                    }
                     let viewport = pl_view::canvas::canvas_viewport(&self.state);
                     let handled = match key.as_str() {
                         "+" | "=" => {
@@ -2602,6 +2629,7 @@ impl PlumarkApp {
         self.state.close_link_toolbar();
         self.state.close_link_edit();
         self.state.close_slash_menu();
+        self.state.close_canvas_context_menu();
         if self.state.search.open {
             self.state.close_search();
         }
@@ -2901,6 +2929,7 @@ impl PlumarkApp {
         measurer: &mut dyn TextMeasurer,
     ) {
         self.state.close_context_menu();
+        self.state.close_canvas_context_menu();
         self.state.close_selection_toolbar();
         self.state.close_link_toolbar();
         self.state.close_link_edit();
@@ -4933,6 +4962,66 @@ impl PlumarkApp {
         true
     }
 
+    /// Execute a canvas blank-area context-menu item.
+    fn handle_canvas_menu_action(&mut self, index: usize, focus: &mut FocusState) {
+        let Some(menu) = self.state.canvas_context_menu() else {
+            return;
+        };
+        let enabled = pl_ui::canvas_context_menu::is_enabled(&self.state, index);
+        self.state.close_canvas_context_menu();
+        if !enabled {
+            return;
+        }
+        match index {
+            0 => {
+                if let Some(text) = pl_clipboard::read_text() {
+                    self.state
+                        .canvas
+                        .paste_text(&text, [menu.anchor.0 as f64, menu.anchor.1 as f64]);
+                }
+            }
+            1 => {
+                self.copy_canvas_as_png();
+            }
+            2 => {
+                self.copy_canvas_as_svg();
+            }
+            3 => {
+                self.state.canvas.select_all();
+            }
+            4 => {
+                self.state.canvas.toggle_grid();
+            }
+            5 => {
+                self.state.canvas.toggle_snap();
+            }
+            _ => {}
+        }
+        focus.focus(ids::CANVAS_PANE);
+    }
+
+    /// Render the exported scene to PNG pixels and place the bitmap on the system clipboard.
+    fn copy_canvas_as_png(&self) -> bool {
+        let scene = self.state.canvas.export_scene();
+        let dark = pl_theme::current_theme() == pl_theme::Theme::Dark;
+        let svg = pl_canvas::to_svg(&scene, dark);
+        if svg.is_empty() {
+            return false;
+        }
+        let Ok(image) = pl_ui::icons::decode_svg_with_fonts(svg.as_bytes()) else {
+            return false;
+        };
+        pl_clipboard::write_image(image.width, image.height, &image.to_rgba())
+    }
+
+    /// Copy the exported scene as standalone SVG markup text.
+    fn copy_canvas_as_svg(&self) -> bool {
+        let scene = self.state.canvas.export_scene();
+        let dark = pl_theme::current_theme() == pl_theme::Theme::Dark;
+        let svg = pl_canvas::to_svg(&scene, dark);
+        !svg.is_empty() && pl_clipboard::write_text(&svg)
+    }
+
     /// Map a pointer x coordinate inside the Related properties card to an opacity percentage.
     fn update_canvas_opacity(&mut self, x: i32) {
         let list = pl_ui::chat::chat_list_rect(
@@ -5492,6 +5581,10 @@ impl PlumarkApp {
             }
             if self.state.context_menu().is_some() {
                 self.state.close_context_menu();
+                return;
+            }
+            if self.state.canvas_context_menu().is_some() {
+                self.state.close_canvas_context_menu();
                 return;
             }
             if self.state.code_language_menu().is_some() {
@@ -11516,5 +11609,228 @@ mod tests {
             app.state.canvas.scene.get(1).unwrap().link.as_deref(),
             Some("a.com")
         );
+    }
+
+    fn canvas_context_menu_point(app: &PlumarkApp) -> (i32, i32) {
+        let viewport = pl_view::canvas::canvas_viewport(&app.state);
+        (viewport.x + 120, viewport.y + 160)
+    }
+
+    fn seed_canvas_rect(app: &mut PlumarkApp, id: u64) {
+        app.state.canvas.scene.push(pl_canvas::CanvasElement::new(
+            id,
+            pl_canvas::ElementKind::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 80.0,
+                h: 40.0,
+            },
+            pl_canvas::ElementStyle::default(),
+        ));
+        app.state.canvas.revision += 1;
+    }
+
+    #[test]
+    fn right_click_blank_canvas_opens_menu_and_left_click_outside_dismisses() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+        app.state.set_mode(ViewMode::Canvas);
+        seed_canvas_rect(&mut app, 1);
+        app.state.canvas.selection = vec![1];
+        let point = canvas_context_menu_point(&app);
+        app.dispatch_event(
+            Event::PointerDown {
+                x: point.0,
+                y: point.1,
+                button: rr_input::PointerButton::Right,
+            },
+            &mut focus,
+            Some(ids::CANVAS_PANE),
+            &mut measurer,
+        );
+        let menu = app.state.canvas_context_menu().expect("canvas menu opens");
+        assert_eq!(menu.anchor, point);
+        assert!(!app.state.canvas.drag.is_active());
+        assert_eq!(app.state.canvas.selection, vec![1]);
+
+        app.dispatch_event(
+            Event::PointerDown {
+                x: point.0 + 40,
+                y: point.1 + 40,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::CANVAS_PANE),
+            &mut measurer,
+        );
+        assert!(app.state.canvas_context_menu().is_none());
+        assert_eq!(app.state.canvas.selection, vec![1]);
+        assert!(!app.state.canvas.drag.is_active());
+    }
+
+    #[test]
+    fn canvas_context_menu_toggles_grid_snap_and_selects_all() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+        app.state.set_mode(ViewMode::Canvas);
+        seed_canvas_rect(&mut app, 1);
+        seed_canvas_rect(&mut app, 2);
+        app.state.canvas.selection.clear();
+        let point = canvas_context_menu_point(&app);
+
+        for (id, check) in [
+            (ids::CANVAS_MENU_SHOW_GRID, 0),
+            (ids::CANVAS_MENU_SNAP, 1),
+            (ids::CANVAS_MENU_SELECT_ALL, 2),
+        ] {
+            app.dispatch_event(
+                Event::PointerDown {
+                    x: point.0,
+                    y: point.1,
+                    button: rr_input::PointerButton::Right,
+                },
+                &mut focus,
+                Some(ids::CANVAS_PANE),
+                &mut measurer,
+            );
+            app.dispatch_event(
+                Event::PointerDown {
+                    x: point.0,
+                    y: point.1,
+                    button: rr_input::PointerButton::Left,
+                },
+                &mut focus,
+                Some(id),
+                &mut measurer,
+            );
+            assert!(app.state.canvas_context_menu().is_none());
+            match check {
+                0 => assert!(!app.state.canvas.show_grid),
+                1 => assert!(!app.state.canvas.snap_to_objects),
+                2 => assert_eq!(app.state.canvas.selection.len(), 2),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn canvas_context_menu_closes_on_escape_and_wheel() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+        app.state.set_mode(ViewMode::Canvas);
+        let point = canvas_context_menu_point(&app);
+        for _ in 0..2 {
+            app.dispatch_event(
+                Event::PointerDown {
+                    x: point.0,
+                    y: point.1,
+                    button: rr_input::PointerButton::Right,
+                },
+                &mut focus,
+                Some(ids::CANVAS_PANE),
+                &mut measurer,
+            );
+            assert!(app.state.canvas_context_menu().is_some());
+        }
+        app.dispatch_event(
+            Event::KeyDown {
+                key: "Escape".to_owned(),
+                text: None,
+            },
+            &mut focus,
+            Some(ids::CANVAS_PANE),
+            &mut measurer,
+        );
+        assert!(app.state.canvas_context_menu().is_none());
+
+        app.dispatch_event(
+            Event::PointerDown {
+                x: point.0,
+                y: point.1,
+                button: rr_input::PointerButton::Right,
+            },
+            &mut focus,
+            Some(ids::CANVAS_PANE),
+            &mut measurer,
+        );
+        app.dispatch_event(
+            Event::Wheel {
+                x: point.0,
+                y: point.1,
+                delta: 120.0,
+            },
+            &mut focus,
+            Some(ids::CANVAS_PANE),
+            &mut measurer,
+        );
+        assert!(app.state.canvas_context_menu().is_none());
+    }
+
+    #[test]
+    fn canvas_context_menu_copies_svg_png_and_pastes_text() {
+        if !pl_clipboard::write_text("seed") {
+            return;
+        }
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+        app.state.set_mode(ViewMode::Canvas);
+        seed_canvas_rect(&mut app, 1);
+        let point = canvas_context_menu_point(&app);
+
+        app.dispatch_event(
+            Event::PointerDown {
+                x: point.0,
+                y: point.1,
+                button: rr_input::PointerButton::Right,
+            },
+            &mut focus,
+            Some(ids::CANVAS_PANE),
+            &mut measurer,
+        );
+        app.dispatch_event(
+            Event::PointerDown {
+                x: point.0,
+                y: point.1,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::CANVAS_MENU_COPY_SVG),
+            &mut measurer,
+        );
+        let svg = pl_clipboard::read_text().unwrap_or_default();
+        assert!(svg.contains("<svg") && svg.contains("<rect"));
+
+        assert!(app.copy_canvas_as_png());
+        let image = pl_clipboard::read_image().expect("PNG lands on clipboard");
+        assert!(image.width > 0 && image.height > 0);
+
+        assert!(pl_clipboard::write_text("Pasted note"));
+        app.dispatch_event(
+            Event::PointerDown {
+                x: point.0,
+                y: point.1,
+                button: rr_input::PointerButton::Right,
+            },
+            &mut focus,
+            Some(ids::CANVAS_PANE),
+            &mut measurer,
+        );
+        app.dispatch_event(
+            Event::PointerDown {
+                x: point.0,
+                y: point.1,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::CANVAS_MENU_PASTE),
+            &mut measurer,
+        );
+        assert!(app.state.canvas.scene.elements.iter().any(|element| {
+            matches!(&element.kind, pl_canvas::ElementKind::Text { text, .. } if text == "Pasted note")
+        }));
     }
 }

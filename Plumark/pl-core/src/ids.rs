@@ -820,6 +820,32 @@ pub const CANVAS_PROP_ACTION_DUPLICATE: WidgetId = WidgetId::new(6580);
 pub const CANVAS_PROP_ACTION_DELETE: WidgetId = WidgetId::new(6581);
 pub const CANVAS_PROP_ACTION_LINK: WidgetId = WidgetId::new(6582);
 
+/// Canvas blank-area context menu items, in the order of `pl_ui::canvas_context_menu::LABELS`.
+const CANVAS_MENU_BASE: u64 = 6600;
+pub const CANVAS_MENU_PASTE: WidgetId = WidgetId::new(CANVAS_MENU_BASE);
+pub const CANVAS_MENU_COPY_PNG: WidgetId = WidgetId::new(CANVAS_MENU_BASE + 1);
+pub const CANVAS_MENU_COPY_SVG: WidgetId = WidgetId::new(CANVAS_MENU_BASE + 2);
+pub const CANVAS_MENU_SELECT_ALL: WidgetId = WidgetId::new(CANVAS_MENU_BASE + 3);
+pub const CANVAS_MENU_SHOW_GRID: WidgetId = WidgetId::new(CANVAS_MENU_BASE + 4);
+pub const CANVAS_MENU_SNAP: WidgetId = WidgetId::new(CANVAS_MENU_BASE + 5);
+pub const CANVAS_MENU_ITEMS: [WidgetId; 6] = [
+    CANVAS_MENU_PASTE,
+    CANVAS_MENU_COPY_PNG,
+    CANVAS_MENU_COPY_SVG,
+    CANVAS_MENU_SELECT_ALL,
+    CANVAS_MENU_SHOW_GRID,
+    CANVAS_MENU_SNAP,
+];
+
+/// Parse a canvas context-menu item index from a stable Id.
+pub fn canvas_menu_index(id: WidgetId) -> Option<usize> {
+    parse_index(
+        id,
+        CANVAS_MENU_BASE,
+        CANVAS_MENU_BASE + CANVAS_MENU_ITEMS.len() as u64,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,5 +943,9 @@ mod tests {
         );
         assert_eq!(canvas_prop_fill_style_index(CANVAS_PROP_ACTION_LINK), None);
         assert_eq!(canvas_prop_fill_style_index(CANVAS_PROP_BACK), None);
+        assert_eq!(canvas_menu_index(CANVAS_MENU_PASTE), Some(0));
+        assert_eq!(canvas_menu_index(CANVAS_MENU_SNAP), Some(5));
+        assert_eq!(canvas_menu_index(CANVAS_PROP_ACTION_LINK), None);
+        assert_eq!(canvas_menu_index(EDITOR), None);
     }
 }

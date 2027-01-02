@@ -93,6 +93,13 @@ pub enum Icon {
     CanvasLayerForward,
     CanvasLayerFront,
     CanvasDelete,
+    /// Canvas right-click context menu icons (inline SVGs).
+    CanvasMenuPaste,
+    CanvasMenuPng,
+    CanvasMenuSvg,
+    CanvasMenuSelectAll,
+    CanvasMenuGrid,
+    CanvasMenuMagnet,
 }
 
 impl Icon {
@@ -165,6 +172,12 @@ impl Icon {
             Icon::CanvasLayerForward => "canvas_layer_forward.svg",
             Icon::CanvasLayerFront => "canvas_layer_front.svg",
             Icon::CanvasDelete => "canvas_delete.svg",
+            Icon::CanvasMenuPaste => "canvas_menu_paste.svg",
+            Icon::CanvasMenuPng => "canvas_menu_png.svg",
+            Icon::CanvasMenuSvg => "canvas_menu_svg.svg",
+            Icon::CanvasMenuSelectAll => "canvas_menu_select_all.svg",
+            Icon::CanvasMenuGrid => "canvas_menu_grid.svg",
+            Icon::CanvasMenuMagnet => "canvas_menu_magnet.svg",
         }
     }
 }
@@ -322,6 +335,12 @@ fn canvas_property_svg(icon: Icon, color: Color) -> Vec<u8> {
         Icon::CanvasLayerForward => r##"<path d="M12 20 V5"/><path d="M6 11 L12 5 L18 11"/>"##.to_owned(),
         Icon::CanvasLayerFront => r##"<path d="M12 20 V9"/><path d="M6 15 L12 9 L18 15"/><path d="M5 4 H19"/>"##.to_owned(),
         Icon::CanvasDelete => r##"<path d="M4 7 H20"/><path d="M9.5 7 V4.5 H14.5 V7"/><path d="M6.5 7 L7.5 20 H16.5 L17.5 7"/><path d="M10 11 V16.5"/><path d="M14 11 V16.5"/>"##.to_owned(),
+        Icon::CanvasMenuPaste => r##"<rect x="5" y="4" width="14" height="17" rx="2"/><rect x="8.5" y="2.5" width="7" height="4" rx="1" fill="#{c}" stroke="none"/><path d="M8 11 H16 M8 15 H13"/>"##.replace("{c}", &c),
+        Icon::CanvasMenuPng => r##"<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8" cy="9" r="1.4" fill="#{c}" stroke="none"/><path d="M4 17 L9 12 L13 16 L16 13 L20 17"/>"##.replace("{c}", &c),
+        Icon::CanvasMenuSvg => r##"<path d="M4 17 C7 6, 11 6, 14 14 S 18 14, 20 7"/><circle cx="4" cy="17" r="1.7" fill="#{c}" stroke="none"/><circle cx="20" cy="7" r="1.7" fill="#{c}" stroke="none"/>"##.replace("{c}", &c),
+        Icon::CanvasMenuSelectAll => r##"<rect x="3.5" y="3.5" width="17" height="17" rx="1" stroke-dasharray="2.5 2.5"/><rect x="8" y="8" width="8" height="8" rx="1" fill="#{c}" stroke="none"/>"##.replace("{c}", &c),
+        Icon::CanvasMenuGrid => r##"<path d="M9 4 V20 M15 4 V20 M4 9 H20 M4 15 H20"/>"##.to_owned(),
+        Icon::CanvasMenuMagnet => r##"<path d="M5 4 V12 A7 7 0 0 0 19 12 V4 H15 V12 A3 3 0 0 1 9 12 V4 Z"/><path d="M5 8 H9 M15 8 H19"/>"##.to_owned(),
         _ => String::new(),
     };
     format!(
@@ -332,7 +351,23 @@ fn canvas_property_svg(icon: Icon, color: Color) -> Vec<u8> {
 
 /// Rasterize external SVG bytes into an RGBA bitmap, shared by remote images and local SVGs.
 pub fn decode_svg(bytes: &[u8]) -> Result<Arc<RgbaImage>, String> {
-    let options = usvg::Options::default();
+    decode_svg_with_options(bytes, usvg::Options::default())
+}
+
+/// Rasterize a standalone SVG document with system fonts loaded, used for canvas PNG clipboard exports.
+pub fn decode_svg_with_fonts(bytes: &[u8]) -> Result<Arc<RgbaImage>, String> {
+    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    let fonts = FONTS.get_or_init(|| {
+        let mut database = usvg::fontdb::Database::new();
+        database.load_system_fonts();
+        Arc::new(database)
+    });
+    let mut options = usvg::Options::default();
+    options.fontdb = fonts.clone();
+    decode_svg_with_options(bytes, options)
+}
+
+fn decode_svg_with_options(bytes: &[u8], options: usvg::Options) -> Result<Arc<RgbaImage>, String> {
     let tree = usvg::Tree::from_data(bytes, &options).map_err(|error| error.to_string())?;
     let size = tree.size();
     let width = size.width().round().max(1.0) as u32;
@@ -425,7 +460,13 @@ fn embedded_svg(icon: Icon) -> Option<&'static [u8]> {
         | Icon::CanvasLayerBackward
         | Icon::CanvasLayerForward
         | Icon::CanvasLayerFront
-        | Icon::CanvasDelete => return None,
+        | Icon::CanvasDelete
+        | Icon::CanvasMenuPaste
+        | Icon::CanvasMenuPng
+        | Icon::CanvasMenuSvg
+        | Icon::CanvasMenuSelectAll
+        | Icon::CanvasMenuGrid
+        | Icon::CanvasMenuMagnet => return None,
     };
     Some(bytes)
 }
@@ -454,7 +495,13 @@ fn render(icon: Icon, size: u32, color: Color) -> Result<Arc<RgbaImage>, String>
         | Icon::CanvasLayerBackward
         | Icon::CanvasLayerForward
         | Icon::CanvasLayerFront
-        | Icon::CanvasDelete => Cow::Owned(canvas_property_svg(icon, color)),
+        | Icon::CanvasDelete
+        | Icon::CanvasMenuPaste
+        | Icon::CanvasMenuPng
+        | Icon::CanvasMenuSvg
+        | Icon::CanvasMenuSelectAll
+        | Icon::CanvasMenuGrid
+        | Icon::CanvasMenuMagnet => Cow::Owned(canvas_property_svg(icon, color)),
         _ => Cow::Borrowed(
             embedded_svg(icon)
                 .ok_or_else(|| format!("No embedded SVG for icon {}", icon.file_name()))?,
@@ -708,6 +755,12 @@ mod tests {
             Icon::CanvasLayerForward,
             Icon::CanvasLayerFront,
             Icon::CanvasDelete,
+            Icon::CanvasMenuPaste,
+            Icon::CanvasMenuPng,
+            Icon::CanvasMenuSvg,
+            Icon::CanvasMenuSelectAll,
+            Icon::CanvasMenuGrid,
+            Icon::CanvasMenuMagnet,
         ];
         for icon in icons {
             let image = render(icon, 24, pl_theme::ICON)

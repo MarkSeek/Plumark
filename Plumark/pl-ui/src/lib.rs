@@ -4,6 +4,7 @@
 //! See plumark.md for the layering plan and responsibilities.
 
 pub mod block_handle;
+pub mod canvas_context_menu;
 pub mod canvas_properties;
 pub mod chat;
 pub mod chat_history;
@@ -98,6 +99,7 @@ pub fn input_cursor_at(
     })
 }
 
+pub use canvas_context_menu::draw_canvas_context_menu;
 pub use chat::{
     chat_input_rect, chat_input_resize_rect, chat_input_style, chat_input_text_rect,
     chat_input_visible_lines, chat_mode_menu_rect, draw_chat_mode_menu, draw_chat_panel,

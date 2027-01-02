@@ -111,6 +111,7 @@ impl AppState {
     pub fn open_emoji_picker(&mut self, target: EmojiTarget) {
         self.emoji_picker.open(target);
         self.context_menu = None;
+        self.canvas_context_menu = None;
         self.tree_menu = None;
         self.tab_menu = None;
         self.tab_context_menu = None;

@@ -682,6 +682,12 @@ pub struct TabContextMenuState {
     pub tab_index: usize,
 }
 
+/// Canvas blank-area context menu, recording its popup anchor (logical-pixel coordinates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanvasContextMenuState {
+    pub anchor: (i32, i32),
+}
+
 /// Tab drag: recorded as a candidate on press, reordered by drop position once the threshold is crossed, otherwise treated as a click.
 #[derive(Debug, Clone, Copy)]
 struct TabDrag {
@@ -1691,6 +1697,7 @@ pub struct AppState {
     chat_mode_menu: Option<ChatModeMenuState>,
     code_language_menu: Option<CodeLanguageMenuState>,
     tab_context_menu: Option<TabContextMenuState>,
+    canvas_context_menu: Option<CanvasContextMenuState>,
     tab_drag: Option<TabDrag>,
     pub tree_edit: Option<TreeEdit>,
     tree_drag: Option<TreeDrag>,
@@ -1852,6 +1859,7 @@ impl AppState {
             chat_mode_menu: None,
             code_language_menu: None,
             tab_context_menu: None,
+            canvas_context_menu: None,
             tab_drag: None,
             tree_edit: None,
             tree_drag: None,
@@ -2120,6 +2128,7 @@ impl AppState {
         self.close_link_edit();
         self.close_chat_mode_menu();
         self.close_code_language_menu();
+        self.close_canvas_context_menu();
         self.context_menu = Some(ContextMenuState {
             target,
             anchor,
@@ -2130,6 +2139,32 @@ impl AppState {
     /// Close the context menu.
     pub fn close_context_menu(&mut self) {
         self.context_menu = None;
+    }
+
+    /// Currently open canvas blank-area context menu.
+    pub fn canvas_context_menu(&self) -> Option<CanvasContextMenuState> {
+        self.canvas_context_menu
+    }
+
+    /// Open the canvas blank-area context menu, closing other overlays at the same time.
+    pub fn open_canvas_context_menu(&mut self, anchor: (i32, i32)) {
+        self.close_context_menu();
+        self.close_selection_toolbar();
+        self.close_link_toolbar();
+        self.close_link_edit();
+        self.close_block_menu();
+        self.close_slash_menu();
+        self.tree_menu = None;
+        self.tab_menu = None;
+        self.tab_context_menu = None;
+        self.close_chat_mode_menu();
+        self.close_code_language_menu();
+        self.canvas_context_menu = Some(CanvasContextMenuState { anchor });
+    }
+
+    /// Close the canvas blank-area context menu.
+    pub fn close_canvas_context_menu(&mut self) {
+        self.canvas_context_menu = None;
     }
 
     /// Currently open slash-command menu.
@@ -2149,6 +2184,7 @@ impl AppState {
         self.tree_menu = None;
         self.close_chat_mode_menu();
         self.close_code_language_menu();
+        self.close_canvas_context_menu();
         self.slash_menu = Some(SlashMenuState {
             slash_offset,
             query: String::new(),
@@ -2258,6 +2294,7 @@ impl AppState {
             return;
         }
         self.close_link_toolbar();
+        self.close_canvas_context_menu();
         self.selection_toolbar = Some(SelectionToolbarState { target, anchor });
     }
 
@@ -2309,6 +2346,7 @@ impl AppState {
         self.close_chat_mode_menu();
         self.close_code_language_menu();
         self.close_slash_menu();
+        self.close_canvas_context_menu();
         self.block_menu = Some(BlockMenuState {
             anchor,
             block_start: start,
@@ -2390,6 +2428,7 @@ impl AppState {
         self.close_link_edit();
         self.tree_menu = None;
         self.close_chat_mode_menu();
+        self.close_canvas_context_menu();
         self.tab_menu = Some(TabMenuState { anchor });
     }
 
@@ -2414,6 +2453,7 @@ impl AppState {
         self.tab_menu = None;
         self.tab_context_menu = None;
         self.close_code_language_menu();
+        self.close_canvas_context_menu();
         self.chat_mode_menu = Some(ChatModeMenuState { anchor });
     }
 
@@ -2438,6 +2478,7 @@ impl AppState {
         self.tab_menu = None;
         self.tab_context_menu = None;
         self.close_chat_mode_menu();
+        self.close_canvas_context_menu();
         self.code_language_menu = Some(CodeLanguageMenuState {
             anchor,
             block_start,
@@ -2467,6 +2508,7 @@ impl AppState {
         self.close_link_edit();
         self.tree_menu = None;
         self.close_chat_mode_menu();
+        self.close_canvas_context_menu();
         self.tab_context_menu = Some(TabContextMenuState { anchor, tab_index });
         true
     }
@@ -3139,6 +3181,7 @@ impl AppState {
         self.close_link_toolbar();
         self.close_link_edit();
         self.close_chat_mode_menu();
+        self.close_canvas_context_menu();
         self.tree_menu = Some(TreeMenuState {
             anchor,
             row_index,
@@ -3157,6 +3200,7 @@ impl AppState {
         self.close_link_toolbar();
         self.close_link_edit();
         self.close_chat_mode_menu();
+        self.close_canvas_context_menu();
         self.tree_menu = Some(TreeMenuState {
             anchor,
             row_index: usize::MAX,
@@ -3551,6 +3595,7 @@ impl AppState {
         self.close_block_menu();
         self.close_code_language_menu();
         self.close_slash_menu();
+        self.close_canvas_context_menu();
         self.active_editor.editor_preedit.clear();
         self.active_editor.wysiwyg_preedit.clear();
         if mode == ViewMode::Canvas {
@@ -3799,6 +3844,7 @@ impl AppState {
         self.close_block_menu();
         self.close_code_language_menu();
         self.close_slash_menu();
+        self.close_canvas_context_menu();
         self.active_editor.clear_transient();
         self.scroll_drag = None;
         self.block_drag = None;

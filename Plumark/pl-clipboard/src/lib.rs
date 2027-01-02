@@ -4,7 +4,9 @@
 //! across threads. Images are returned as RGBA8 bytes; the caller decides the on-disk
 //! format and the Markdown reference inserted into the editor.
 
-use arboard::Clipboard;
+use std::borrow::Cow;
+
+use arboard::{Clipboard, ImageData};
 use rr_widget::TextClipboard;
 
 /// Adapter exposing the system clipboard to the shared `rr-widget` text input interaction helpers.
@@ -47,6 +49,25 @@ pub fn read_text() -> Option<String> {
         .ok()
 }
 
+/// Writes an RGBA8 image to the system clipboard; invalid dimensions or empty buffers do not touch the clipboard.
+pub fn write_image(width: u32, height: u32, rgba: &[u8]) -> bool {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if width == 0 || height == 0 || expected != Some(rgba.len()) {
+        return false;
+    }
+    Clipboard::new()
+        .and_then(|mut clipboard| {
+            clipboard.set_image(ImageData {
+                width: width as usize,
+                height: height as usize,
+                bytes: Cow::Borrowed(rgba),
+            })
+        })
+        .is_ok()
+}
+
 /// Reads an image from the system clipboard; returns `None` if the clipboard is
 /// unavailable or contains no image.
 pub fn read_image() -> Option<ClipImage> {
@@ -70,5 +91,11 @@ mod tests {
     #[test]
     fn empty_text_does_not_touch_clipboard() {
         assert!(!write_text(""));
+    }
+
+    #[test]
+    fn invalid_image_dimensions_are_rejected() {
+        assert!(!write_image(0, 2, &[]));
+        assert!(!write_image(2, 2, &[0; 3]));
     }
 }
