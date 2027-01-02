@@ -2,6 +2,7 @@
 
 use pl_canvas::{Tool, FILL_PALETTE, STROKE_PALETTE, WIDTH_PALETTE};
 use pl_core::{ids, AppState};
+use pl_ui::icons::{self, Icon};
 use pl_ui::primitives::{approx_text_width, ink_baseline, outlined_panel, text};
 use rr_core::RectI;
 use rr_frame::Frame;
@@ -35,17 +36,17 @@ pub fn draw_canvas(frame: &mut Frame, state: &AppState, measurer: &mut dyn TextM
     draw_bottom_controls(frame, state, viewport);
 }
 
-fn short_tool_label(tool: Tool) -> &'static str {
+fn tool_icon(tool: Tool) -> Icon {
     match tool {
-        Tool::Select => "Sel",
-        Tool::Hand => "Hand",
-        Tool::Rect => "Rect",
-        Tool::Ellipse => "Oval",
-        Tool::Diamond => "Dia",
-        Tool::Arrow => "Arrow",
-        Tool::Line => "Line",
-        Tool::Freedraw => "Pen",
-        Tool::Text => "Text",
+        Tool::Select => Icon::CanvasSelect,
+        Tool::Hand => Icon::CanvasHand,
+        Tool::Rect => Icon::CanvasRect,
+        Tool::Ellipse => Icon::CanvasEllipse,
+        Tool::Diamond => Icon::CanvasDiamond,
+        Tool::Arrow => Icon::CanvasArrow,
+        Tool::Line => Icon::CanvasLine,
+        Tool::Freedraw => Icon::CanvasDraw,
+        Tool::Text => Icon::CanvasText,
     }
 }
 
@@ -95,20 +96,7 @@ fn draw_top_toolbar(frame: &mut Frame, state: &AppState, viewport: RectI) {
         } else {
             pl_theme::TEXT
         };
-        centered_label(
-            frame,
-            RectI::new(rect.x, rect.y + 1, rect.width, 16),
-            short_tool_label(*tool),
-            pl_theme::FONT_HINT - 2.0,
-            color,
-        );
-        centered_label(
-            frame,
-            RectI::new(rect.x, rect.y + 15, rect.width, 12),
-            tool.shortcut(),
-            pl_theme::FONT_META - 2.0,
-            pl_theme::TEXT_MUTED,
-        );
+        icons::draw_centered(frame, tool_icon(*tool), rect, 20, color);
         frame.hit_rect(id, rect);
         bx += TOP_BUTTON_WIDTH;
     }

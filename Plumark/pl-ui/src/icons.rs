@@ -66,6 +66,16 @@ pub enum Icon {
     VaultRefresh,
     VaultCollapse,
     VaultCloseFolder,
+    /// Infinite canvas tool bar icons (Excalidraw-style).
+    CanvasSelect,
+    CanvasHand,
+    CanvasRect,
+    CanvasDiamond,
+    CanvasEllipse,
+    CanvasArrow,
+    CanvasLine,
+    CanvasDraw,
+    CanvasText,
 }
 
 impl Icon {
@@ -113,6 +123,15 @@ impl Icon {
             Icon::VaultRefresh => "vault_refresh.svg",
             Icon::VaultCollapse => "vault_collapse.svg",
             Icon::VaultCloseFolder => "vault_close_folder.svg",
+            Icon::CanvasSelect => "canvas_select.svg",
+            Icon::CanvasHand => "canvas_hand.svg",
+            Icon::CanvasRect => "canvas_rect.svg",
+            Icon::CanvasDiamond => "canvas_diamond.svg",
+            Icon::CanvasEllipse => "canvas_ellipse.svg",
+            Icon::CanvasArrow => "canvas_arrow.svg",
+            Icon::CanvasLine => "canvas_line.svg",
+            Icon::CanvasDraw => "canvas_draw.svg",
+            Icon::CanvasText => "canvas_text.svg",
         }
     }
 }
@@ -309,6 +328,15 @@ fn embedded_svg(icon: Icon) -> Option<&'static [u8]> {
             include_bytes!("../../assets/icons/right_sidebar_collapse.svg")
         }
         Icon::RightSidebarExpand => include_bytes!("../../assets/icons/right_sidebar_expand.svg"),
+        Icon::CanvasSelect => include_bytes!("../../assets/icons/canvas_select.svg"),
+        Icon::CanvasHand => include_bytes!("../../assets/icons/canvas_hand.svg"),
+        Icon::CanvasRect => include_bytes!("../../assets/icons/canvas_rect.svg"),
+        Icon::CanvasDiamond => include_bytes!("../../assets/icons/canvas_diamond.svg"),
+        Icon::CanvasEllipse => include_bytes!("../../assets/icons/canvas_ellipse.svg"),
+        Icon::CanvasArrow => include_bytes!("../../assets/icons/canvas_arrow.svg"),
+        Icon::CanvasLine => include_bytes!("../../assets/icons/canvas_line.svg"),
+        Icon::CanvasDraw => include_bytes!("../../assets/icons/canvas_draw.svg"),
+        Icon::CanvasText => include_bytes!("../../assets/icons/canvas_text.svg"),
         Icon::TaskChecked
         | Icon::TaskUnchecked
         | Icon::VaultNewFile
@@ -558,6 +586,15 @@ mod tests {
             Icon::SidebarExpand,
             Icon::RightSidebarCollapse,
             Icon::RightSidebarExpand,
+            Icon::CanvasSelect,
+            Icon::CanvasHand,
+            Icon::CanvasRect,
+            Icon::CanvasDiamond,
+            Icon::CanvasEllipse,
+            Icon::CanvasArrow,
+            Icon::CanvasLine,
+            Icon::CanvasDraw,
+            Icon::CanvasText,
         ];
         for icon in icons {
             let image = render(icon, 24, pl_theme::ICON)
