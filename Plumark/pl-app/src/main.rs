@@ -9217,6 +9217,63 @@ mod tests {
     }
 
     #[test]
+    fn wysiwyg_consecutive_shift_enter_keeps_adding_hard_break_lines() {
+        let mut app = test_app();
+        app.state.active_editor.lines =
+            vec!["行1".to_owned(), String::new(), "行2".to_owned()].into();
+        app.state.active_editor.doc_revision += 1;
+        app.state.set_wysiwyg_cursor("行1".len());
+        let mut focus = FocusState::default();
+        focus.focus(ids::WYSIWYG_PANE);
+        app.state.modifiers.shift = true;
+        let mut measurer = rr_shell::ApproxMeasurer;
+
+        let mut caret_baseline = |app: &PlumarkApp| {
+            let source = app.state.source_text();
+            let (_, pane) = pl_view::panes(&app.state);
+            let rect = pl_view::editor_text_rect(pane);
+            let layout = app.layout_cache.get_or_layout_with_images(
+                app.state.active_doc_key,
+                app.state.active_editor.doc_revision,
+                &source,
+                rect,
+                &app.cache,
+                &mut measurer,
+                &[],
+                app.state.settings.values.show_remote_images,
+                app.state.active_editor.pending_hard_break,
+            );
+            let offset = app.state.active_editor.wysiwyg_cursor;
+            pl_view::wysiwyg::offset_to_point(&layout, offset)
+                .expect("pending caret")
+                .baseline
+        };
+
+        app.handle_key("Enter", None, &mut focus);
+        let first = caret_baseline(&app);
+        assert_eq!(app.state.source_text(), "行1\n\n行2");
+
+        app.handle_key("Enter", None, &mut focus);
+        let second = caret_baseline(&app);
+        assert_eq!(app.state.source_text(), "行1  \n\n\n行2");
+        assert_eq!(
+            second - first,
+            pl_theme::wysiwyg_paragraph_line_height(),
+            "second Shift+Enter must move down one in-paragraph line"
+        );
+
+        app.handle_key("Enter", None, &mut focus);
+        let third = caret_baseline(&app);
+        assert_eq!(app.state.source_text(), "行1  \n  \n\n\n行2");
+        assert_eq!(third - second, pl_theme::wysiwyg_paragraph_line_height());
+
+        app.state.modifiers.shift = false;
+        app.handle_key("X", Some("X"), &mut focus);
+        assert_eq!(app.state.source_text(), "行1  \n  \n  \nX\n\n行2");
+        assert_eq!(app.state.active_editor.pending_hard_break, None);
+    }
+
+    #[test]
     fn wysiwyg_enter_continues_ordered_list() {
         let mut app = test_app();
         app.state.active_editor.lines = vec!["1. first".to_owned()].into();

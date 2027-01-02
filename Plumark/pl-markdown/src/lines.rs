@@ -27,8 +27,8 @@ pub struct BlankLine {
 pub struct DocumentLines {
     lines: Vec<SourceLine>,
     blanks: Vec<BlankLine>,
-    /// Block start offset -> start offset of its dedicated trailing hard-break line.
-    continuations: HashMap<usize, usize>,
+    /// Block start offset -> start offsets of its trailing in-paragraph hard-break lines.
+    continuations: HashMap<usize, Vec<usize>>,
 }
 
 impl DocumentLines {
@@ -37,8 +37,9 @@ impl DocumentLines {
         let lines: Vec<SourceLine> = source_lines(source).collect();
         let mut continuations = HashMap::new();
         for block in &doc.blocks {
-            if let Some(offset) = paragraph_continuation_offset(block, &lines, source) {
-                continuations.insert(block.source.start, offset);
+            let offsets = paragraph_continuations(block, &lines, source);
+            if !offsets.is_empty() {
+                continuations.insert(block.source.start, offsets);
             }
         }
         let blanks = classify_blanks(doc, &lines, source, &continuations);
@@ -59,9 +60,12 @@ impl DocumentLines {
         &self.lines
     }
 
-    /// Start offset of the empty continuation line rendered for a paragraph's trailing hard break.
-    pub fn paragraph_continuation(&self, block: &RenderBlock) -> Option<usize> {
-        self.continuations.get(&block.source.start).copied()
+    /// Start offsets of the empty continuation lines rendered for a paragraph's trailing hard breaks.
+    pub fn paragraph_continuations(&self, block: &RenderBlock) -> &[usize] {
+        self.continuations
+            .get(&block.source.start)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Number of trailing source newlines at the end of a block that have not produced visual
@@ -91,32 +95,33 @@ impl DocumentLines {
     }
 }
 
-/// A paragraph's trailing hard break only renders an empty continuation line when the next source
-/// line is a dedicated blank line (another blank line or the end of the source follows it). A
-/// single newline before the next block is just the paragraph separator, so trailing spaces stay
-/// invisible.
-fn paragraph_continuation_offset(
-    block: &RenderBlock,
-    lines: &[SourceLine],
-    source: &str,
-) -> Option<usize> {
+/// Every line after a two-space hard break is an in-paragraph line, even when empty. Consecutive
+/// hard-break blank lines ("  \n") extend the chain until a line without trailing spaces ends it.
+fn paragraph_continuations(block: &RenderBlock, lines: &[SourceLine], source: &str) -> Vec<usize> {
     if !matches!(block.kind, BlockKind::Paragraph)
         || !matches!(block.content, BlockContent::Inlines(_))
     {
-        return None;
+        return Vec::new();
     }
     let end = block.source.end.min(source.len());
-    let hard_break_index = lines
+    let Some(hard_break_index) = lines
         .iter()
-        .rposition(|line| line.next == end && line.has_hard_break(source))?;
-    let continuation = lines.get(hard_break_index + 1)?;
-    if !continuation.is_blank(source) {
-        return None;
+        .rposition(|line| line.next == end && line.has_hard_break(source))
+    else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for line in &lines[hard_break_index + 1..] {
+        if !line.is_blank(source) {
+            break;
+        }
+        let hard_break = line.has_hard_break(source);
+        result.push(line.start);
+        if !hard_break {
+            break;
+        }
     }
-    let dedicated = lines
-        .get(hard_break_index + 2)
-        .map_or(true, |next| next.is_blank(source));
-    dedicated.then_some(continuation.start)
+    result
 }
 
 /// Collect blank lines outside block ranges and decide which of them are visible empty paragraphs.
@@ -124,7 +129,7 @@ fn classify_blanks(
     doc: &RenderDoc,
     lines: &[SourceLine],
     source: &str,
-    continuations: &HashMap<usize, usize>,
+    continuations: &HashMap<usize, Vec<usize>>,
 ) -> Vec<BlankLine> {
     // Merge block source ranges once so each line's coverage check is O(1) instead of O(blocks).
     let mut ranges: Vec<(usize, usize)> = doc
@@ -146,7 +151,7 @@ fn classify_blanks(
         }
         merged.push((start, end));
     }
-    let continuation_offsets: HashSet<usize> = continuations.values().copied().collect();
+    let continuation_offsets: HashSet<usize> = continuations.values().flatten().copied().collect();
     let mut range_index = 0usize;
     let mut covered = Vec::with_capacity(lines.len());
     for line in lines {
@@ -258,7 +263,7 @@ mod tests {
             let doc = parse(&source);
             let lines = DocumentLines::new(&doc, &source);
             for block in &doc.blocks {
-                let _ = lines.paragraph_continuation(block);
+                let _ = lines.paragraph_continuations(block);
                 let _ = lines.trailing_source_lines(block, &source);
             }
             let _ = lines.blanks();
@@ -267,21 +272,54 @@ mod tests {
     }
 
     #[test]
-    fn trailing_hard_break_needs_a_dedicated_blank_line() {
+    fn trailing_hard_break_keeps_empty_continuation_lines() {
         let source = "段落5\n\nd      \n\n段落6";
         let doc = parse(source);
         let lines = DocumentLines::new(&doc, source);
         let d_block = &doc.blocks[1];
-        assert_eq!(lines.paragraph_continuation(d_block), None);
-        assert_eq!(lines.blanks().len(), 2);
+        assert_eq!(
+            lines.paragraph_continuations(d_block),
+            &["段落5\n\nd      \n".len()]
+        );
+        assert_eq!(lines.blanks().len(), 1);
         assert!(lines.blanks().iter().all(|blank| !blank.visible));
 
         let source = "段落6  \n\n\n段落7";
         let doc = parse(source);
         let lines = DocumentLines::new(&doc, source);
         let block = &doc.blocks[0];
-        assert_eq!(lines.paragraph_continuation(block), Some("段落6  \n".len()));
+        assert_eq!(lines.paragraph_continuations(block), &["段落6  \n".len()]);
         assert_eq!(lines.blanks().len(), 1);
         assert!(!lines.blanks()[0].visible);
+    }
+
+    #[test]
+    fn consecutive_hard_break_lines_chain_continuations() {
+        let source = "行1  \n  \n  \n\n行2";
+        let doc = parse(source);
+        assert_eq!(doc.blocks.len(), 2);
+        let lines = DocumentLines::new(&doc, source);
+        assert_eq!(
+            lines.paragraph_continuations(&doc.blocks[0]),
+            &[
+                "行1  \n".len(),
+                "行1  \n  \n".len(),
+                "行1  \n  \n  \n".len()
+            ]
+        );
+        assert!(lines.blanks().iter().all(|blank| !blank.visible));
+    }
+
+    #[test]
+    fn hard_break_blank_lines_merge_following_paragraph() {
+        let source = "行1  \n  \nX\n\n行2";
+        let doc = parse(source);
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(doc.blocks[0].source, 0.."行1  \n  \nX\n".len());
+        let spans: Vec<&str> = match &doc.blocks[0].content {
+            BlockContent::Inlines(spans) => spans.iter().map(|span| span.text.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(spans, vec!["行1", "\n", "\n", "X"]);
     }
 }

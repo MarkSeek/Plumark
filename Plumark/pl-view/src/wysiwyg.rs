@@ -1182,17 +1182,22 @@ struct LayoutEnv<'a> {
     pending_hard_break: Option<usize>,
 }
 
-/// Whether the pending hard-break offset falls inside this block's source range.
+/// Whether the pending hard-break offset falls inside this block's source range or one of its
+/// empty hard-break continuation lines.
 fn pending_line_in_block(
     block: &pl_markdown::RenderBlock,
     source: &str,
+    document_lines: &DocumentLines,
     pending: Option<usize>,
 ) -> bool {
     let Some(pending) = pending else {
         return false;
     };
     let end = block.source.end.min(source.len());
-    pending >= block.source.start && pending <= end
+    (pending >= block.source.start && pending <= end)
+        || document_lines
+            .paragraph_continuations(block)
+            .contains(&pending)
 }
 
 /// Split a piece into its part before and after `pending`, preserving styles and measured widths.
@@ -1378,7 +1383,7 @@ fn layout_blocks(
                     && block
                         .details_start
                         .is_some_and(|start| collapsed.contains(&start)))
-                    && pending_line_in_block(block, source, Some(pending))
+                    && pending_line_in_block(block, source, document_lines, Some(pending))
             })
             .max_by(|(_, left), (_, right)| {
                 left.source
@@ -1517,7 +1522,7 @@ fn layout_blocks(
                         4 => 19.0,
                         _ => 17.0,
                     } * pl_theme::font_scale();
-                    let mut lines = inlines(block, source, block_width, font, measurer, false);
+                    let mut lines = inlines(block, source, block_width, font, measurer, 0);
                     let pending_split = pending_here.and_then(|pending| {
                         split_lines_at_pending(&mut lines, pending).map(|index| (pending, index))
                     });
@@ -1586,19 +1591,27 @@ fn layout_blocks(
                 let pending_here = env
                     .pending_hard_break
                     .filter(|_| pending_owner == Some(block_index));
-                let continuation = document_lines
-                    .paragraph_continuation(block)
-                    .filter(|_| pending_here.is_none());
+                let continuations = document_lines.paragraph_continuations(block);
+                let pending_on_continuation = continuations
+                    .iter()
+                    .position(|&offset| Some(offset) == pending_here);
                 let mut lines = inlines(
                     block,
                     source,
                     block_width,
                     pl_theme::body_font_size(),
                     measurer,
-                    continuation.is_some(),
+                    continuations.len(),
                 );
+                // A pending Shift+Enter on an empty continuation line adds one more visual line
+                // below the continuation chain, rather than splitting an earlier text line.
                 let pending_split = pending_here.and_then(|pending| {
-                    split_lines_at_pending(&mut lines, pending).map(|index| (pending, index))
+                    if pending_on_continuation.is_some() {
+                        lines.push(Vec::new());
+                        Some((pending, lines.len() - 1))
+                    } else {
+                        split_lines_at_pending(&mut lines, pending).map(|index| (pending, index))
+                    }
                 });
                 let line_height = pl_theme::wysiwyg_line_height();
                 let paragraph_line_height = pl_theme::wysiwyg_paragraph_line_height();
@@ -1612,23 +1625,40 @@ fn layout_blocks(
                         pl_theme::body_font_size(),
                     );
                 }
-                let trailing = if continuation.is_some() || pending_split.is_some() {
+                // Empty in-paragraph lines (including whitespace-only hard-break lines and
+                // trailing continuations) need zero-width caret anchors so the caret can land there.
+                let empty_offsets = empty_line_offsets(block, source, continuations);
+                let mut empty = empty_offsets.iter().copied();
+                for (index, line) in lines.iter().enumerate() {
+                    if line.is_empty() {
+                        if let Some(offset) = empty.next() {
+                            push_caret_anchor(
+                                &mut result,
+                                block_x,
+                                first_baseline + index as i32 * paragraph_line_height,
+                                pl_theme::body_font_size(),
+                                offset,
+                            );
+                        }
+                    }
+                }
+                let trailing = if !continuations.is_empty() || pending_split.is_some() {
                     0
                 } else {
                     document_lines.trailing_source_lines(block, source)
                 };
                 if trailing > 0
-                    || continuation.is_some()
-                    || (pending_split.is_none() && ends_with_empty_line(&lines))
+                    || (continuations.is_empty()
+                        && pending_split.is_none()
+                        && ends_with_empty_line(&lines))
                 {
                     let line_index = (lines.len() + trailing).saturating_sub(1);
-                    let anchor_offset = continuation.unwrap_or(block.source.end);
                     push_caret_anchor(
                         &mut result,
                         block_x,
                         first_baseline + line_index as i32 * paragraph_line_height,
                         pl_theme::body_font_size(),
-                        anchor_offset,
+                        block.source.end,
                     );
                 }
                 if let Some((pending_offset, line_index)) = pending_split {
@@ -1701,7 +1731,7 @@ fn layout_blocks(
                     block_width - LIST_INDENT as f32,
                     pl_theme::body_font_size(),
                     measurer,
-                    false,
+                    0,
                 );
                 let pending_split = pending_here.and_then(|pending| {
                     split_lines_at_pending(&mut lines, pending).map(|index| (pending, index))
@@ -1812,7 +1842,7 @@ fn layout_blocks(
                     block_width - QUOTE_INDENT as f32,
                     pl_theme::body_font_size(),
                     measurer,
-                    false,
+                    0,
                 );
                 // Empty quote lines have no text; insert them back into the visual lines in source order so that blank lines between inline quotes push
                 // the following paragraph down, instead of only adding height at the block end and letting the caret overlap the next line.
@@ -2605,6 +2635,26 @@ fn push_empty_line(
     *y += pl_theme::wysiwyg_line_height() + 6;
 }
 
+/// Start offsets of blank source lines inside `block` plus its trailing hard-break continuation
+/// lines, in source order, used to anchor zero-width carets on empty visual lines.
+fn empty_line_offsets(
+    block: &pl_markdown::RenderBlock,
+    source: &str,
+    continuations: &[usize],
+) -> Vec<usize> {
+    let start = block.source.start.min(source.len());
+    let end = block.source.end.min(source.len());
+    let inside = &source[start..end];
+    let mut offsets: Vec<usize> = pl_core::source_lines::lines(inside)
+        .filter(|line| line.is_blank(inside) && line.start < inside.len())
+        .map(|line| start + line.start)
+        .collect();
+    offsets.extend_from_slice(continuations);
+    offsets.sort_unstable();
+    offsets.dedup();
+    offsets
+}
+
 /// The parser drops trailing spaces from inline spans, but those bytes still belong to the block's source.
 /// Emit matching zero-width styled characters so the caret can land after the spaces (otherwise no character can be hit).
 fn append_trailing_space_pieces(
@@ -2662,7 +2712,7 @@ fn inlines(
     max_width: f32,
     font: f32,
     measurer: &mut dyn TextMeasurer,
-    hard_break_continuation: bool,
+    continuation_count: usize,
 ) -> Vec<Vec<Piece>> {
     let mut lines = match &block.content {
         BlockContent::Inlines(spans) => wrap_spans(spans, source, max_width, font, measurer),
@@ -2700,7 +2750,7 @@ fn inlines(
     {
         lines.pop();
     }
-    if hard_break_continuation {
+    for _ in 0..continuation_count {
         lines.push(Vec::new());
     }
     lines
@@ -5828,7 +5878,7 @@ mod tests {
     }
 
     #[test]
-    fn trailing_spaces_before_single_separator_do_not_add_line() {
+    fn trailing_spaces_before_single_separator_add_in_paragraph_line() {
         let source = "段落5\n\nd      \n\n段落6";
         let layout = laid(source);
         let baseline = |text: &str| {
@@ -5841,7 +5891,11 @@ mod tests {
         };
         let gap = pl_theme::wysiwyg_line_height() + 6;
         assert_eq!(baseline("d") - baseline("段落5"), gap);
-        assert_eq!(baseline("段落6") - baseline("d"), gap);
+        assert_eq!(
+            baseline("段落6") - baseline("d"),
+            pl_theme::wysiwyg_paragraph_line_height() + gap,
+            "the empty hard-break line stays inside the paragraph"
+        );
     }
 
     #[test]
@@ -5936,6 +5990,82 @@ mod tests {
                 "pending height must match the typed layout for {source:?} @ {pending_offset}"
             );
         }
+    }
+
+    #[test]
+    fn consecutive_hard_break_pending_carets_advance_one_in_paragraph_line() {
+        let rect = RectI::new(0, 0, 600, 400);
+        let mut measurer = rr_text::ApproxMeasurer;
+        // Source and pending caret offsets produced by pressing Shift+Enter three times at
+        // the end of "行1" in "行1\n\n行2".
+        for (source, pending) in [
+            ("行1\n\n行2", "行1".len()),
+            ("行1  \n\n\n行2", "行1  \n".len()),
+            ("行1  \n  \n\n\n行2", "行1  \n  \n".len()),
+        ] {
+            let doc = pl_markdown::parse(source);
+            let layout = layout_with_images(
+                &doc,
+                source,
+                rect,
+                0,
+                &mut measurer,
+                &[],
+                true,
+                &HashSet::new(),
+                Some(pending),
+            );
+            let caret = offset_to_point(&layout, pending).expect("pending caret");
+            let first = layout
+                .spans
+                .iter()
+                .find(|span| span.text == "行1")
+                .expect("first line");
+            let expected_line = match source {
+                "行1\n\n行2" => 1,
+                "行1  \n\n\n行2" => 2,
+                _ => 3,
+            };
+            assert_eq!(
+                caret.x, first.x,
+                "pending caret must stay at the paragraph indent: {source:?}"
+            );
+            assert_eq!(
+                caret.baseline,
+                first.baseline + expected_line * pl_theme::wysiwyg_paragraph_line_height(),
+                "source {source:?} pending {pending}"
+            );
+            assert_eq!(
+                layout.pending_caret.map(|(offset, _)| offset),
+                Some(pending)
+            );
+        }
+    }
+
+    #[test]
+    fn typed_hard_break_chain_keeps_empty_and_text_lines_in_one_paragraph() {
+        let source = "行1  \n  \n  \nX\n\n行2";
+        let layout = laid(source);
+        let baseline = |text: &str| {
+            layout
+                .spans
+                .iter()
+                .find(|span| span.text == text)
+                .unwrap_or_else(|| panic!("missing span: {text}"))
+                .baseline
+        };
+        let empty = offset_to_point(&layout, "行1  \n".len()).expect("first empty line caret");
+        let empty2 =
+            offset_to_point(&layout, "行1  \n  \n".len()).expect("second empty line caret");
+        let step = pl_theme::wysiwyg_paragraph_line_height();
+        assert_eq!(empty.baseline, baseline("行1") + step);
+        assert_eq!(empty2.baseline, empty.baseline + step);
+        assert_eq!(baseline("X"), empty2.baseline + step);
+        assert_eq!(
+            baseline("行2") - baseline("X"),
+            pl_theme::wysiwyg_line_height() + 6,
+            "the next paragraph keeps the normal paragraph gap"
+        );
     }
 
     #[test]

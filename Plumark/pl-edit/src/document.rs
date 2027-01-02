@@ -121,6 +121,23 @@ pub fn paragraph_break_at_cursor(state: &mut Editor) {
 /// source line cannot be confused with a paragraph separator.
 pub fn hard_break_at_cursor(state: &mut Editor) {
     if state.selection_range().is_none() {
+        if let Some(pending) = state.pending_hard_break {
+            if state.wysiwyg_cursor == pending {
+                // A consecutive Shift+Enter materializes the previous visual-only break even
+                // when its line is empty, then opens another visual line at the new caret.
+                state.clear_pending_hard_break();
+                let needs_separator = pl_core::source_lines::is_hard_break_continuation_line(
+                    state.source_str(),
+                    pending,
+                );
+                let insertion = if needs_separator { "  \n\n" } else { "  \n" };
+                state.insert_text_at_byte(pending, insertion);
+                let cursor = pending + "  \n".len();
+                state.set_wysiwyg_cursor(cursor);
+                state.start_pending_hard_break();
+                return;
+            }
+        }
         if state.start_pending_hard_break() {
             return;
         }
@@ -607,6 +624,43 @@ mod tests {
 
             assert_eq!(state.lines, expected);
         }
+    }
+
+    #[test]
+    fn consecutive_shift_enter_materializes_two_spaces_on_every_line() {
+        let mut state = Editor::empty(1);
+        state.lines = vec!["行1".to_owned(), String::new(), "行2".to_owned()].into();
+        state.set_wysiwyg_cursor("行1".len());
+
+        hard_break_at_cursor(&mut state);
+        assert_eq!(state.source_text(), "行1\n\n行2");
+        assert_eq!(state.pending_hard_break, Some("行1".len()));
+
+        hard_break_at_cursor(&mut state);
+        assert_eq!(state.source_text(), "行1  \n\n\n行2");
+        assert_eq!(state.pending_hard_break, Some("行1  \n".len()));
+
+        hard_break_at_cursor(&mut state);
+        assert_eq!(state.source_text(), "行1  \n  \n\n\n行2");
+        assert_eq!(state.pending_hard_break, Some("行1  \n  \n".len()));
+
+        insert_at_cursor(&mut state, "X");
+        assert_eq!(state.source_text(), "行1  \n  \n  \nX\n\n行2");
+        assert_eq!(state.pending_hard_break, None);
+        assert_eq!(
+            state.wysiwyg_cursor,
+            state.source_text().find('X').unwrap() + 'X'.len_utf8()
+        );
+    }
+
+    #[test]
+    fn consecutive_shift_enter_works_on_empty_document() {
+        let mut state = Editor::empty(1);
+        for _ in 0..3 {
+            hard_break_at_cursor(&mut state);
+        }
+        assert_eq!(state.source_text(), "  \n  \n");
+        assert_eq!(state.pending_hard_break, Some("  \n  \n".len()));
     }
 
     #[test]

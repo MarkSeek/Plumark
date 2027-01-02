@@ -1259,9 +1259,17 @@ impl Editor {
                 && !text.contains('\n')
                 && !text.contains('\r')
             {
-                let replacement = format!("  \n{text}");
+                // An empty hard-break continuation before a single paragraph separator needs
+                // an extra newline so the inserted text does not consume that separator.
+                let separator =
+                    source_lines::is_hard_break_continuation_line(self.source_str(), pending);
+                let mut replacement = format!("  \n{text}");
                 let cursor = pending + replacement.len();
+                if separator {
+                    replacement.push('\n');
+                }
                 self.replace_document_range(pending, pending, &replacement);
+                self.set_wysiwyg_cursor(cursor);
                 return cursor;
             }
         }

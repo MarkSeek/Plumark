@@ -10,6 +10,7 @@ use crate::model::{
     InlineSpan, RenderBlock, RenderDoc, SpanStyle,
 };
 use crate::offset::clamp_boundary;
+use pl_core::source_lines::SourceLine;
 use pl_core::LinkInfo;
 use pl_emoji::expand_shortcodes;
 
@@ -930,8 +931,127 @@ impl Builder {
         self.flush_block();
         self.doc.footnotes = self.footnotes;
         resolve_footnote_targets(&mut self.doc);
+        join_hard_break_paragraphs(&mut self.doc.blocks, source);
         self.doc
     }
+}
+
+/// Merge paragraphs joined only by two-space hard-break lines into one visual paragraph.
+///
+/// CommonMark treats a whitespace-only line such as `"  "` as a blank line and therefore
+/// starts a new paragraph after it. WYSIWYG Shift+Enter uses exactly those lines to keep
+/// empty in-paragraph lines in the source, so rejoin the spans with explicit newline
+/// separators to keep all lines of the paragraph on the tighter in-paragraph grid.
+fn join_hard_break_paragraphs(blocks: &mut Vec<RenderBlock>, source: &str) {
+    if !source.contains("  \n") && !source.contains("  \r\n") {
+        return;
+    }
+    let mut index = 0;
+    while index + 1 < blocks.len() {
+        let (Some(left), Some(right)) =
+            (blocks.get(index).cloned(), blocks.get(index + 1).cloned())
+        else {
+            break;
+        };
+        if !matches!(
+            (&left.kind, &left.content, &right.kind, &right.content),
+            (
+                BlockKind::Paragraph,
+                BlockContent::Inlines(_),
+                BlockKind::Paragraph,
+                BlockContent::Inlines(_)
+            )
+        ) || left.quote_depth != right.quote_depth
+            || left.quote_groups != right.quote_groups
+            || left.details_start != right.details_start
+            || left.details_summary != right.details_summary
+            || left.footnote_definition.is_some()
+            || right.footnote_definition.is_some()
+        {
+            index += 1;
+            continue;
+        }
+        let left_end = left.source.end.min(source.len());
+        let right_start = right.source.start.min(source.len());
+        let Some(break_lines) = hard_break_lines_between(source, left_end, right_start) else {
+            index += 1;
+            continue;
+        };
+        let (BlockContent::Inlines(left_spans), BlockContent::Inlines(right_spans)) =
+            (&left.content, &right.content)
+        else {
+            unreachable!()
+        };
+        let mut spans = left_spans.clone();
+        for line in break_lines {
+            spans.push(InlineSpan {
+                text: "\n".to_owned(),
+                style: SpanStyle::PLAIN,
+                source: line.end..line.next,
+                emoji: false,
+                footnote_label: None,
+            });
+        }
+        spans.extend(right_spans.iter().cloned());
+        let merged = RenderBlock {
+            kind: left.kind,
+            content: BlockContent::Inlines(spans),
+            source: left.source.start..right.source.end,
+            quote_depth: left.quote_depth,
+            quote_groups: left.quote_groups,
+            details_start: left.details_start,
+            details_summary: left.details_summary,
+            footnote_definition: left.footnote_definition,
+        };
+        blocks[index] = merged;
+        blocks.remove(index + 1);
+    }
+}
+
+/// Hard-break lines from the end of `left` through `right`, or `None` when the gap is not
+/// made exclusively of two-space blank lines following a hard-break line.
+fn hard_break_lines_between(
+    source: &str,
+    left_end: usize,
+    right_start: usize,
+) -> Option<Vec<SourceLine>> {
+    if left_end > right_start || right_start > source.len() {
+        return None;
+    }
+    let before = &source[..left_end];
+    let last_left = pl_core::source_lines::lines(before)
+        .filter(|line| line.next == left_end && !line.is_blank(before))
+        .last()?;
+    if !last_left.has_hard_break(before) {
+        return None;
+    }
+    let gap = &source[left_end..right_start];
+    if gap.is_empty() {
+        return None;
+    }
+    let mut result = vec![SourceLine {
+        start: last_left.start,
+        end: last_left.end,
+        next: last_left.next,
+    }];
+    let mut has_blank_break = false;
+    for line in pl_core::source_lines::lines(gap) {
+        // `lines` yields an implicit empty final line after a trailing newline; it has no
+        // content or line break of its own and does not describe the gap.
+        if line.start >= gap.len() {
+            break;
+        }
+        if !line.is_blank(gap) || !line.has_hard_break(gap) || line.next > gap.len() {
+            return None;
+        }
+        has_blank_break = true;
+        result.push(SourceLine {
+            start: left_end + line.start,
+            end: left_end + line.end,
+            next: left_end + line.next,
+        });
+    }
+    has_blank_break.then_some(result)
 }
 
 /// Resolves the jump target of each synthesized footnote span once all definitions
