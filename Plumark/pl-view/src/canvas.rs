@@ -31,7 +31,8 @@ pub fn draw_canvas(frame: &mut Frame, state: &AppState, measurer: &mut dyn TextM
         return;
     }
     frame.hit_rect(ids::CANVAS_PANE, viewport);
-    pl_canvas::draw_scene(frame, &state.canvas, viewport, measurer);
+    let dark = pl_theme::current_theme() == pl_theme::Theme::Dark;
+    pl_canvas::draw_scene(frame, &state.canvas, viewport, measurer, dark);
     draw_top_toolbar(frame, state, viewport);
     draw_bottom_controls(frame, state, viewport);
 }

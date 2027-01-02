@@ -499,6 +499,7 @@ impl CanvasState {
                     ));
                     self.selection = vec![id];
                     self.commit();
+                    self.tool = Tool::Select;
                     if tool == Tool::Text {
                         self.begin_text_edit(id);
                     }
@@ -1034,8 +1035,8 @@ mod tests {
     #[test]
     fn marquee_and_delete() {
         let mut canvas = CanvasState::new();
-        canvas.set_tool(Tool::Rect);
         for i in 0..3 {
+            canvas.set_tool(Tool::Rect);
             canvas.pointer_down([i as f64 * 100.0, 0.0], PointerButton::Left, mods());
             canvas.pointer_move([i as f64 * 100.0 + 20.0, 20.0]);
             canvas.pointer_up([i as f64 * 100.0 + 20.0, 20.0]);
@@ -1047,6 +1048,30 @@ mod tests {
         assert_eq!(canvas.selection.len(), 2);
         assert!(canvas.delete_selection());
         assert_eq!(canvas.scene.elements.len(), 1);
+    }
+
+    #[test]
+    fn drawing_a_shape_returns_to_select_tool() {
+        let mut canvas = CanvasState::new();
+        for tool in [
+            Tool::Rect,
+            Tool::Ellipse,
+            Tool::Diamond,
+            Tool::Line,
+            Tool::Arrow,
+            Tool::Freedraw,
+        ] {
+            canvas.set_tool(tool);
+            canvas.pointer_down([10.0, 10.0], PointerButton::Left, mods());
+            canvas.pointer_move([60.0, 40.0]);
+            canvas.pointer_up([60.0, 40.0]);
+            assert_eq!(
+                canvas.tool,
+                Tool::Select,
+                "{tool:?} should return to Select"
+            );
+            assert_eq!(canvas.selection.len(), 1);
+        }
     }
 
     #[test]

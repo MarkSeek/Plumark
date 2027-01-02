@@ -3478,6 +3478,7 @@ pub fn draw(
                     pl_theme::CODE_BLOCK_BG,
                 );
                 if let Some(preview) = &block.canvas {
+                    let dark = pl_theme::current_theme() == pl_theme::Theme::Dark;
                     pl_canvas::draw_preview(
                         frame,
                         preview,
@@ -3488,6 +3489,7 @@ pub fn draw(
                             preview.height as i32,
                         ),
                         measurer,
+                        dark,
                     );
                 }
             }

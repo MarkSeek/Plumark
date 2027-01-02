@@ -19,6 +19,7 @@ pub fn draw_scene(
     canvas: &CanvasState,
     viewport: RectI,
     measurer: &mut dyn TextMeasurer,
+    dark: bool,
 ) {
     draw_with_camera(
         frame,
@@ -28,6 +29,7 @@ pub fn draw_scene(
         Some(canvas),
         false,
         measurer,
+        dark,
     );
 }
 
@@ -37,6 +39,7 @@ pub fn draw_preview(
     preview: &CanvasPreview,
     rect: RectI,
     measurer: &mut dyn TextMeasurer,
+    dark: bool,
 ) {
     draw_with_camera(
         frame,
@@ -46,6 +49,7 @@ pub fn draw_preview(
         None,
         true,
         measurer,
+        dark,
     );
 }
 
@@ -58,6 +62,7 @@ fn draw_with_camera(
     interactive: Option<&CanvasState>,
     preview: bool,
     measurer: &mut dyn TextMeasurer,
+    dark: bool,
 ) {
     if viewport.width <= 0 || viewport.height <= 0 {
         return;
@@ -84,12 +89,20 @@ fn draw_with_camera(
     };
     for index in visible {
         if let Some(element) = scene.elements.get(index) {
-            draw_element(frame, element, camera, measurer, interactive, viewport);
+            draw_element(
+                frame,
+                element,
+                camera,
+                measurer,
+                interactive,
+                viewport,
+                dark,
+            );
         }
     }
 
     if let Some(canvas) = interactive {
-        draw_overlays(frame, canvas, viewport, measurer);
+        draw_overlays(frame, canvas, viewport, measurer, dark);
     }
     frame.pop_clip();
 }
@@ -143,9 +156,10 @@ fn draw_element(
     measurer: &mut dyn TextMeasurer,
     interactive: Option<&CanvasState>,
     viewport: RectI,
+    dark: bool,
 ) {
     let zoom = camera.zoom as f32;
-    let stroke = element.style.stroke_color();
+    let stroke = element.style.stroke_color(dark);
     let thickness = (element.style.stroke_width * zoom).clamp(0.75, 24.0);
     match &element.kind {
         ElementKind::Text {
@@ -228,7 +242,7 @@ fn draw_element(
                 outline = sketch_points(&outline, element.id, 0.55);
             }
             let screen = transform(&outline, camera);
-            if let Some(fill) = element.style.fill_color() {
+            if let Some(fill) = element.style.fill_color(dark) {
                 if matches!(
                     kind,
                     ElementKind::Rect { .. }
@@ -271,6 +285,7 @@ fn draw_overlays(
     canvas: &CanvasState,
     viewport: RectI,
     measurer: &mut dyn TextMeasurer,
+    dark: bool,
 ) {
     let accent = crate::theme::ACCENT;
     if let Some(bounds) = canvas.selection_bounds() {
@@ -339,7 +354,15 @@ fn draw_overlays(
         } => {
             if let Some(kind) = build_element_kind(*tool, *start, *current, points) {
                 let preview = CanvasElement::new(0, kind, canvas.style.element_style());
-                draw_element(frame, &preview, &canvas.camera, measurer, None, viewport);
+                draw_element(
+                    frame,
+                    &preview,
+                    &canvas.camera,
+                    measurer,
+                    None,
+                    viewport,
+                    dark,
+                );
             }
         }
         _ => {}

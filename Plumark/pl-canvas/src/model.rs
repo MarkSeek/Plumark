@@ -91,14 +91,15 @@ impl Default for ElementStyle {
 }
 
 impl ElementStyle {
-    /// Convert the packed stroke color into an engine color.
-    pub fn stroke_color(self) -> Color {
-        self.with_opacity(Color::from_rgba_u32(self.stroke))
+    /// Convert the packed stroke color into an engine color for the active canvas background.
+    pub fn stroke_color(self, dark: bool) -> Color {
+        let stroke = crate::theme::resolve_stroke(self.stroke, dark);
+        self.with_opacity(Color::from_rgba_u32(stroke))
     }
 
     /// Convert the packed fill color into an engine color, if filled.
-    pub fn fill_color(self) -> Option<Color> {
-        self.fill
+    pub fn fill_color(self, dark: bool) -> Option<Color> {
+        crate::theme::resolve_fill(self.fill, dark)
             .map(|value| self.with_opacity(Color::from_rgba_u32(value)))
     }
 
@@ -519,4 +520,32 @@ pub fn rect_to_bounds(rect: Rect) -> (Point, Point) {
         [rect.x as f64, rect.y as f64],
         [(rect.x + rect.width) as f64, (rect.y + rect.height) as f64],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_stroke_is_light_on_dark_canvas_and_dark_on_light_canvas() {
+        let style = ElementStyle::default();
+        let dark = style.stroke_color(true);
+        let light = style.stroke_color(false);
+        assert_eq!(
+            dark,
+            Color::from_rgba_u32(crate::theme::STROKE_PALETTE_DARK[0])
+        );
+        assert_eq!(light, Color::from_rgba_u32(STROKE_PALETTE[0]));
+        assert!(dark.r > 200 && dark.g > 200 && dark.b > 200);
+        assert!(light.r < 60 && light.g < 60 && light.b < 60);
+    }
+
+    #[test]
+    fn opacity_is_applied_after_theme_color_resolution() {
+        let mut style = ElementStyle::default();
+        style.opacity = 50;
+        let dark = style.stroke_color(true);
+        assert_eq!((dark.r, dark.g, dark.b), (0xe3, 0xe3, 0xe3));
+        assert_eq!(dark.a, 127);
+    }
 }

@@ -43,6 +43,7 @@ pub fn draw_canvas_properties_card(
             pl_theme::BORDER,
         );
         let style = state.canvas.style;
+        let dark = pl_theme::current_theme() == pl_theme::Theme::Dark;
         let mut row_y = card.y + CARD_TOP_PAD;
 
         section_label(frame, card, row_y, "STROKE");
@@ -54,7 +55,7 @@ pub fn draw_canvas_properties_card(
                 frame,
                 rect,
                 id,
-                Some(color),
+                Some(pl_canvas::theme::resolve_stroke(color, dark)),
                 style.stroke == color,
                 state.is_hovered(id),
             );
@@ -71,7 +72,7 @@ pub fn draw_canvas_properties_card(
                 frame,
                 rect,
                 id,
-                color,
+                pl_canvas::theme::resolve_fill(color, dark),
                 style.fill == color,
                 state.is_hovered(id),
             );
