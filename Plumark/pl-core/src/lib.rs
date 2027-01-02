@@ -516,6 +516,7 @@ pub enum ViewMode {
     Source,
     Split,
     Wysiwyg,
+    Canvas,
 }
 
 impl ViewMode {
@@ -523,7 +524,7 @@ impl ViewMode {
     pub fn default_pane(self) -> EditorPane {
         match self {
             ViewMode::Source | ViewMode::Split => EditorPane::Source,
-            ViewMode::Wysiwyg => EditorPane::Wysiwyg,
+            ViewMode::Wysiwyg | ViewMode::Canvas => EditorPane::Wysiwyg,
         }
     }
 
@@ -533,6 +534,7 @@ impl ViewMode {
             ViewMode::Source => "Source",
             ViewMode::Split => "Split",
             ViewMode::Wysiwyg => "Visual",
+            ViewMode::Canvas => "Canvas",
         }
     }
 }
@@ -1716,6 +1718,8 @@ pub struct AppState {
     pub modifiers: KeyModifiers,
 
     pub mode: ViewMode,
+    /// Infinite-canvas workspace shared across documents.
+    pub canvas: pl_canvas::CanvasState,
     pub docs: Vec<mock::Doc>,
     /// Revision bumped whenever `docs` content, paths, or titles change.
     pub docs_revision: u64,
@@ -1868,6 +1872,7 @@ impl AppState {
             resize_cursor: false,
             modifiers: KeyModifiers::default(),
             mode: ViewMode::Wysiwyg,
+            canvas: pl_canvas::CanvasState::new(),
             docs,
             docs_revision: 0,
             derived_cache: RefCell::new(None),
@@ -3523,7 +3528,8 @@ impl AppState {
         let next = match self.mode {
             ViewMode::Source => ViewMode::Split,
             ViewMode::Split => ViewMode::Wysiwyg,
-            ViewMode::Wysiwyg => ViewMode::Source,
+            ViewMode::Wysiwyg => ViewMode::Canvas,
+            ViewMode::Canvas => ViewMode::Source,
         };
         self.set_mode(next);
     }
@@ -6449,9 +6455,11 @@ mod tests {
     }
 
     #[test]
-    fn mode_cycle_visits_all_three_modes() {
+    fn mode_cycle_visits_all_four_modes() {
         let mut state = AppState::default();
         assert_eq!(state.mode, ViewMode::Wysiwyg);
+        state.toggle_mode();
+        assert_eq!(state.mode, ViewMode::Canvas);
         state.toggle_mode();
         assert_eq!(state.mode, ViewMode::Source);
         state.toggle_mode();

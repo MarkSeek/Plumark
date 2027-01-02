@@ -1,0 +1,1001 @@
+//! Interactive canvas state machine: pan/zoom, drawing, selection, editing, undo/redo.
+
+use std::cell::{Ref, RefCell};
+use std::path::PathBuf;
+
+use rr_core::RectI;
+use rr_input::{KeyModifiers, PointerButton};
+
+use crate::geometry::{aabb_of_points, apply_resize, hit_resize_handle, kind_aabb, translate_kind};
+use crate::model::{
+    CanvasCamera, CanvasDrag, CanvasScene, CanvasStyle, ElementKind, Point, ResizeHandle, Tool,
+    FILL_PALETTE, STROKE_PALETTE, WIDTH_PALETTE,
+};
+use crate::serialize::{from_json, to_fenced_block, to_json};
+use crate::spatial::ElementIndex;
+
+/// Maximum number of undo snapshots kept in memory.
+const UNDO_LIMIT: usize = 100;
+
+/// Active in-canvas text element being edited.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanvasTextEditor {
+    pub element_id: u64,
+    pub text: String,
+    pub cursor: usize,
+}
+
+/// Complete state of the infinite canvas workspace.
+#[derive(Debug)]
+pub struct CanvasState {
+    pub scene: CanvasScene,
+    pub camera: CanvasCamera,
+    pub tool: Tool,
+    pub selection: Vec<u64>,
+    pub style: CanvasStyle,
+    pub drag: CanvasDrag,
+    pub text_editor: Option<CanvasTextEditor>,
+    pub preedit: String,
+    pub show_grid: bool,
+    pub json_path: Option<PathBuf>,
+    pub space_held: bool,
+    /// Last known logical-screen pointer position, used to place typed text.
+    pub last_screen: Point,
+    /// Bumped on committed scene mutations so the `rstar` index rebuilds lazily.
+    pub revision: u64,
+    undo: Vec<CanvasScene>,
+    redo: Vec<CanvasScene>,
+    index: RefCell<ElementIndex>,
+}
+
+impl Clone for CanvasState {
+    fn clone(&self) -> Self {
+        Self {
+            scene: self.scene.clone(),
+            camera: self.camera,
+            tool: self.tool,
+            selection: self.selection.clone(),
+            style: self.style,
+            drag: self.drag.clone(),
+            text_editor: self.text_editor.clone(),
+            preedit: self.preedit.clone(),
+            show_grid: self.show_grid,
+            json_path: self.json_path.clone(),
+            space_held: self.space_held,
+            last_screen: self.last_screen,
+            revision: self.revision,
+            undo: self.undo.clone(),
+            redo: self.redo.clone(),
+            index: RefCell::new(ElementIndex::new(&self.scene, self.revision)),
+        }
+    }
+}
+
+impl Default for CanvasState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CanvasState {
+    pub fn new() -> Self {
+        let scene = CanvasScene::new();
+        let index = RefCell::new(ElementIndex::new(&scene, 0));
+        Self {
+            scene,
+            camera: CanvasCamera::default(),
+            tool: Tool::Select,
+            selection: Vec::new(),
+            style: CanvasStyle::default(),
+            drag: CanvasDrag::None,
+            text_editor: None,
+            preedit: String::new(),
+            show_grid: true,
+            json_path: None,
+            space_held: false,
+            last_screen: [0.0, 0.0],
+            revision: 0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            index,
+        }
+    }
+
+    /// Borrow the spatial index, refreshing it if the scene revision changed.
+    pub fn index(&self) -> Ref<'_, ElementIndex> {
+        {
+            let mut index = self.index.borrow_mut();
+            index.ensure(&self.scene, self.revision);
+        }
+        self.index.borrow()
+    }
+
+    fn commit(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.index.borrow_mut().ensure(&self.scene, self.revision);
+    }
+
+    fn push_undo(&mut self) {
+        self.undo.push(self.scene.clone());
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Undo the last committed scene mutation.
+    pub fn undo(&mut self) -> bool {
+        let Some(previous) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(self.scene.clone());
+        self.scene = previous;
+        self.selection.retain(|id| self.scene.get(*id).is_some());
+        self.finish_text_edit();
+        self.commit();
+        true
+    }
+
+    /// Redo the last undone scene mutation.
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(self.scene.clone());
+        self.scene = next;
+        self.selection.retain(|id| self.scene.get(*id).is_some());
+        self.finish_text_edit();
+        self.commit();
+        true
+    }
+
+    pub fn set_tool(&mut self, tool: Tool) {
+        if self.tool == tool {
+            return;
+        }
+        self.finish_text_edit();
+        self.drag = CanvasDrag::None;
+        self.tool = tool;
+        if tool != Tool::Select {
+            self.selection.clear();
+        }
+    }
+
+    pub fn set_stroke_index(&mut self, index: usize) {
+        if let Some(&color) = STROKE_PALETTE.get(index) {
+            self.style.stroke = color;
+            self.apply_style_to_selection();
+        }
+    }
+
+    pub fn set_fill_index(&mut self, index: usize) {
+        if index < FILL_PALETTE.len() {
+            self.style.fill = FILL_PALETTE[index];
+            self.apply_style_to_selection();
+        }
+    }
+
+    pub fn set_width_index(&mut self, index: usize) {
+        if let Some(&width) = WIDTH_PALETTE.get(index) {
+            self.style.stroke_width = width;
+            self.apply_style_to_selection();
+        }
+    }
+
+    fn apply_style_to_selection(&mut self) {
+        if self.selection.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let style = self.style.element_style();
+        for element in &mut self.scene.elements {
+            if self.selection.contains(&element.id) {
+                element.style = style;
+            }
+        }
+        self.commit();
+    }
+
+    /// Topmost element id under a logical screen point, using `rstar`.
+    pub fn hit_test(&self, screen_point: Point) -> Option<u64> {
+        let world = self.camera.screen_to_world(screen_point);
+        let tolerance = 6.0 / self.camera.zoom.max(0.1);
+        self.index()
+            .hit(&self.scene, world, tolerance)
+            .and_then(|i| self.scene.elements.get(i))
+            .map(|e| e.id)
+    }
+
+    /// Resize handle under a logical screen point for the single selected element.
+    pub fn resize_handle_at(&self, screen_point: Point) -> Option<(u64, ResizeHandle)> {
+        if self.selection.len() != 1 {
+            return None;
+        }
+        let id = self.selection[0];
+        let element = self.scene.get(id)?;
+        hit_resize_handle(element, &self.camera, screen_point).map(|handle| (id, handle))
+    }
+
+    /// Indices of visible elements in z-order, queried from `rstar`.
+    pub fn visible_indices(&self, viewport: RectI) -> Vec<usize> {
+        self.index()
+            .visible(&self.scene, self.camera.world_viewport(viewport))
+    }
+
+    /// Begin an interaction at `screen_point`.
+    pub fn pointer_down(
+        &mut self,
+        screen_point: Point,
+        button: PointerButton,
+        modifiers: KeyModifiers,
+    ) -> bool {
+        self.last_screen = screen_point;
+        if self.text_editor.is_some() {
+            self.finish_text_edit();
+        }
+        if button == PointerButton::Middle
+            || self.tool == Tool::Hand
+            || self.space_held
+            || button == PointerButton::Right
+        {
+            self.drag = CanvasDrag::Pan {
+                last_screen: screen_point,
+            };
+            return true;
+        }
+        if button != PointerButton::Left {
+            return false;
+        }
+        let world = self.camera.screen_to_world(screen_point);
+        match self.tool {
+            Tool::Hand => {
+                self.drag = CanvasDrag::Pan {
+                    last_screen: screen_point,
+                };
+            }
+            Tool::Select => {
+                if let Some((id, handle)) = self.resize_handle_at(screen_point) {
+                    let original = self.scene.get(id).map(|e| e.kind.clone());
+                    if let Some(original) = original {
+                        self.push_undo();
+                        self.drag = CanvasDrag::Resize {
+                            handle,
+                            element_id: id,
+                            original,
+                            start: world,
+                        };
+                        return true;
+                    }
+                }
+                if let Some(id) = self.hit_test(screen_point) {
+                    if modifiers.shift {
+                        if let Some(pos) = self.selection.iter().position(|&s| s == id) {
+                            self.selection.remove(pos);
+                        } else {
+                            self.selection.push(id);
+                        }
+                        return true;
+                    }
+                    if !self.selection.contains(&id) {
+                        self.selection = vec![id];
+                    }
+                    let originals = self
+                        .scene
+                        .elements
+                        .iter()
+                        .filter(|e| self.selection.contains(&e.id))
+                        .map(|e| (e.id, e.kind.clone()))
+                        .collect();
+                    self.push_undo();
+                    self.drag = CanvasDrag::Move {
+                        start: world,
+                        originals,
+                    };
+                } else {
+                    if !modifiers.shift {
+                        self.selection.clear();
+                    }
+                    self.drag = CanvasDrag::Marquee {
+                        start: world,
+                        current: world,
+                        additive: modifiers.shift,
+                        base_selection: self.selection.clone(),
+                    };
+                }
+            }
+            Tool::Text => {
+                let id = self.begin_text_element(world);
+                self.tool = Tool::Select;
+                self.selection = vec![id];
+            }
+            tool => {
+                self.drag = CanvasDrag::Draw {
+                    tool,
+                    start: world,
+                    current: world,
+                    points: vec![world],
+                };
+            }
+        }
+        true
+    }
+
+    /// Continue an active interaction; return whether the view changed.
+    pub fn pointer_move(&mut self, screen_point: Point) -> bool {
+        self.last_screen = screen_point;
+        match &mut self.drag {
+            CanvasDrag::None => false,
+            CanvasDrag::Pan { last_screen } => {
+                let dx = screen_point[0] - last_screen[0];
+                let dy = screen_point[1] - last_screen[1];
+                self.camera.pan_by(dx, dy);
+                *last_screen = screen_point;
+                true
+            }
+            CanvasDrag::Draw {
+                tool,
+                current,
+                points,
+                ..
+            } => {
+                let world = self.camera.screen_to_world(screen_point);
+                *current = world;
+                if *tool == Tool::Freedraw {
+                    let last = points.last().copied().unwrap_or(world);
+                    if (world[0] - last[0]).hypot(world[1] - last[1])
+                        >= 1.5 / self.camera.zoom.max(0.1)
+                    {
+                        points.push(world);
+                    }
+                }
+                true
+            }
+            CanvasDrag::Move { start, originals } => {
+                let world = self.camera.screen_to_world(screen_point);
+                let dx = world[0] - start[0];
+                let dy = world[1] - start[1];
+                for (id, original) in originals.iter() {
+                    if let Some(element) = self.scene.get_mut(*id) {
+                        element.kind = original.clone();
+                        translate_kind(&mut element.kind, dx, dy);
+                    }
+                }
+                true
+            }
+            CanvasDrag::Resize {
+                handle,
+                element_id,
+                original,
+                ..
+            } => {
+                let world = self.camera.screen_to_world(screen_point);
+                if let Some(element) = self.scene.get_mut(*element_id) {
+                    element.kind = apply_resize(original, *handle, world);
+                }
+                true
+            }
+            CanvasDrag::Marquee {
+                start,
+                current,
+                additive,
+                base_selection,
+            } => {
+                let world = self.camera.screen_to_world(screen_point);
+                *current = world;
+                let bounds = (
+                    [start[0].min(world[0]), start[1].min(world[1])],
+                    [start[0].max(world[0]), start[1].max(world[1])],
+                );
+                let mut selected = if *additive {
+                    base_selection.clone()
+                } else {
+                    Vec::new()
+                };
+                for index in self.index().in_rect(&self.scene, bounds) {
+                    if let Some(id) = self.scene.elements.get(index).map(|e| e.id) {
+                        if !selected.contains(&id) {
+                            selected.push(id);
+                        }
+                    }
+                }
+                self.selection = selected;
+                true
+            }
+        }
+    }
+
+    /// Finish an interaction and commit any scene mutation.
+    pub fn pointer_up(&mut self, _screen_point: Point) -> bool {
+        let drag = std::mem::replace(&mut self.drag, CanvasDrag::None);
+        match drag {
+            CanvasDrag::Draw {
+                tool,
+                start,
+                current,
+                points,
+            } => {
+                let kind = build_element_kind(tool, start, current, &points);
+                if let Some(kind) = kind {
+                    self.push_undo();
+                    let id = self.scene.next_id();
+                    self.scene.push(crate::model::CanvasElement::new(
+                        id,
+                        kind,
+                        self.style.element_style(),
+                    ));
+                    self.selection = vec![id];
+                    self.commit();
+                    if tool == Tool::Text {
+                        self.begin_text_edit(id);
+                    }
+                    return true;
+                }
+                false
+            }
+            CanvasDrag::Move { .. } | CanvasDrag::Resize { .. } => {
+                self.commit();
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Zoom around the pointer (or pan horizontally with Shift).
+    pub fn wheel(&mut self, screen_point: Point, delta: f32, modifiers: KeyModifiers) -> bool {
+        if modifiers.shift && !modifiers.control {
+            self.camera.pan_by(-delta as f64, 0.0);
+        } else {
+            let factor = (-delta * 0.0015).clamp(-0.4, 0.4);
+            self.camera.zoom_at(screen_point, (1.0 + factor) as f64);
+        }
+        true
+    }
+
+    pub fn zoom_by(&mut self, viewport: RectI, factor: f64) {
+        let center = [
+            viewport.x as f64 + viewport.width as f64 * 0.5,
+            viewport.y as f64 + viewport.height as f64 * 0.5,
+        ];
+        self.camera.zoom_at(center, factor);
+    }
+
+    pub fn fit_to_content(&mut self, viewport: RectI) {
+        if let Some(bounds) = crate::geometry::scene_bounds(&self.scene) {
+            self.camera.fit(bounds, viewport, 48.0);
+        } else {
+            self.camera = CanvasCamera::default();
+        }
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        if self.selection.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        self.scene.remove_ids(&self.selection);
+        self.selection.clear();
+        self.finish_text_edit();
+        self.commit();
+        true
+    }
+
+    pub fn duplicate_selection(&mut self) -> bool {
+        if self.selection.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        let mut new_ids = Vec::new();
+        let mut next_id = self.scene.next_id();
+        let originals: Vec<_> = self
+            .scene
+            .elements
+            .iter()
+            .filter(|e| self.selection.contains(&e.id))
+            .cloned()
+            .collect();
+        for mut element in originals {
+            translate_kind(&mut element.kind, 20.0, 20.0);
+            element.id = next_id;
+            next_id += 1;
+            new_ids.push(element.id);
+            self.scene.push(element);
+        }
+        self.selection = new_ids;
+        self.commit();
+        true
+    }
+
+    pub fn select_all(&mut self) -> bool {
+        if self.scene.elements.is_empty() {
+            return false;
+        }
+        self.selection = self.scene.elements.iter().map(|e| e.id).collect();
+        true
+    }
+
+    /// Keyboard shortcuts and text editing; `text` is the printable character from winit.
+    pub fn key_down(&mut self, key: &str, modifiers: KeyModifiers, text: Option<&str>) -> bool {
+        if self.text_editor.is_some() {
+            return self.text_editor_key(key, text);
+        }
+        let lower = key.to_ascii_lowercase();
+        if modifiers.control || modifiers.meta {
+            match lower.as_str() {
+                "z" => {
+                    if modifiers.shift {
+                        return self.redo();
+                    }
+                    return self.undo();
+                }
+                "y" => return self.redo(),
+                "d" => return self.duplicate_selection(),
+                "a" => return self.select_all(),
+                "0" => {
+                    self.camera.zoom = 1.0;
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        match key {
+            "Delete" | "Backspace" => self.delete_selection(),
+            "Escape" => {
+                self.drag = CanvasDrag::None;
+                self.selection.clear();
+                self.set_tool(Tool::Select);
+                true
+            }
+            _ => {
+                if let Some(tool) = Tool::ALL
+                    .iter()
+                    .copied()
+                    .find(|t| t.shortcut().eq_ignore_ascii_case(&lower))
+                {
+                    self.set_tool(tool);
+                    return true;
+                }
+                if let Some(ch) = text {
+                    if ch.chars().count() == 1 && !ch.chars().next().is_some_and(|c| c.is_control())
+                    {
+                        let world = self.camera.screen_to_world(self.last_screen);
+                        let id = self.begin_text_element_at(world, ch);
+                        self.selection = vec![id];
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    pub fn key_up(&mut self, key: &str) {
+        if key == " " || key == "Space" {
+            self.space_held = false;
+            if matches!(self.drag, CanvasDrag::Pan { .. }) && !matches!(self.tool, Tool::Hand) {
+                self.drag = CanvasDrag::None;
+            }
+        }
+    }
+
+    pub fn set_space_held(&mut self, held: bool) {
+        self.space_held = held;
+    }
+
+    /// Insert printable text into the active text element.
+    pub fn input_text(&mut self, text: &str) -> bool {
+        let Some(editor) = &mut self.text_editor else {
+            return false;
+        };
+        if text.is_empty() {
+            return false;
+        }
+        let byte = editor.cursor.min(editor.text.len());
+        editor.text.insert_str(byte, text);
+        editor.cursor = byte + text.len();
+        self.sync_text_element();
+        true
+    }
+
+    pub fn ime_preedit(&mut self, text: &str) {
+        self.preedit = text.to_owned();
+    }
+
+    pub fn ime_commit(&mut self, text: &str) -> bool {
+        self.preedit.clear();
+        self.input_text(text)
+    }
+
+    pub fn set_preedit(&mut self, text: &str) {
+        self.preedit = text.to_owned();
+    }
+
+    /// Finish editing a text element, removing it if left empty.
+    pub fn finish_text_edit(&mut self) {
+        self.preedit.clear();
+        let Some(editor) = self.text_editor.take() else {
+            return;
+        };
+        if editor.text.trim().is_empty() {
+            self.scene.remove_ids(&[editor.element_id]);
+            self.selection.retain(|&id| id != editor.element_id);
+            self.commit();
+        }
+    }
+
+    pub fn text_editor(&self) -> Option<&CanvasTextEditor> {
+        self.text_editor.as_ref()
+    }
+
+    /// Replace the scene with one parsed from JSON.
+    pub fn load_json(&mut self, input: &str) -> Result<(), String> {
+        let scene = from_json(input)?;
+        self.finish_text_edit();
+        self.push_undo();
+        self.scene = scene;
+        self.selection.clear();
+        self.drag = CanvasDrag::None;
+        self.commit();
+        self.fit_to_content(RectI::new(0, 0, 800, 600));
+        Ok(())
+    }
+
+    pub fn to_json(&self) -> String {
+        to_json(&self.scene)
+    }
+
+    pub fn to_fenced_block(&self) -> String {
+        to_fenced_block(&self.scene)
+    }
+
+    /// Bounds of the current selection in world coordinates, if any.
+    pub fn selection_bounds(&self) -> Option<(Point, Point)> {
+        let mut result: Option<(Point, Point)> = None;
+        for element in &self.scene.elements {
+            if !self.selection.contains(&element.id) {
+                continue;
+            }
+            let (lower, upper) = kind_aabb(&element.kind);
+            result = Some(match result {
+                None => (lower, upper),
+                Some((old_lower, old_upper)) => (
+                    [old_lower[0].min(lower[0]), old_lower[1].min(lower[1])],
+                    [old_upper[0].max(upper[0]), old_upper[1].max(upper[1])],
+                ),
+            });
+        }
+        result
+    }
+
+    fn begin_text_element(&mut self, world: Point) -> u64 {
+        self.begin_text_element_at(world, "")
+    }
+
+    fn begin_text_element_at(&mut self, world: Point, initial: &str) -> u64 {
+        self.push_undo();
+        let id = self.scene.next_id();
+        let style = self.style.element_style();
+        let text = initial.to_owned();
+        let width = text_bounds(&text, self.style.font_size).0;
+        let height = text_bounds(&text, self.style.font_size).1;
+        self.scene.push(crate::model::CanvasElement::new(
+            id,
+            ElementKind::Text {
+                x: world[0],
+                y: world[1],
+                width,
+                height,
+                font_size: self.style.font_size,
+                text,
+            },
+            style,
+        ));
+        self.commit();
+        self.begin_text_edit(id);
+        id
+    }
+
+    fn begin_text_edit(&mut self, id: u64) {
+        let text = self
+            .scene
+            .get(id)
+            .and_then(|e| match &e.kind {
+                ElementKind::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.text_editor = Some(CanvasTextEditor {
+            element_id: id,
+            cursor: text.len(),
+            text,
+        });
+    }
+
+    fn text_editor_key(&mut self, key: &str, text: Option<&str>) -> bool {
+        match key {
+            "Escape" | "Enter" => {
+                self.finish_text_edit();
+                true
+            }
+            "Backspace" => {
+                if let Some(editor) = &mut self.text_editor {
+                    let cursor = editor.cursor.min(editor.text.len());
+                    if cursor > 0 {
+                        let prev = editor.text[..cursor]
+                            .char_indices()
+                            .next_back()
+                            .map(|(i, _)| i)
+                            .unwrap_or(0);
+                        editor.text.drain(prev..cursor);
+                        editor.cursor = prev;
+                        self.sync_text_element();
+                    }
+                }
+                true
+            }
+            "Delete" => {
+                if let Some(editor) = &mut self.text_editor {
+                    let cursor = editor.cursor.min(editor.text.len());
+                    if cursor < editor.text.len() {
+                        let next = editor.text[cursor..]
+                            .char_indices()
+                            .nth(1)
+                            .map(|(i, _)| cursor + i)
+                            .unwrap_or(editor.text.len());
+                        editor.text.drain(cursor..next);
+                        self.sync_text_element();
+                    }
+                }
+                true
+            }
+            "ArrowLeft" => {
+                if let Some(editor) = &mut self.text_editor {
+                    let cursor = editor.cursor.min(editor.text.len());
+                    editor.cursor = editor.text[..cursor]
+                        .char_indices()
+                        .next_back()
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                }
+                true
+            }
+            "ArrowRight" => {
+                if let Some(editor) = &mut self.text_editor {
+                    editor.cursor = editor.text[editor.cursor..]
+                        .char_indices()
+                        .nth(1)
+                        .map(|(i, _)| editor.cursor + i)
+                        .unwrap_or(editor.text.len());
+                }
+                true
+            }
+            _ => {
+                if let Some(ch) = text {
+                    self.input_text(ch)
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn sync_text_element(&mut self) {
+        let Some(editor) = &self.text_editor else {
+            return;
+        };
+        let font_size = self.style.font_size;
+        let (width, height) = text_bounds(&editor.text, font_size);
+        if let Some(element) = self.scene.get_mut(editor.element_id) {
+            if let ElementKind::Text {
+                width: w,
+                height: h,
+                text: t,
+                ..
+            } = &mut element.kind
+            {
+                *w = width;
+                *h = height;
+                *t = editor.text.clone();
+            }
+        }
+        self.commit();
+    }
+}
+
+fn text_bounds(text: &str, font_size: f32) -> (f64, f64) {
+    let lines = text.lines().count().max(1) as f64;
+    let longest = text
+        .lines()
+        .map(str::chars)
+        .map(Iterator::count)
+        .max()
+        .unwrap_or(0) as f64;
+    (
+        (longest * font_size as f64 * 0.62).max(16.0),
+        lines * font_size as f64 * 1.35,
+    )
+}
+
+pub(crate) fn build_element_kind(
+    tool: Tool,
+    start: Point,
+    current: Point,
+    points: &[Point],
+) -> Option<ElementKind> {
+    match tool {
+        Tool::Rect | Tool::Ellipse | Tool::Diamond => {
+            let x = start[0].min(current[0]);
+            let y = start[1].min(current[1]);
+            let w = (current[0] - start[0]).abs();
+            let h = (current[1] - start[1]).abs();
+            if w < 3.0 && h < 3.0 {
+                return None;
+            }
+            let w = w.max(4.0);
+            let h = h.max(4.0);
+            Some(match tool {
+                Tool::Rect => ElementKind::Rect { x, y, w, h },
+                Tool::Ellipse => ElementKind::Ellipse { x, y, w, h },
+                _ => ElementKind::Diamond { x, y, w, h },
+            })
+        }
+        Tool::Line | Tool::Arrow => {
+            if (current[0] - start[0]).hypot(current[1] - start[1]) < 3.0 {
+                return None;
+            }
+            Some(if tool == Tool::Line {
+                ElementKind::Line {
+                    start,
+                    end: current,
+                }
+            } else {
+                ElementKind::Arrow {
+                    start,
+                    end: current,
+                }
+            })
+        }
+        Tool::Freedraw => {
+            let pts = if points.is_empty() {
+                vec![start, current]
+            } else {
+                points.to_vec()
+            };
+            let (lower, upper) = aabb_of_points(&pts);
+            if (upper[0] - lower[0]).hypot(upper[1] - lower[1]) < 1.0 && pts.len() < 2 {
+                return None;
+            }
+            Some(ElementKind::Freedraw { points: pts })
+        }
+        Tool::Text => Some(ElementKind::Text {
+            x: start[0],
+            y: start[1],
+            width: 16.0,
+            height: 27.0,
+            font_size: 20.0,
+            text: String::new(),
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rr_input::KeyModifiers;
+
+    fn mods() -> KeyModifiers {
+        KeyModifiers {
+            shift: false,
+            control: false,
+            alt: false,
+            meta: false,
+        }
+    }
+
+    #[test]
+    fn draw_select_move_undo_redo() {
+        let mut canvas = CanvasState::new();
+        canvas.set_tool(Tool::Rect);
+        assert!(canvas.pointer_down([10.0, 10.0], PointerButton::Left, mods()));
+        assert!(canvas.pointer_move([110.0, 60.0]));
+        assert!(canvas.pointer_up([110.0, 60.0]));
+        assert_eq!(canvas.scene.elements.len(), 1);
+        assert_eq!(canvas.selection.len(), 1);
+        let id = canvas.selection[0];
+        assert_eq!(canvas.hit_test([10.0, 30.0]), Some(id));
+
+        canvas.set_tool(Tool::Select);
+        assert!(canvas.pointer_down([10.0, 30.0], PointerButton::Left, mods()));
+        assert!(canvas.pointer_move([40.0, 40.0]));
+        assert!(canvas.pointer_up([80.0, 40.0]));
+        let (lower, _) = kind_aabb(&canvas.scene.get(id).unwrap().kind);
+        assert!((lower[0] - 40.0).abs() < 1e-6);
+
+        assert!(canvas.undo());
+        let (lower, _) = kind_aabb(&canvas.scene.get(id).unwrap().kind);
+        assert!((lower[0] - 10.0).abs() < 1e-6);
+        assert!(canvas.redo());
+        let (lower, _) = kind_aabb(&canvas.scene.get(id).unwrap().kind);
+        assert!((lower[0] - 40.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resize_via_handle() {
+        let mut canvas = CanvasState::new();
+        canvas.set_tool(Tool::Rect);
+        canvas.pointer_down([0.0, 0.0], PointerButton::Left, mods());
+        canvas.pointer_move([50.0, 50.0]);
+        canvas.pointer_up([50.0, 50.0]);
+        let id = canvas.scene.elements[0].id;
+        canvas.set_tool(Tool::Select);
+        assert_eq!(
+            canvas.resize_handle_at([50.0, 50.0]),
+            Some((id, ResizeHandle::Se))
+        );
+        canvas.pointer_down([50.0, 50.0], PointerButton::Left, mods());
+        canvas.pointer_move([100.0, 80.0]);
+        canvas.pointer_up([100.0, 80.0]);
+        let (_, upper) = kind_aabb(&canvas.scene.elements[0].kind);
+        assert_eq!(upper, [100.0, 80.0]);
+    }
+
+    #[test]
+    fn pan_and_zoom_at_cursor() {
+        let mut canvas = CanvasState::new();
+        canvas.pointer_down([100.0, 100.0], PointerButton::Middle, mods());
+        canvas.pointer_move([150.0, 130.0]);
+        canvas.pointer_up([150.0, 130.0]);
+        assert_eq!(
+            (canvas.camera.offset_x, canvas.camera.offset_y),
+            (50.0, 30.0)
+        );
+        let world_before = canvas.camera.screen_to_world([300.0, 200.0]);
+        canvas.wheel([300.0, 200.0], -100.0, mods());
+        let world_after = canvas.camera.screen_to_world([300.0, 200.0]);
+        assert!((world_before[0] - world_after[0]).abs() < 1e-6);
+        assert!((world_before[1] - world_after[1]).abs() < 1e-6);
+        assert!(canvas.camera.zoom > 1.0);
+    }
+
+    #[test]
+    fn marquee_and_delete() {
+        let mut canvas = CanvasState::new();
+        canvas.set_tool(Tool::Rect);
+        for i in 0..3 {
+            canvas.pointer_down([i as f64 * 100.0, 0.0], PointerButton::Left, mods());
+            canvas.pointer_move([i as f64 * 100.0 + 20.0, 20.0]);
+            canvas.pointer_up([i as f64 * 100.0 + 20.0, 20.0]);
+        }
+        canvas.set_tool(Tool::Select);
+        canvas.pointer_down([-10.0, -10.0], PointerButton::Left, mods());
+        canvas.pointer_move([150.0, 50.0]);
+        canvas.pointer_up([150.0, 50.0]);
+        assert_eq!(canvas.selection.len(), 2);
+        assert!(canvas.delete_selection());
+        assert_eq!(canvas.scene.elements.len(), 1);
+    }
+
+    #[test]
+    fn text_element_and_json_roundtrip() {
+        let mut canvas = CanvasState::new();
+        canvas.set_tool(Tool::Text);
+        canvas.pointer_down([40.0, 40.0], PointerButton::Left, mods());
+        canvas.pointer_up([40.0, 40.0]);
+        assert!(canvas.text_editor().is_some());
+        canvas.input_text("Hi");
+        canvas.finish_text_edit();
+        assert_eq!(canvas.scene.elements.len(), 1);
+        assert!(canvas.to_json().contains("Hi"));
+        let json = canvas.to_json();
+        assert!(canvas.load_json(&json).is_ok());
+        assert_eq!(canvas.scene.elements.len(), 1);
+    }
+}

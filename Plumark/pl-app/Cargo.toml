@@ -11,6 +11,7 @@ name = "Plumark"
 path = "src/main.rs"
 
 [dependencies]
+pl-canvas = { path = "../pl-canvas" }
 pl-core = { path = "../pl-core" }
 pl-agent = { path = "../pl-agent" }
 pl-config = { path = "../pl-config" }

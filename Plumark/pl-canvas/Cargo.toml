@@ -1,0 +1,14 @@
+[package]
+name = "pl-canvas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rr-core = { path = "../../RustRaster/rr-core" }
+rr-frame = { path = "../../RustRaster/rr-frame" }
+rr-text = { path = "../../RustRaster/rr-text" }
+rr-input = { path = "../../RustRaster/rr-input" }
+rstar.workspace = true
+serde_json.workspace = true

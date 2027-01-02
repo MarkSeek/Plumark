@@ -697,6 +697,68 @@ pub fn link_toolbar_index(id: WidgetId) -> Option<usize> {
     )
 }
 
+/// Stable Ids for the infinite canvas pane and its self-drawn toolbar (6000..7000).
+pub const CANVAS_PANE: WidgetId = WidgetId::new(6000);
+
+/// Index-encoded toolbar tool buttons, in the order of `pl_canvas::Tool::ALL`.
+const CANVAS_TOOL_BASE: u64 = 6010;
+const CANVAS_TOOL_END: u64 = 6020;
+pub fn canvas_tool(index: usize) -> WidgetId {
+    WidgetId::new(CANVAS_TOOL_BASE + index as u64)
+}
+pub fn canvas_tool_index(id: WidgetId) -> Option<usize> {
+    parse_index(id, CANVAS_TOOL_BASE, CANVAS_TOOL_END)
+}
+
+/// Index-encoded stroke/fill/width swatches.
+const CANVAS_STROKE_BASE: u64 = 6030;
+const CANVAS_STROKE_END: u64 = 6036;
+const CANVAS_FILL_BASE: u64 = 6040;
+const CANVAS_FILL_END: u64 = 6046;
+const CANVAS_WIDTH_BASE: u64 = 6050;
+const CANVAS_WIDTH_END: u64 = 6053;
+pub fn canvas_stroke(index: usize) -> WidgetId {
+    WidgetId::new(CANVAS_STROKE_BASE + index as u64)
+}
+pub fn canvas_stroke_index(id: WidgetId) -> Option<usize> {
+    parse_index(id, CANVAS_STROKE_BASE, CANVAS_STROKE_END)
+}
+pub fn canvas_fill(index: usize) -> WidgetId {
+    WidgetId::new(CANVAS_FILL_BASE + index as u64)
+}
+pub fn canvas_fill_index(id: WidgetId) -> Option<usize> {
+    parse_index(id, CANVAS_FILL_BASE, CANVAS_FILL_END)
+}
+pub fn canvas_width(index: usize) -> WidgetId {
+    WidgetId::new(CANVAS_WIDTH_BASE + index as u64)
+}
+pub fn canvas_width_index(id: WidgetId) -> Option<usize> {
+    parse_index(id, CANVAS_WIDTH_BASE, CANVAS_WIDTH_END)
+}
+
+/// Canvas toolbar action buttons.
+pub const CANVAS_UNDO: WidgetId = WidgetId::new(6100);
+pub const CANVAS_REDO: WidgetId = WidgetId::new(6101);
+pub const CANVAS_DELETE: WidgetId = WidgetId::new(6102);
+pub const CANVAS_DUPLICATE: WidgetId = WidgetId::new(6103);
+pub const CANVAS_ZOOM_OUT: WidgetId = WidgetId::new(6104);
+pub const CANVAS_ZOOM_IN: WidgetId = WidgetId::new(6105);
+pub const CANVAS_FIT: WidgetId = WidgetId::new(6106);
+pub const CANVAS_GRID: WidgetId = WidgetId::new(6107);
+pub const CANVAS_SAVE_JSON: WidgetId = WidgetId::new(6108);
+pub const CANVAS_LOAD_JSON: WidgetId = WidgetId::new(6109);
+pub const CANVAS_EMBED: WidgetId = WidgetId::new(6110);
+
+/// "Open in Canvas" button on an embedded `canvas` code block, encoded by block ordinal.
+const CANVAS_EMBEDDED_BASE: u64 = 6200;
+const CANVAS_EMBEDDED_END: u64 = 6400;
+pub fn canvas_embedded(slot: usize) -> WidgetId {
+    WidgetId::new(CANVAS_EMBEDDED_BASE + slot as u64)
+}
+pub fn canvas_embedded_index(id: WidgetId) -> Option<usize> {
+    parse_index(id, CANVAS_EMBEDDED_BASE, CANVAS_EMBEDDED_END)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

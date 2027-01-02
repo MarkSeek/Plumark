@@ -3,6 +3,7 @@
 //! The center column draws in three modes — source, split, and WYSIWYG — with layout and input coordinates both expressed in viewport logical pixels.
 
 pub mod calendar;
+pub mod canvas;
 pub mod document;
 pub mod journals;
 pub mod source_editor;
@@ -613,7 +614,7 @@ pub fn panes(state: &AppState) -> (RectI, RectI) {
     let content = content_rect(state);
     let (source, preview) = match state.mode {
         ViewMode::Source => (content, RectI::new(0, 0, 0, 0)),
-        ViewMode::Wysiwyg => (RectI::new(0, 0, 0, 0), content),
+        ViewMode::Wysiwyg | ViewMode::Canvas => (RectI::new(0, 0, 0, 0), content),
         ViewMode::Split => {
             let gap = pl_theme::SPLIT_DIVIDER_WIDTH;
             let available = (content.width - gap).max(0);
@@ -1455,6 +1456,8 @@ fn draw_layout(
         let calendar_layout = calendar::layout(state, content, measurer);
         frame.hit_rect(ids::CALENDAR_PANE, content);
         calendar::draw(frame, state, content, &calendar_layout);
+    } else if state.mode == ViewMode::Canvas {
+        canvas::draw_canvas(frame, state, measurer);
     } else {
         let (source, rendered) = panes(state);
         let source_focused = focus.is_focused(ids::EDITOR);
@@ -1539,6 +1542,7 @@ fn draw_layout(
                 draw_split_divider(frame, source, rendered, divider_active);
                 frame.hit_rect(ids::SPLIT_DIVIDER, divider);
             }
+            ViewMode::Canvas => {}
         }
     }
 

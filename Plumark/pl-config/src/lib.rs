@@ -662,6 +662,7 @@ pub fn render_session(session: &SessionState) -> String {
             ViewMode::Source => "source",
             ViewMode::Split => "split",
             ViewMode::Wysiwyg => "wysiwyg",
+            ViewMode::Canvas => "canvas",
         },
         "source_cursor": session.source_cursor,
         "wysiwyg_cursor": session.wysiwyg_cursor,
@@ -721,6 +722,7 @@ pub fn parse_session(text: &str) -> Option<SessionState> {
         session.view_mode = match value {
             "source" => ViewMode::Source,
             "split" => ViewMode::Split,
+            "canvas" => ViewMode::Canvas,
             _ => ViewMode::Wysiwyg,
         };
     }
@@ -847,6 +849,7 @@ fn parse_legacy_session(text: &str) -> Option<SessionState> {
                 session.view_mode = match value {
                     "0" => ViewMode::Source,
                     "1" => ViewMode::Split,
+                    "canvas" => ViewMode::Canvas,
                     _ => ViewMode::Wysiwyg,
                 }
             }
@@ -1519,5 +1522,15 @@ mod tests {
             history.entries[0].messages[0].state,
             ChatMessageState::Failed
         );
+    }
+
+    #[test]
+    fn canvas_view_mode_roundtrips_in_session() {
+        let mut session = SessionState::default();
+        session.view_mode = ViewMode::Canvas;
+        let rendered = render_session(&session);
+        assert!(rendered.contains("\"view_mode\": \"canvas\""));
+        let parsed = parse_session(&rendered).expect("parse canvas session");
+        assert_eq!(parsed.view_mode, ViewMode::Canvas);
     }
 }

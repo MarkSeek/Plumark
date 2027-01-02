@@ -6,6 +6,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use pl_agent::{AgentEvent, AgentMode, AgentRequest, AgentResponse, LlmConfig as AgentLlmConfig};
+use pl_canvas::Tool as CanvasTool;
 use pl_core::{
     calendar::CalendarTaskDrag,
     ids,
@@ -131,6 +132,53 @@ fn pick_folder() -> Option<PathBuf> {
 
 #[cfg(not(windows))]
 fn pick_folder() -> Option<PathBuf> {
+    None
+}
+
+/// Native Windows save/open dialog for canvas scene JSON; `save = true` shows a Save dialog.
+#[cfg(windows)]
+fn pick_canvas_json(save: bool) -> Option<PathBuf> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, FileSaveDialog, IFileDialog, IShellItem, FOS_FORCEFILESYSTEM,
+        FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+    };
+
+    unsafe fn show_picker(save: bool) -> Option<PathBuf> {
+        let dialog: IFileDialog = if save {
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL).ok()?
+        } else {
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?
+        };
+        let options = FOS_FORCEFILESYSTEM
+            | FOS_NOCHANGEDIR
+            | if save {
+                FOS_OVERWRITEPROMPT
+            } else {
+                FOS_PATHMUSTEXIST
+            };
+        dialog.SetOptions(options).ok()?;
+        dialog.Show(HWND::default()).ok()?;
+        let item: IShellItem = dialog.GetResult().ok()?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        Some(PathBuf::from(name.to_string().ok()?))
+    }
+
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let picked = show_picker(save);
+        if initialized {
+            CoUninitialize();
+        }
+        picked
+    }
+}
+
+#[cfg(not(windows))]
+fn pick_canvas_json(_save: bool) -> Option<PathBuf> {
     None
 }
 
@@ -1058,6 +1106,22 @@ impl App for PlumarkApp {
     }
 
     fn cursor(&self) -> CursorKind {
+        if self.state.mode == ViewMode::Canvas {
+            let canvas = &self.state.canvas;
+            let point = [self.state.pointer.0 as f64, self.state.pointer.1 as f64];
+            if matches!(canvas.drag, pl_canvas::CanvasDrag::Pan { .. })
+                || canvas.tool == CanvasTool::Hand
+                || canvas.space_held
+            {
+                return CursorKind::Grabbing;
+            }
+            if canvas.resize_handle_at(point).is_some() {
+                return CursorKind::NwseResize;
+            }
+            if canvas.text_editor().is_some() || canvas.tool == CanvasTool::Text {
+                return CursorKind::Text;
+            }
+        }
         if let Some(kind) = resize_cursor(self.state.hovered()) {
             return kind;
         }
@@ -1105,7 +1169,8 @@ impl App for PlumarkApp {
             || self.state.dragging_scroll().is_some()
             || self.state.dragging_splitter().is_some()
             || self.state.dragging_chat_input_resize()
-            || self.state.settings.dragging_input.is_some();
+            || self.state.settings.dragging_input.is_some()
+            || self.state.canvas.drag.is_active();
         let pointer_move = matches!(event, Event::PointerMove { .. });
         let is_wheel = matches!(event, Event::Wheel { .. });
         let hovered = self.state.hovered();
@@ -1560,6 +1625,13 @@ impl PlumarkApp {
             Event::PointerMove { x, y } => {
                 self.state.pointer = (x, y);
                 self.state.set_hovered(hit);
+                if self.state.mode == ViewMode::Canvas {
+                    self.state.canvas.last_screen = [x as f64, y as f64];
+                }
+                if self.state.mode == ViewMode::Canvas && self.state.canvas.drag.is_active() {
+                    self.state.canvas.pointer_move([x as f64, y as f64]);
+                    return;
+                }
                 if self.state.has_tab_drag() {
                     self.state.set_resize_cursor(false);
                     let design_point = pl_view::viewport_to_design(&self.state, (x, y));
@@ -1677,6 +1749,21 @@ impl PlumarkApp {
                         self.handle_link_dialog_click(hit, focus, (x, y), measurer);
                     }
                     return;
+                }
+                if self.state.mode == ViewMode::Canvas
+                    && (hit == Some(ids::CANVAS_PANE)
+                        || button == rr_input::PointerButton::Middle
+                        || (button == rr_input::PointerButton::Right
+                            && pl_view::canvas::is_canvas_design_point(&self.state, (x, y))))
+                {
+                    if self.state.canvas.pointer_down(
+                        [x as f64, y as f64],
+                        button,
+                        self.state.modifiers,
+                    ) {
+                        focus.focus(ids::CANVAS_PANE);
+                        return;
+                    }
                 }
                 if button == rr_input::PointerButton::Right {
                     self.state.close_tab_menu();
@@ -1888,6 +1975,10 @@ impl PlumarkApp {
             }
             Event::PointerUp { x, y, .. } => {
                 self.state.pointer = (x, y);
+                if self.state.canvas.drag.is_active() {
+                    self.state.canvas.pointer_up([x as f64, y as f64]);
+                    return;
+                }
                 if let Some(field) = self.state.settings.dragging_input.take() {
                     self.state.settings.commit_text_field(field);
                 }
@@ -1965,6 +2056,16 @@ impl PlumarkApp {
                 self.state.set_hovered(hit);
             }
             Event::Wheel { delta, .. } => {
+                if self.state.mode == ViewMode::Canvas
+                    && pl_view::canvas::is_canvas_design_point(&self.state, self.state.pointer)
+                {
+                    self.state.canvas.wheel(
+                        [self.state.pointer.0 as f64, self.state.pointer.1 as f64],
+                        -delta,
+                        self.state.modifiers,
+                    );
+                    return;
+                }
                 self.state.close_context_menu();
                 self.state.close_selection_toolbar();
                 self.state.close_block_menu();
@@ -2085,6 +2186,31 @@ impl PlumarkApp {
                 } else if key.starts_with("Meta") || key.starts_with("Super") {
                     self.state.modifiers.meta = true;
                 }
+                if self.state.mode == ViewMode::Canvas {
+                    let viewport = pl_view::canvas::canvas_viewport(&self.state);
+                    let handled = match key.as_str() {
+                        "+" | "=" => {
+                            self.state.canvas.zoom_by(viewport, 1.2);
+                            true
+                        }
+                        "-" | "_" => {
+                            self.state.canvas.zoom_by(viewport, 1.0 / 1.2);
+                            true
+                        }
+                        " " | "Space" => {
+                            self.state.canvas.set_space_held(true);
+                            true
+                        }
+                        _ => {
+                            self.state
+                                .canvas
+                                .key_down(&key, self.state.modifiers, text.as_deref())
+                        }
+                    };
+                    if handled {
+                        return;
+                    }
+                }
                 let scroll_before = (
                     self.state.active_editor.doc_scroll_y,
                     self.state.active_editor.wysiwyg_scroll_y,
@@ -2111,9 +2237,11 @@ impl PlumarkApp {
                         self.state.modifiers.meta = false;
                     }
                 }
+                self.state.canvas.key_up(&key);
             }
             Event::ImeEnabled => {}
             Event::ImeDisabled => {
+                self.state.canvas.set_preedit("");
                 self.state.active_editor.editor_preedit.clear();
                 self.state.active_editor.wysiwyg_preedit.clear();
                 self.state.chat_input.clear_preedit();
@@ -2136,6 +2264,11 @@ impl PlumarkApp {
                 }
             }
             Event::ImePreedit { text, .. } => {
+                if self.state.mode == ViewMode::Canvas && self.state.canvas.text_editor().is_some()
+                {
+                    self.state.canvas.ime_preedit(&text);
+                    return;
+                }
                 if !text.is_empty() {
                     self.state.close_slash_menu();
                 }
@@ -2172,6 +2305,11 @@ impl PlumarkApp {
                 }
             }
             Event::ImeCommit { text } => {
+                if self.state.mode == ViewMode::Canvas && self.state.canvas.text_editor().is_some()
+                {
+                    self.state.canvas.ime_commit(&text);
+                    return;
+                }
                 if self.state.tree_edit.is_some() {
                     self.state.insert_tree_edit_text(&text);
                 } else if self.state.chat_history.open
@@ -3947,6 +4085,13 @@ impl PlumarkApp {
             self.handle_chat_history_click(hit, focus, self.state.pointer, measurer);
             return;
         }
+        if self.state.mode == ViewMode::Canvas && self.handle_canvas_toolbar_click(id, focus) {
+            return;
+        }
+        if let Some(slot) = ids::canvas_embedded_index(id) {
+            self.open_embedded_canvas(slot);
+            return;
+        }
         // Task-row Ids numerically fall in the checkbox range; on the calendar page always treat them as date cells to avoid toggling task marks by mistake.
         if self.state.is_calendar_active() {
             if let Some((cell, _)) = ids::calendar_task_index(id) {
@@ -4621,6 +4766,136 @@ impl PlumarkApp {
         if let Some(text) = pl_view::wysiwyg::code_block_text(&source, start) {
             pl_clipboard::write_text(&text);
         }
+    }
+
+    fn default_canvas_json_path(&self) -> PathBuf {
+        if self.state.vault_root.as_os_str().is_empty() {
+            PathBuf::from("canvas.json")
+        } else {
+            self.state.vault_root.join("canvas.json")
+        }
+    }
+
+    fn save_canvas_json(&mut self) {
+        let mut path = pick_canvas_json(true).unwrap_or_else(|| {
+            self.state
+                .canvas
+                .json_path
+                .clone()
+                .unwrap_or_else(|| self.default_canvas_json_path())
+        });
+        if path.extension().is_none() {
+            path.set_extension("json");
+        }
+        if std::fs::write(&path, self.state.canvas.to_json()).is_ok() {
+            self.state.canvas.json_path = Some(path);
+        }
+    }
+
+    fn load_canvas_json(&mut self) {
+        let path = pick_canvas_json(false).unwrap_or_else(|| {
+            self.state
+                .canvas
+                .json_path
+                .clone()
+                .unwrap_or_else(|| self.default_canvas_json_path())
+        });
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        if self.state.canvas.load_json(&text).is_ok() {
+            self.state.canvas.json_path = Some(path);
+            let viewport = pl_view::canvas::canvas_viewport(&self.state);
+            self.state.canvas.fit_to_content(viewport);
+        }
+    }
+
+    /// Insert the current canvas scene as a fenced `canvas` code block in the active Markdown document.
+    fn embed_canvas_in_markdown(&mut self) {
+        let block = self.state.canvas.to_fenced_block();
+        let source = self.state.source_text();
+        let cursor = self.state.active_editor.wysiwyg_cursor.min(source.len());
+        let prefix = if cursor == 0 || source[..cursor].ends_with('\n') {
+            String::new()
+        } else {
+            "\n\n".to_owned()
+        };
+        let insertion = format!("{prefix}{block}\n\n");
+        self.state
+            .replace_document_bytes(cursor, cursor, &insertion);
+        self.state.save_current_doc();
+        self.state.set_mode(ViewMode::Wysiwyg);
+    }
+
+    /// Load the `slot`-th embedded `canvas` code block from the current document into the canvas.
+    fn open_embedded_canvas(&mut self, slot: usize) {
+        let source = self.state.source_text();
+        let doc = pl_markdown::parse(&source);
+        let lines = doc
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.content {
+                BlockContent::Code { lang, lines }
+                    if lang.eq_ignore_ascii_case(pl_canvas::FENCE_LANG) =>
+                {
+                    Some(lines)
+                }
+                _ => None,
+            })
+            .nth(slot);
+        let Some(lines) = lines else { return };
+        if self.state.canvas.load_json(&lines.join("\n")).is_ok() {
+            let viewport = pl_view::canvas::canvas_viewport(&self.state);
+            self.state.canvas.fit_to_content(viewport);
+            self.state.set_mode(ViewMode::Canvas);
+        }
+    }
+
+    /// Dispatch a click on the self-drawn canvas toolbar; return true when the Id belongs to it.
+    fn handle_canvas_toolbar_click(&mut self, id: WidgetId, focus: &mut FocusState) -> bool {
+        let viewport = pl_view::canvas::canvas_viewport(&self.state);
+        if let Some(index) = ids::canvas_tool_index(id) {
+            if let Some(tool) = CanvasTool::ALL.get(index).copied() {
+                self.state.canvas.set_tool(tool);
+            }
+            focus.focus(ids::CANVAS_PANE);
+            return true;
+        }
+        if let Some(index) = ids::canvas_stroke_index(id) {
+            self.state.canvas.set_stroke_index(index);
+            return true;
+        }
+        if let Some(index) = ids::canvas_fill_index(id) {
+            self.state.canvas.set_fill_index(index);
+            return true;
+        }
+        if let Some(index) = ids::canvas_width_index(id) {
+            self.state.canvas.set_width_index(index);
+            return true;
+        }
+        match id {
+            ids::CANVAS_UNDO => {
+                self.state.canvas.undo();
+            }
+            ids::CANVAS_REDO => {
+                self.state.canvas.redo();
+            }
+            ids::CANVAS_DELETE => {
+                self.state.canvas.delete_selection();
+            }
+            ids::CANVAS_DUPLICATE => {
+                self.state.canvas.duplicate_selection();
+            }
+            ids::CANVAS_ZOOM_OUT => self.state.canvas.zoom_by(viewport, 1.0 / 1.2),
+            ids::CANVAS_ZOOM_IN => self.state.canvas.zoom_by(viewport, 1.2),
+            ids::CANVAS_FIT => self.state.canvas.fit_to_content(viewport),
+            ids::CANVAS_GRID => self.state.canvas.show_grid = !self.state.canvas.show_grid,
+            ids::CANVAS_SAVE_JSON => self.save_canvas_json(),
+            ids::CANVAS_LOAD_JSON => self.load_canvas_json(),
+            ids::CANVAS_EMBED => self.embed_canvas_in_markdown(),
+            _ => return false,
+        }
+        true
     }
 
     /// Execute a block-menu item; "Convert to" only expands the submenu, while other actions take effect immediately.
@@ -10866,5 +11141,106 @@ mod tests {
         );
         assert_eq!(app.state.dragging_scroll(), None);
         assert!(app.state.slash_menu().is_some());
+    }
+
+    #[test]
+    fn canvas_mode_draws_and_undo_via_toolbar() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+        app.state.set_mode(ViewMode::Canvas);
+        assert_eq!(app.state.mode, ViewMode::Canvas);
+
+        app.handle_click(Some(ids::canvas_tool(2)), &mut focus, &mut measurer);
+        assert_eq!(app.state.canvas.tool, CanvasTool::Rect);
+
+        let viewport = pl_view::canvas::canvas_viewport(&app.state);
+        let start = (viewport.x + 100, viewport.y + 100);
+        let end = (viewport.x + 200, viewport.y + 160);
+        app.dispatch_event(
+            Event::PointerDown {
+                x: start.0,
+                y: start.1,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::CANVAS_PANE),
+            &mut measurer,
+        );
+        assert!(app.state.canvas.drag.is_active());
+        assert!(app.event(
+            Event::PointerMove { x: end.0, y: end.1 },
+            &mut focus,
+            Some(ids::CANVAS_PANE),
+            &mut measurer,
+        ));
+        app.dispatch_event(
+            Event::PointerUp {
+                x: end.0,
+                y: end.1,
+                button: rr_input::PointerButton::Left,
+            },
+            &mut focus,
+            Some(ids::CANVAS_PANE),
+            &mut measurer,
+        );
+        assert_eq!(app.state.canvas.scene.elements.len(), 1);
+        assert_eq!(app.state.canvas.selection.len(), 1);
+
+        app.handle_click(Some(ids::CANVAS_UNDO), &mut focus, &mut measurer);
+        assert!(app.state.canvas.scene.elements.is_empty());
+        app.handle_click(Some(ids::CANVAS_REDO), &mut focus, &mut measurer);
+        assert_eq!(app.state.canvas.scene.elements.len(), 1);
+
+        let zoom = app.state.canvas.camera.zoom;
+        app.dispatch_event(
+            Event::Wheel {
+                x: 0,
+                y: 0,
+                delta: 120.0,
+            },
+            &mut focus,
+            None,
+            &mut measurer,
+        );
+        assert!(app.state.canvas.camera.zoom > zoom);
+    }
+
+    #[test]
+    fn canvas_embeds_in_markdown_and_reopens() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+        app.state.set_mode(ViewMode::Canvas);
+        let mut scene = pl_canvas::CanvasScene::new();
+        scene.push(pl_canvas::CanvasElement::new(
+            1,
+            pl_canvas::ElementKind::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 80.0,
+                h: 40.0,
+            },
+            pl_canvas::ElementStyle::default(),
+        ));
+        assert!(app
+            .state
+            .canvas
+            .load_json(&pl_canvas::to_json(&scene))
+            .is_ok());
+
+        app.handle_click(Some(ids::CANVAS_EMBED), &mut focus, &mut measurer);
+        assert_eq!(app.state.mode, ViewMode::Wysiwyg);
+        let source = app.state.source_text();
+        assert!(source.contains("```canvas\n"));
+        let doc = pl_markdown::parse(&source);
+        assert!(doc.blocks.iter().any(|block| matches!(
+            &block.content,
+            BlockContent::Code { lang, .. } if lang.eq_ignore_ascii_case("canvas")
+        )));
+
+        app.open_embedded_canvas(0);
+        assert_eq!(app.state.mode, ViewMode::Canvas);
+        assert_eq!(app.state.canvas.scene.elements.len(), 1);
     }
 }

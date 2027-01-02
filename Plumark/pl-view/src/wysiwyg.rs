@@ -28,6 +28,8 @@ pub enum BlockVisual {
     Code,
     /// A successfully rendered Mermaid diagram block.
     Diagram,
+    /// A successfully parsed embedded infinite-canvas code block.
+    Canvas,
     Quote,
     Table,
     Image,
@@ -138,6 +140,8 @@ pub struct LaidBlock {
     pub image: Option<Arc<RgbaImage>>,
     /// Layout result of a successfully rendered Mermaid diagram block; `None` for other blocks.
     pub mermaid: Option<Arc<pl_mermaid::MermaidLayout>>,
+    /// Layout result of an embedded `canvas` code block; `None` for other blocks.
+    pub canvas: Option<Arc<pl_canvas::CanvasPreview>>,
     /// Blockquote bars, from outermost to innermost; empty for non-quote blocks.
     pub quote_bars: Vec<LaidQuoteBar>,
     pub source: Range<usize>,
@@ -1459,6 +1463,7 @@ fn layout_blocks(
         let mut table_width: Option<i32> = None;
         let mut image = None;
         let mut mermaid = None;
+        let mut canvas = None;
 
         match &block.kind {
             BlockKind::Heading(level) => {
@@ -1928,6 +1933,47 @@ fn layout_blocks(
                 // A mermaid block renders as a diagram when its source parses; otherwise
                 // it falls through to the ordinary code-block path below.
                 if let BlockContent::Code { lang, lines } = &block.content {
+                    if lang.eq_ignore_ascii_case(pl_canvas::FENCE_LANG) && !lines.is_empty() {
+                        if let Ok(scene) = pl_canvas::from_block_lines(lines) {
+                            visual = BlockVisual::Canvas;
+                            let preview = pl_canvas::CanvasPreview::from_scene(
+                                &scene,
+                                (block_width as f32 - DIAGRAM_PADDING as f32 * 2.0).max(240.0),
+                            );
+                            let preview_height = preview.height.ceil() as i32;
+                            canvas = Some(Arc::new(preview));
+                            push_caret_anchor(
+                                &mut result,
+                                block_x + 10,
+                                y + DIAGRAM_PADDING + pl_theme::wysiwyg_line_height()
+                                    - TEXT_BASELINE_INSET,
+                                pl_theme::body_font_size(),
+                                block.source.start.min(source.len()),
+                            );
+                            y += DIAGRAM_PADDING * 2 + preview_height + 6;
+                            result.blocks.push(LaidBlock {
+                                y: block_y,
+                                height: (y - block_y).max(1),
+                                x: block_x,
+                                width: block_width as i32,
+                                visual,
+                                grid,
+                                row_lines,
+                                cells,
+                                image,
+                                mermaid,
+                                canvas,
+                                quote_bars,
+                                source: block.source.clone(),
+                                details_start: block.details_start,
+                                details_summary: block.details_summary,
+                                details_collapsed: block
+                                    .details_start
+                                    .is_some_and(|start| collapsed.contains(&start)),
+                            });
+                            continue;
+                        }
+                    }
                     if lang.eq_ignore_ascii_case("mermaid") && !lines.is_empty() {
                         let diagram_source = lines.join("\n");
                         if let Ok(diagram) = pl_mermaid::render(
@@ -1960,6 +2006,7 @@ fn layout_blocks(
                                 cells,
                                 image,
                                 mermaid,
+                                canvas,
                                 quote_bars,
                                 source: block.source.clone(),
                                 details_start: block.details_start,
@@ -2224,6 +2271,7 @@ fn layout_blocks(
             cells,
             image,
             mermaid,
+            canvas,
             quote_bars,
             source: block.source.clone(),
             details_start: block.details_start,
@@ -2626,6 +2674,7 @@ fn push_empty_line(
         cells: Vec::new(),
         image: None,
         mermaid: None,
+        canvas: None,
         quote_bars: Vec::new(),
         source: blank.offset..blank.offset,
         details_start: None,
@@ -3418,6 +3467,26 @@ pub fn draw(
                         block.x + DIAGRAM_PADDING,
                         block_y + DIAGRAM_PADDING,
                         diagram,
+                        measurer,
+                    );
+                }
+            }
+            BlockVisual::Canvas => {
+                frame.round_rect(
+                    RectI::new(block.x, block_y, width, block.height),
+                    4,
+                    pl_theme::CODE_BLOCK_BG,
+                );
+                if let Some(preview) = &block.canvas {
+                    pl_canvas::draw_preview(
+                        frame,
+                        preview,
+                        RectI::new(
+                            block.x + DIAGRAM_PADDING,
+                            block_y + DIAGRAM_PADDING,
+                            preview.width as i32,
+                            preview.height as i32,
+                        ),
                         measurer,
                     );
                 }

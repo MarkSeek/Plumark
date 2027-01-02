@@ -3,7 +3,7 @@
 use pl_core::{ids, scrollbar_geometry, AppState};
 use pl_markdown::MarkdownCache;
 use pl_ui::icons::{self, Icon};
-use pl_ui::primitives::STANDARD_SCROLLBAR;
+use pl_ui::primitives::{ink_baseline, text, STANDARD_SCROLLBAR};
 use rr_core::RectI;
 use rr_frame::Frame;
 use rr_text::TextMeasurer;
@@ -120,10 +120,20 @@ fn draw_code_controls(
 ) {
     let source = state.source_text();
     let menu_block = state.code_language_menu().map(|menu| menu.block_start);
+    let mut canvas_slot = 0usize;
     for block in &layout.blocks {
-        if block.visual != wysiwyg::BlockVisual::Code {
+        if block.visual != wysiwyg::BlockVisual::Code
+            && block.visual != wysiwyg::BlockVisual::Canvas
+        {
             continue;
         }
+        let embedded_id = if block.visual == wysiwyg::BlockVisual::Canvas {
+            let id = ids::canvas_embedded(canvas_slot);
+            canvas_slot += 1;
+            Some(id)
+        } else {
+            None
+        };
         let top = block.y - state.active_editor.wysiwyg_scroll_y;
         let bottom = top + block.height;
         if bottom < pane.y || top > pane.bottom() {
@@ -146,7 +156,8 @@ fn draw_code_controls(
         let copy_id = ids::code_copy(start);
         let hovered = state.is_hovered(ids::code_block_hover(start))
             || state.is_hovered(language_id)
-            || state.is_hovered(copy_id);
+            || state.is_hovered(copy_id)
+            || embedded_id.is_some_and(|id| state.is_hovered(id));
 
         // Skip the header controls when the block top is scrolled above the pane:
         // they would be drawn over the tab bar / title bar, and clipping here is off.
@@ -167,6 +178,27 @@ fn draw_code_controls(
         );
         frame.hit_rect(language_id, language_rect);
         if hovered {
+            if let Some(id) = embedded_id {
+                let open_rect = RectI::new(block.x + block.width - 104, top + 4, 68, 20);
+                frame.round_rect(
+                    open_rect,
+                    4,
+                    if state.is_hovered(id) {
+                        pl_theme::HOVER
+                    } else {
+                        pl_theme::ELEVATED
+                    },
+                );
+                text(
+                    frame,
+                    open_rect.x + 12,
+                    ink_baseline(open_rect.y + open_rect.height / 2, pl_theme::FONT_HINT),
+                    "Open",
+                    pl_theme::FONT_HINT,
+                    pl_theme::ACCENT,
+                );
+                frame.hit_rect(id, open_rect);
+            }
             pl_ui::draw_copy_button(frame, copy_rect, state.is_hovered(copy_id));
             frame.hit_rect(copy_id, copy_rect);
         }

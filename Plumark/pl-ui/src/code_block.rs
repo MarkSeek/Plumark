@@ -11,7 +11,8 @@ use rr_widget::{
 };
 
 /// Common languages offered by the code-block language selector.
-pub const LANGUAGES: [&str; 14] = [
+pub const LANGUAGES: [&str; 15] = [
+    "canvas",
     "rust",
     "python",
     "javascript",
