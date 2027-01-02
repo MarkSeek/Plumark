@@ -16,10 +16,10 @@ pub const STROKE_PALETTE: [Rgba; 6] = [
 /// Excalidraw-inspired default fill palette; `None` means transparent.
 pub const FILL_PALETTE: [Option<Rgba>; 6] = [
     None,
-    Some(0xffa5d8ff),
-    Some(0xffb2f2bb),
-    Some(0xffffec99),
     Some(0xffffc9c9),
+    Some(0xffb2f2bb),
+    Some(0xffa5d8ff),
+    Some(0xffffec99),
     Some(0xffd0bfff),
 ];
 
@@ -61,11 +61,41 @@ impl StrokeStyle {
     }
 }
 
+/// How a filled shape's background is painted: diagonal hatching, cross-hatching, or solid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FillStyle {
+    Hachure,
+    CrossHatch,
+    #[default]
+    Solid,
+}
+
+impl FillStyle {
+    pub const ALL: [FillStyle; 3] = [FillStyle::Hachure, FillStyle::CrossHatch, FillStyle::Solid];
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            FillStyle::Hachure => "hachure",
+            FillStyle::CrossHatch => "cross-hatch",
+            FillStyle::Solid => "solid",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Self {
+        match tag {
+            "hachure" => FillStyle::Hachure,
+            "cross-hatch" => FillStyle::CrossHatch,
+            _ => FillStyle::Solid,
+        }
+    }
+}
+
 /// Style shared by every canvas element.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ElementStyle {
     pub stroke: Rgba,
     pub fill: Option<Rgba>,
+    pub fill_style: FillStyle,
     pub stroke_width: f32,
     pub stroke_style: StrokeStyle,
     /// Rounded corners on rectangles when true.
@@ -79,6 +109,7 @@ impl Default for ElementStyle {
         Self {
             stroke: STROKE_PALETTE[0],
             fill: None,
+            fill_style: FillStyle::Solid,
             stroke_width: WIDTH_PALETTE[1],
             stroke_style: StrokeStyle::Solid,
             roundness: true,
@@ -156,11 +187,18 @@ pub struct CanvasElement {
     pub id: u64,
     pub style: ElementStyle,
     pub kind: ElementKind,
+    /// Optional hyperlink URL attached to the element.
+    pub link: Option<String>,
 }
 
 impl CanvasElement {
     pub fn new(id: u64, kind: ElementKind, style: ElementStyle) -> Self {
-        Self { id, kind, style }
+        Self {
+            id,
+            kind,
+            style,
+            link: None,
+        }
     }
 
     /// The kind tag, used by serialization and tool handling.
@@ -444,6 +482,7 @@ impl CanvasDrag {
 pub struct CanvasStyle {
     pub stroke: Rgba,
     pub fill: Option<Rgba>,
+    pub fill_style: FillStyle,
     pub stroke_width: f32,
     pub stroke_style: StrokeStyle,
     pub roundness: bool,
@@ -457,6 +496,7 @@ impl Default for CanvasStyle {
         Self {
             stroke: base.stroke,
             fill: base.fill,
+            fill_style: base.fill_style,
             stroke_width: base.stroke_width,
             stroke_style: base.stroke_style,
             roundness: base.roundness,
@@ -471,6 +511,7 @@ impl CanvasStyle {
         ElementStyle {
             stroke: self.stroke,
             fill: self.fill,
+            fill_style: self.fill_style,
             stroke_width: self.stroke_width,
             stroke_style: self.stroke_style,
             roundness: self.roundness,

@@ -359,6 +359,52 @@ pub fn dash_segments(points: &[Point], dash: Option<(f32, f32)>) -> Vec<(Point, 
     result
 }
 
+/// Parallel hatch segments clipped to the interior of `polygon` using the even-odd rule.
+/// `angle` is the hatch direction in radians; `spacing` is the gap between lines.
+pub fn hatch_segments(polygon: &[Point], spacing: f64, angle: f64) -> Vec<(Point, Point)> {
+    if polygon.len() < 3 || spacing <= 0.0 {
+        return Vec::new();
+    }
+    let (sin, cos) = angle.sin_cos();
+    let rotated: Vec<Point> = polygon
+        .iter()
+        .map(|p| [p[0] * cos + p[1] * sin, -p[0] * sin + p[1] * cos])
+        .collect();
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for p in &rotated {
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    let mut result = Vec::new();
+    let count = rotated.len();
+    let mut y = (min_y / spacing).ceil() * spacing;
+    while y <= max_y {
+        let mut xs = Vec::new();
+        for i in 0..count {
+            let a = rotated[i];
+            let b = rotated[(i + 1) % count];
+            if (a[1] <= y) != (b[1] <= y) {
+                let t = (y - a[1]) / (b[1] - a[1]);
+                xs.push(a[0] + t * (b[0] - a[0]));
+            }
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for pair in xs.chunks_exact(2) {
+            let (x0, x1) = (pair[0], pair[1]);
+            if x1 - x0 <= 1e-6 {
+                continue;
+            }
+            result.push((
+                [x0 * cos - y * sin, x0 * sin + y * cos],
+                [x1 * cos - y * sin, x1 * sin + y * cos],
+            ));
+        }
+        y += spacing;
+    }
+    result
+}
+
 /// Positions of resize handles for an element.
 pub fn resize_handle_positions(kind: &ElementKind) -> Vec<(ResizeHandle, Point)> {
     match kind {
@@ -621,6 +667,31 @@ mod tests {
             let nx = (p[0] - 100.0) / 100.0;
             let ny = (p[1] - 100.0) / 100.0;
             assert!((nx * nx + ny * ny - 1.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn hatch_segments_stay_inside_polygon() {
+        let square = vec![
+            [0.0, 0.0],
+            [100.0, 0.0],
+            [100.0, 100.0],
+            [0.0, 100.0],
+            [0.0, 0.0],
+        ];
+        let segments = hatch_segments(&square, 10.0, std::f64::consts::FRAC_PI_4);
+        assert!(!segments.is_empty());
+        for (a, b) in &segments {
+            for p in [a, b] {
+                assert!(
+                    p[0] >= -1e-6 && p[0] <= 100.0 + 1e-6,
+                    "x out of bounds: {p:?}"
+                );
+                assert!(
+                    p[1] >= -1e-6 && p[1] <= 100.0 + 1e-6,
+                    "y out of bounds: {p:?}"
+                );
+            }
         }
     }
 }

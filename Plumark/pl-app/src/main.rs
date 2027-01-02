@@ -1118,7 +1118,10 @@ impl App for PlumarkApp {
             if canvas.resize_handle_at(point).is_some() {
                 return CursorKind::NwseResize;
             }
-            if canvas.text_editor().is_some() || canvas.tool == CanvasTool::Text {
+            if canvas.text_editor().is_some()
+                || canvas.link_editor().is_some()
+                || canvas.tool == CanvasTool::Text
+            {
                 return CursorKind::Text;
             }
         }
@@ -1766,6 +1769,21 @@ impl PlumarkApp {
                         || (button == rr_input::PointerButton::Right
                             && pl_view::canvas::is_canvas_design_point(&self.state, (x, y))))
                 {
+                    if button == rr_input::PointerButton::Left
+                        && self.state.modifiers.control
+                        && self.state.canvas.link_editor().is_none()
+                    {
+                        let link = self
+                            .state
+                            .canvas
+                            .hit_test([x as f64, y as f64])
+                            .and_then(|id| self.state.canvas.scene.get(id))
+                            .and_then(|element| element.link.clone());
+                        if let Some(link) = link {
+                            self.open_link_destination(&link, focus);
+                            return;
+                        }
+                    }
                     if self.state.canvas.pointer_down(
                         [x as f64, y as f64],
                         button,
@@ -4102,7 +4120,7 @@ impl PlumarkApp {
         if self.state.mode == ViewMode::Canvas && self.handle_canvas_toolbar_click(id, focus) {
             return;
         }
-        if self.handle_canvas_property_click(id) {
+        if self.handle_canvas_property_click(id, focus) {
             return;
         }
         if let Some(slot) = ids::canvas_embedded_index(id) {
@@ -4928,11 +4946,18 @@ impl PlumarkApp {
     }
 
     /// Dispatch a click on the Excalidraw-style properties card in the Related panel.
-    fn handle_canvas_property_click(&mut self, id: WidgetId) -> bool {
+    fn handle_canvas_property_click(&mut self, id: WidgetId, focus: &mut FocusState) -> bool {
+        if self.state.mode == ViewMode::Canvas && self.state.canvas.link_editor().is_some() {
+            self.state.canvas.finish_link_edit(true);
+        }
         if let Some(index) = ids::canvas_prop_stroke_index(id) {
             self.state.canvas.set_stroke_index(index);
         } else if let Some(index) = ids::canvas_prop_fill_index(id) {
             self.state.canvas.set_fill_index(index);
+        } else if let Some(index) = ids::canvas_prop_fill_style_index(id) {
+            if let Some(fill_style) = pl_canvas::FillStyle::ALL.get(index).copied() {
+                self.state.canvas.set_fill_style(fill_style);
+            }
         } else if let Some(index) = ids::canvas_prop_width_index(id) {
             self.state.canvas.set_width_index(index);
         } else if let Some(index) = ids::canvas_prop_dash_index(id) {
@@ -4947,8 +4972,25 @@ impl PlumarkApp {
                 ids::CANVAS_PROP_BACK => {
                     self.state.canvas.send_to_back();
                 }
+                ids::CANVAS_PROP_BACKWARD => {
+                    self.state.canvas.send_backward();
+                }
+                ids::CANVAS_PROP_FORWARD => {
+                    self.state.canvas.bring_forward();
+                }
                 ids::CANVAS_PROP_FRONT => {
                     self.state.canvas.bring_to_front();
+                }
+                ids::CANVAS_PROP_ACTION_DUPLICATE => {
+                    self.state.canvas.duplicate_selection();
+                }
+                ids::CANVAS_PROP_ACTION_DELETE => {
+                    self.state.canvas.delete_selection();
+                }
+                ids::CANVAS_PROP_ACTION_LINK => {
+                    if self.state.canvas.begin_link_edit() {
+                        focus.focus(ids::CANVAS_PANE);
+                    }
                 }
                 _ => return false,
             }
@@ -11344,15 +11386,17 @@ mod tests {
         for hit in [
             ids::canvas_prop_stroke(1),
             ids::canvas_prop_fill(2),
+            ids::canvas_prop_fill_style(1),
             ids::canvas_prop_width(2),
             ids::canvas_prop_dash(1),
             ids::canvas_prop_corner(1),
         ] {
-            assert!(app.handle_canvas_property_click(hit));
+            assert!(app.handle_canvas_property_click(hit, &mut focus));
         }
         let style = app.state.canvas.scene.get(id).unwrap().style;
         assert_eq!(style.stroke, pl_canvas::STROKE_PALETTE[1]);
         assert_eq!(style.fill, pl_canvas::FILL_PALETTE[2]);
+        assert_eq!(style.fill_style, pl_canvas::FillStyle::CrossHatch);
         assert_eq!(style.stroke_style, pl_canvas::StrokeStyle::Dashed);
         assert!(style.roundness);
         assert_eq!(style.stroke_width, pl_canvas::WIDTH_PALETTE[2]);
@@ -11397,5 +11441,80 @@ mod tests {
         );
         assert!(!app.state.canvas.opacity_drag);
         assert_eq!(app.state.canvas.scene.get(id).unwrap().style.opacity, 100);
+    }
+
+    #[test]
+    fn canvas_property_card_layers_actions_and_link_editing() {
+        let mut app = test_app();
+        let mut focus = FocusState::default();
+        let mut measurer = rr_shell::ApproxMeasurer;
+        app.state.set_mode(ViewMode::Canvas);
+        for id in [1, 2] {
+            let kind = pl_canvas::ElementKind::Rect {
+                x: id as f64 * 100.0,
+                y: 0.0,
+                w: 80.0,
+                h: 40.0,
+            };
+            app.state.canvas.scene.push(pl_canvas::CanvasElement::new(
+                id,
+                kind,
+                pl_canvas::ElementStyle::default(),
+            ));
+        }
+        app.state.canvas.selection = vec![1];
+
+        app.handle_click(Some(ids::CANVAS_PROP_FORWARD), &mut focus, &mut measurer);
+        assert_eq!(app.state.canvas.scene.elements[1].id, 1);
+        app.handle_click(Some(ids::CANVAS_PROP_BACKWARD), &mut focus, &mut measurer);
+        assert_eq!(app.state.canvas.scene.elements[0].id, 1);
+
+        app.handle_click(
+            Some(ids::CANVAS_PROP_ACTION_DUPLICATE),
+            &mut focus,
+            &mut measurer,
+        );
+        assert_eq!(app.state.canvas.scene.elements.len(), 3);
+        app.handle_click(
+            Some(ids::CANVAS_PROP_ACTION_DELETE),
+            &mut focus,
+            &mut measurer,
+        );
+        assert_eq!(app.state.canvas.scene.elements.len(), 2);
+
+        app.state.canvas.selection = vec![1];
+        app.handle_click(
+            Some(ids::CANVAS_PROP_ACTION_LINK),
+            &mut focus,
+            &mut measurer,
+        );
+        assert!(app.state.canvas.link_editor().is_some());
+        assert!(focus.is_focused(ids::CANVAS_PANE));
+        for ch in "a.com".chars() {
+            let key = ch.to_string();
+            app.dispatch_event(
+                Event::KeyDown {
+                    key: key.clone(),
+                    text: Some(key),
+                },
+                &mut focus,
+                Some(ids::CANVAS_PANE),
+                &mut measurer,
+            );
+        }
+        app.dispatch_event(
+            Event::KeyDown {
+                key: "Enter".to_owned(),
+                text: None,
+            },
+            &mut focus,
+            Some(ids::CANVAS_PANE),
+            &mut measurer,
+        );
+        assert!(app.state.canvas.link_editor().is_none());
+        assert_eq!(
+            app.state.canvas.scene.get(1).unwrap().link.as_deref(),
+            Some("a.com")
+        );
     }
 }

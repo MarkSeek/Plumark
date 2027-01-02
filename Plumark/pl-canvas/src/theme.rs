@@ -13,7 +13,10 @@ use rr_core::Color;
 use crate::model::{Rgba, FILL_PALETTE, STROKE_PALETTE};
 
 pub const INPUT: Color = Color::rgb(38, 42, 52);
+pub const ELEVATED: Color = Color::rgb(34, 37, 45);
 pub const BORDER: Color = Color::rgb(48, 52, 62);
+pub const TEXT: Color = Color::rgb(245, 246, 248);
+pub const TEXT_MUTED: Color = Color::rgb(135, 142, 158);
 pub const ACCENT: Color = Color::rgb(123, 134, 232);
 pub const CODE_BLOCK_BG: Color = Color::rgb(24, 27, 34);
 /// Translucent frame marquee fill so shapes underneath stay visible while box-selecting.
@@ -27,10 +30,10 @@ pub const STROKE_PALETTE_DARK: [Rgba; 6] = [
 /// Muted dark backgrounds paired with `STROKE_PALETTE_DARK` so light ink stays legible.
 pub const FILL_PALETTE_DARK: [Option<Rgba>; 6] = [
     None,
-    Some(0xff1e3a5f),
-    Some(0xff2b5d3a),
-    Some(0xff665a1e),
     Some(0xff6b2b2b),
+    Some(0xff2b5d3a),
+    Some(0xff1e3a5f),
+    Some(0xff665a1e),
     Some(0xff4a2e63),
 ];
 

@@ -76,6 +76,23 @@ pub enum Icon {
     CanvasLine,
     CanvasDraw,
     CanvasText,
+    /// Canvas properties card controls (inline SVGs).
+    CanvasFillHachure,
+    CanvasFillCross,
+    CanvasFillSolid,
+    CanvasWidthSmall,
+    CanvasWidthMedium,
+    CanvasWidthLarge,
+    CanvasDashSolid,
+    CanvasDashDashed,
+    CanvasDashDotted,
+    CanvasCornerSharp,
+    CanvasCornerRound,
+    CanvasLayerBack,
+    CanvasLayerBackward,
+    CanvasLayerForward,
+    CanvasLayerFront,
+    CanvasDelete,
 }
 
 impl Icon {
@@ -132,6 +149,22 @@ impl Icon {
             Icon::CanvasLine => "canvas_line.svg",
             Icon::CanvasDraw => "canvas_draw.svg",
             Icon::CanvasText => "canvas_text.svg",
+            Icon::CanvasFillHachure => "canvas_fill_hachure.svg",
+            Icon::CanvasFillCross => "canvas_fill_cross.svg",
+            Icon::CanvasFillSolid => "canvas_fill_solid.svg",
+            Icon::CanvasWidthSmall => "canvas_width_small.svg",
+            Icon::CanvasWidthMedium => "canvas_width_medium.svg",
+            Icon::CanvasWidthLarge => "canvas_width_large.svg",
+            Icon::CanvasDashSolid => "canvas_dash_solid.svg",
+            Icon::CanvasDashDashed => "canvas_dash_dashed.svg",
+            Icon::CanvasDashDotted => "canvas_dash_dotted.svg",
+            Icon::CanvasCornerSharp => "canvas_corner_sharp.svg",
+            Icon::CanvasCornerRound => "canvas_corner_round.svg",
+            Icon::CanvasLayerBack => "canvas_layer_back.svg",
+            Icon::CanvasLayerBackward => "canvas_layer_backward.svg",
+            Icon::CanvasLayerForward => "canvas_layer_forward.svg",
+            Icon::CanvasLayerFront => "canvas_layer_front.svg",
+            Icon::CanvasDelete => "canvas_delete.svg",
         }
     }
 }
@@ -265,6 +298,38 @@ fn history_svg(_icon: Icon, color: Color) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Canvas properties card controls use inline SVGs, keeping the icon-only property buttons crisp without extra asset files.
+fn canvas_property_svg(icon: Icon, color: Color) -> Vec<u8> {
+    let c = format!("{:02x}{:02x}{:02x}", color.r, color.g, color.b);
+    let body: String = match icon {
+        Icon::CanvasFillHachure => r##"<defs><clipPath id="h"><rect x="4" y="4" width="16" height="16" rx="2"/></clipPath></defs><rect x="4" y="4" width="16" height="16" rx="2"/><g clip-path="url(#h)"><path d="M2 10 L10 2 M2 16 L16 2 M4 21 L21 4 M10 22 L22 10 M16 22 L22 16"/></g>"##.to_owned(),
+        Icon::CanvasFillCross => r##"<defs><clipPath id="h"><rect x="4" y="4" width="16" height="16" rx="2"/></clipPath></defs><rect x="4" y="4" width="16" height="16" rx="2"/><g clip-path="url(#h)"><path d="M2 10 L10 2 M2 16 L16 2 M4 21 L21 4 M10 22 L22 10 M16 22 L22 16 M14 2 L2 14 M20 4 L4 20 M22 12 L12 22 M22 18 L18 22"/></g>"##.to_owned(),
+        Icon::CanvasFillSolid => format!(
+            r##"<rect x="4" y="4" width="16" height="16" rx="2" fill="#{c}" stroke="none"/>"##
+        ),
+        Icon::CanvasWidthSmall => r##"<path d="M4 12 H20" stroke-width="1.2"/>"##.to_owned(),
+        Icon::CanvasWidthMedium => r##"<path d="M4 12 H20" stroke-width="2"/>"##.to_owned(),
+        Icon::CanvasWidthLarge => r##"<path d="M4 12 H20" stroke-width="3.4"/>"##.to_owned(),
+        Icon::CanvasDashSolid => r##"<path d="M4 12 H20"/>"##.to_owned(),
+        Icon::CanvasDashDashed => r##"<path d="M4 12 H8 M11 12 H15 M18 12 H20"/>"##.to_owned(),
+        Icon::CanvasDashDotted => format!(
+            r##"<circle cx="6" cy="12" r="1.2" fill="#{c}" stroke="none"/><circle cx="12" cy="12" r="1.2" fill="#{c}" stroke="none"/><circle cx="18" cy="12" r="1.2" fill="#{c}" stroke="none"/>"##
+        ),
+        Icon::CanvasCornerSharp => r##"<path d="M5 5 H19 V19 H5 Z" stroke-linejoin="miter"/>"##.to_owned(),
+        Icon::CanvasCornerRound => r##"<rect x="5" y="5" width="14" height="14" rx="5"/>"##.to_owned(),
+        Icon::CanvasLayerBack => r##"<path d="M12 4 V15"/><path d="M6 9 L12 15 L18 9"/><path d="M5 20 H19"/>"##.to_owned(),
+        Icon::CanvasLayerBackward => r##"<path d="M12 4 V19"/><path d="M6 13 L12 19 L18 13"/>"##.to_owned(),
+        Icon::CanvasLayerForward => r##"<path d="M12 20 V5"/><path d="M6 11 L12 5 L18 11"/>"##.to_owned(),
+        Icon::CanvasLayerFront => r##"<path d="M12 20 V9"/><path d="M6 15 L12 9 L18 15"/><path d="M5 4 H19"/>"##.to_owned(),
+        Icon::CanvasDelete => r##"<path d="M4 7 H20"/><path d="M9.5 7 V4.5 H14.5 V7"/><path d="M6.5 7 L7.5 20 H16.5 L17.5 7"/><path d="M10 11 V16.5"/><path d="M14 11 V16.5"/>"##.to_owned(),
+        _ => String::new(),
+    };
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"##
+    )
+    .into_bytes()
+}
+
 /// Rasterize external SVG bytes into an RGBA bitmap, shared by remote images and local SVGs.
 pub fn decode_svg(bytes: &[u8]) -> Result<Arc<RgbaImage>, String> {
     let options = usvg::Options::default();
@@ -344,7 +409,23 @@ fn embedded_svg(icon: Icon) -> Option<&'static [u8]> {
         | Icon::VaultRefresh
         | Icon::VaultCollapse
         | Icon::VaultCloseFolder
-        | Icon::History => return None,
+        | Icon::History
+        | Icon::CanvasFillHachure
+        | Icon::CanvasFillCross
+        | Icon::CanvasFillSolid
+        | Icon::CanvasWidthSmall
+        | Icon::CanvasWidthMedium
+        | Icon::CanvasWidthLarge
+        | Icon::CanvasDashSolid
+        | Icon::CanvasDashDashed
+        | Icon::CanvasDashDotted
+        | Icon::CanvasCornerSharp
+        | Icon::CanvasCornerRound
+        | Icon::CanvasLayerBack
+        | Icon::CanvasLayerBackward
+        | Icon::CanvasLayerForward
+        | Icon::CanvasLayerFront
+        | Icon::CanvasDelete => return None,
     };
     Some(bytes)
 }
@@ -358,6 +439,22 @@ fn render(icon: Icon, size: u32, color: Color) -> Result<Arc<RgbaImage>, String>
         | Icon::VaultCollapse
         | Icon::VaultCloseFolder => Cow::Owned(vault_action_svg(icon, color)),
         Icon::History => Cow::Owned(history_svg(icon, color)),
+        Icon::CanvasFillHachure
+        | Icon::CanvasFillCross
+        | Icon::CanvasFillSolid
+        | Icon::CanvasWidthSmall
+        | Icon::CanvasWidthMedium
+        | Icon::CanvasWidthLarge
+        | Icon::CanvasDashSolid
+        | Icon::CanvasDashDashed
+        | Icon::CanvasDashDotted
+        | Icon::CanvasCornerSharp
+        | Icon::CanvasCornerRound
+        | Icon::CanvasLayerBack
+        | Icon::CanvasLayerBackward
+        | Icon::CanvasLayerForward
+        | Icon::CanvasLayerFront
+        | Icon::CanvasDelete => Cow::Owned(canvas_property_svg(icon, color)),
         _ => Cow::Borrowed(
             embedded_svg(icon)
                 .ok_or_else(|| format!("No embedded SVG for icon {}", icon.file_name()))?,
@@ -595,6 +692,22 @@ mod tests {
             Icon::CanvasLine,
             Icon::CanvasDraw,
             Icon::CanvasText,
+            Icon::CanvasFillHachure,
+            Icon::CanvasFillCross,
+            Icon::CanvasFillSolid,
+            Icon::CanvasWidthSmall,
+            Icon::CanvasWidthMedium,
+            Icon::CanvasWidthLarge,
+            Icon::CanvasDashSolid,
+            Icon::CanvasDashDashed,
+            Icon::CanvasDashDotted,
+            Icon::CanvasCornerSharp,
+            Icon::CanvasCornerRound,
+            Icon::CanvasLayerBack,
+            Icon::CanvasLayerBackward,
+            Icon::CanvasLayerForward,
+            Icon::CanvasLayerFront,
+            Icon::CanvasDelete,
         ];
         for icon in icons {
             let image = render(icon, 24, pl_theme::ICON)

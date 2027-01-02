@@ -5,13 +5,14 @@ use rr_frame::Frame;
 use rr_text::TextMeasurer;
 
 use crate::geometry::{
-    arrow_head_points, dash_segments, element_outline_for_scale, resize_handle_positions,
-    rounded_rect_points_for_scale,
+    arrow_head_points, dash_segments, element_outline_for_scale, hatch_segments, kind_aabb,
+    resize_handle_positions, rounded_rect_points_for_scale,
 };
 use crate::model::{
-    CanvasCamera, CanvasDrag, CanvasElement, CanvasPreview, CanvasScene, ElementKind, Point,
+    CanvasCamera, CanvasDrag, CanvasElement, CanvasPreview, CanvasScene, ElementKind, FillStyle,
+    Point,
 };
-use crate::state::{build_element_kind, CanvasState};
+use crate::state::{build_element_kind, CanvasLinkEditor, CanvasState};
 
 /// Draw the interactive infinite canvas into `viewport` (logical pixels).
 pub fn draw_scene(
@@ -247,7 +248,25 @@ fn draw_element(
                         | ElementKind::Diamond { .. }
                 ) && screen.len() >= 3
                 {
-                    frame.fill_polygon(&screen, fill);
+                    match element.style.fill_style {
+                        FillStyle::Solid => frame.fill_polygon(&screen, fill),
+                        FillStyle::Hachure => draw_hatch_fill(
+                            frame,
+                            &outline,
+                            camera,
+                            fill,
+                            false,
+                            element.style.stroke_width,
+                        ),
+                        FillStyle::CrossHatch => draw_hatch_fill(
+                            frame,
+                            &outline,
+                            camera,
+                            fill,
+                            true,
+                            element.style.stroke_width,
+                        ),
+                    }
                 }
             }
             let dash = element.style.stroke_style.dash().map(|(d, g)| {
@@ -273,6 +292,45 @@ fn draw_element(
                     frame.fill_polygon(&head[0..3], stroke);
                 }
             }
+        }
+    }
+    if element.link.is_some() {
+        let (_, upper) = kind_aabb(&element.kind);
+        let corner = camera.world_to_screen(upper);
+        let x = corner[0].round() as i32 + 5;
+        let y = corner[1].round() as i32 + 5;
+        if viewport.contains((x, y)) {
+            frame.round_rect(RectI::new(x - 4, y - 4, 8, 8), 4, crate::theme::ACCENT);
+        }
+    }
+}
+
+fn draw_hatch_fill(
+    frame: &mut Frame,
+    outline: &[Point],
+    camera: &CanvasCamera,
+    color: Color,
+    cross: bool,
+    stroke_width: f32,
+) {
+    let spacing = 8.0 + stroke_width as f64 * 2.0;
+    let thickness = (stroke_width * camera.zoom as f32 * 0.55).clamp(0.75, 8.0);
+    let mut angles = vec![std::f64::consts::FRAC_PI_4];
+    if cross {
+        angles.push(3.0 * std::f64::consts::FRAC_PI_4);
+    }
+    for angle in angles {
+        for (a, b) in hatch_segments(outline, spacing, angle) {
+            let sa = camera.world_to_screen(a);
+            let sb = camera.world_to_screen(b);
+            frame.smooth_line(
+                sa[0] as f32,
+                sa[1] as f32,
+                sb[0] as f32,
+                sb[1] as f32,
+                thickness,
+                color,
+            );
         }
     }
 }
@@ -364,4 +422,63 @@ fn draw_overlays(
         }
         _ => {}
     }
+    if let Some(editor) = &canvas.link_editor {
+        draw_link_editor(frame, editor, viewport, measurer);
+    }
+}
+
+fn draw_link_editor(
+    frame: &mut Frame,
+    editor: &CanvasLinkEditor,
+    viewport: RectI,
+    measurer: &mut dyn TextMeasurer,
+) {
+    let width = (viewport.width - 40).clamp(160, 380);
+    let panel = RectI::new(
+        viewport.x + (viewport.width - width) / 2,
+        viewport.bottom() - 86,
+        width,
+        34,
+    );
+    frame.round_rect(
+        RectI::new(panel.x - 1, panel.y - 1, panel.width + 2, panel.height + 2),
+        9,
+        crate::theme::BORDER,
+    );
+    frame.round_rect(panel, 8, crate::theme::ELEVATED);
+    let text_x = panel.x + 12;
+    let baseline = panel.y + 22;
+    if editor.text.is_empty() {
+        frame.text(
+            text_x,
+            baseline,
+            "Paste link, Enter to save, Esc to cancel",
+            13.0,
+            crate::theme::TEXT_MUTED,
+            None,
+        );
+    } else {
+        frame.text(
+            text_x,
+            baseline,
+            editor.text.clone(),
+            13.0,
+            crate::theme::TEXT,
+            None,
+        );
+    }
+    let caret_x = text_x
+        + if editor.text.is_empty() {
+            0
+        } else {
+            measurer.measure(&editor.text, 13.0, None) as i32
+        };
+    frame.smooth_line(
+        caret_x as f32,
+        panel.y as f32 + 8.0,
+        caret_x as f32,
+        panel.y as f32 + 27.0,
+        1.4,
+        crate::theme::ACCENT,
+    );
 }

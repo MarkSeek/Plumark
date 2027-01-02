@@ -8,8 +8,8 @@ use rr_input::{KeyModifiers, PointerButton};
 
 use crate::geometry::{aabb_of_points, apply_resize, hit_resize_handle, kind_aabb, translate_kind};
 use crate::model::{
-    CanvasCamera, CanvasDrag, CanvasScene, CanvasStyle, ElementKind, Point, ResizeHandle,
-    StrokeStyle, Tool, FILL_PALETTE, STROKE_PALETTE, WIDTH_PALETTE,
+    CanvasCamera, CanvasDrag, CanvasScene, CanvasStyle, ElementKind, FillStyle, Point,
+    ResizeHandle, StrokeStyle, Tool, FILL_PALETTE, STROKE_PALETTE, WIDTH_PALETTE,
 };
 use crate::serialize::{from_json, to_fenced_block, to_json};
 use crate::spatial::ElementIndex;
@@ -25,6 +25,13 @@ pub struct CanvasTextEditor {
     pub cursor: usize,
 }
 
+/// Inline link URL editor for a single selected element.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanvasLinkEditor {
+    pub element_id: u64,
+    pub text: String,
+}
+
 /// Complete state of the infinite canvas workspace.
 #[derive(Debug)]
 pub struct CanvasState {
@@ -35,6 +42,7 @@ pub struct CanvasState {
     pub style: CanvasStyle,
     pub drag: CanvasDrag,
     pub text_editor: Option<CanvasTextEditor>,
+    pub link_editor: Option<CanvasLinkEditor>,
     pub preedit: String,
     pub show_grid: bool,
     pub json_path: Option<PathBuf>,
@@ -60,6 +68,7 @@ impl Clone for CanvasState {
             style: self.style,
             drag: self.drag.clone(),
             text_editor: self.text_editor.clone(),
+            link_editor: self.link_editor.clone(),
             preedit: self.preedit.clone(),
             show_grid: self.show_grid,
             json_path: self.json_path.clone(),
@@ -92,6 +101,7 @@ impl CanvasState {
             style: CanvasStyle::default(),
             drag: CanvasDrag::None,
             text_editor: None,
+            link_editor: None,
             preedit: String::new(),
             show_grid: true,
             json_path: None,
@@ -187,6 +197,11 @@ impl CanvasState {
         }
     }
 
+    pub fn set_fill_style(&mut self, fill_style: FillStyle) {
+        self.style.fill_style = fill_style;
+        self.apply_style_to_selection();
+    }
+
     pub fn set_width_index(&mut self, index: usize) {
         if let Some(&width) = WIDTH_PALETTE.get(index) {
             self.style.stroke_width = width;
@@ -207,6 +222,56 @@ impl CanvasState {
     pub fn set_opacity(&mut self, opacity: u8) {
         self.style.opacity = opacity.min(100);
         self.apply_style_to_selection();
+    }
+
+    /// Move selected elements one step toward the top of the z-order.
+    pub fn bring_forward(&mut self) -> bool {
+        if self.selection.is_empty() {
+            return false;
+        }
+        let len = self.scene.elements.len();
+        let can_move = (0..len.saturating_sub(1)).any(|index| {
+            self.selection.contains(&self.scene.elements[index].id)
+                && !self.selection.contains(&self.scene.elements[index + 1].id)
+        });
+        if !can_move {
+            return false;
+        }
+        self.push_undo();
+        for index in (0..len.saturating_sub(1)).rev() {
+            let current_selected = self.selection.contains(&self.scene.elements[index].id);
+            let next_selected = self.selection.contains(&self.scene.elements[index + 1].id);
+            if current_selected && !next_selected {
+                self.scene.elements.swap(index, index + 1);
+            }
+        }
+        self.commit();
+        true
+    }
+
+    /// Move selected elements one step toward the bottom of the z-order.
+    pub fn send_backward(&mut self) -> bool {
+        if self.selection.is_empty() {
+            return false;
+        }
+        let len = self.scene.elements.len();
+        let can_move = (0..len.saturating_sub(1)).any(|index| {
+            !self.selection.contains(&self.scene.elements[index].id)
+                && self.selection.contains(&self.scene.elements[index + 1].id)
+        });
+        if !can_move {
+            return false;
+        }
+        self.push_undo();
+        for index in 0..len.saturating_sub(1) {
+            let current_selected = self.selection.contains(&self.scene.elements[index].id);
+            let next_selected = self.selection.contains(&self.scene.elements[index + 1].id);
+            if !current_selected && next_selected {
+                self.scene.elements.swap(index, index + 1);
+            }
+        }
+        self.commit();
+        true
     }
 
     /// Move selected elements to the top of the z-order.
@@ -299,6 +364,9 @@ impl CanvasState {
         modifiers: KeyModifiers,
     ) -> bool {
         self.last_screen = screen_point;
+        if self.link_editor.is_some() {
+            self.finish_link_edit(true);
+        }
         if self.text_editor.is_some() {
             self.finish_text_edit();
         }
@@ -585,6 +653,9 @@ impl CanvasState {
 
     /// Keyboard shortcuts and text editing; `text` is the printable character from winit.
     pub fn key_down(&mut self, key: &str, modifiers: KeyModifiers, text: Option<&str>) -> bool {
+        if self.link_editor.is_some() {
+            return self.link_editor_key(key, text);
+        }
         if self.text_editor.is_some() {
             return self.text_editor_key(key, text);
         }
@@ -694,6 +765,89 @@ impl CanvasState {
 
     pub fn text_editor(&self) -> Option<&CanvasTextEditor> {
         self.text_editor.as_ref()
+    }
+
+    pub fn link_editor(&self) -> Option<&CanvasLinkEditor> {
+        self.link_editor.as_ref()
+    }
+
+    /// Open the inline link editor for the single selected element.
+    pub fn begin_link_edit(&mut self) -> bool {
+        if self.selection.len() != 1 {
+            return false;
+        }
+        let id = self.selection[0];
+        let Some(text) = self
+            .scene
+            .get(id)
+            .map(|element| element.link.clone().unwrap_or_default())
+        else {
+            return false;
+        };
+        self.finish_text_edit();
+        self.drag = CanvasDrag::None;
+        self.link_editor = Some(CanvasLinkEditor {
+            element_id: id,
+            text,
+        });
+        true
+    }
+
+    /// Close the link editor, optionally saving its text as the element link.
+    pub fn finish_link_edit(&mut self, save: bool) {
+        let Some(editor) = self.link_editor.take() else {
+            return;
+        };
+        if !save {
+            return;
+        }
+        let trimmed = editor.text.trim();
+        let link = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+        let changed = self
+            .scene
+            .get(editor.element_id)
+            .is_some_and(|element| element.link != link);
+        if changed {
+            self.push_undo();
+            if let Some(element) = self.scene.get_mut(editor.element_id) {
+                element.link = link;
+            }
+            self.commit();
+        }
+    }
+
+    fn link_editor_key(&mut self, key: &str, text: Option<&str>) -> bool {
+        match key {
+            "Enter" => {
+                self.finish_link_edit(true);
+                true
+            }
+            "Escape" => {
+                self.finish_link_edit(false);
+                true
+            }
+            "Backspace" => {
+                if let Some(editor) = &mut self.link_editor {
+                    editor.text.pop();
+                }
+                true
+            }
+            _ => {
+                if let Some(ch) = text {
+                    if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                        if let Some(editor) = &mut self.link_editor {
+                            editor.text.push_str(ch);
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+        }
     }
 
     /// Replace the scene with one parsed from JSON.
@@ -1067,6 +1221,48 @@ mod tests {
             );
             assert_eq!(canvas.selection.len(), 1);
         }
+    }
+
+    #[test]
+    fn fill_style_layer_steps_and_link_editor() {
+        let mut canvas = CanvasState::new();
+        for i in 0..3 {
+            canvas.set_tool(Tool::Rect);
+            let x = i as f64 * 100.0;
+            canvas.pointer_down([x, 0.0], PointerButton::Left, mods());
+            canvas.pointer_move([x + 30.0, 30.0]);
+            canvas.pointer_up([x + 30.0, 30.0]);
+        }
+        let ids: Vec<u64> = canvas.scene.elements.iter().map(|e| e.id).collect();
+        canvas.selection = vec![ids[0]];
+        canvas.set_fill_style(FillStyle::Hachure);
+        assert_eq!(canvas.style.fill_style, FillStyle::Hachure);
+        assert_eq!(
+            canvas.scene.get(ids[0]).unwrap().style.fill_style,
+            FillStyle::Hachure
+        );
+
+        assert!(canvas.bring_forward());
+        assert_eq!(canvas.scene.elements[1].id, ids[0]);
+        assert!(canvas.send_backward());
+        assert_eq!(canvas.scene.elements[0].id, ids[0]);
+
+        assert!(canvas.begin_link_edit());
+        assert!(canvas.key_down("h", mods(), Some("https://example.com")));
+        assert!(canvas.key_down("Enter", mods(), None));
+        assert_eq!(
+            canvas.scene.get(ids[0]).unwrap().link.as_deref(),
+            Some("https://example.com")
+        );
+        assert!(canvas.link_editor().is_none());
+
+        assert!(canvas.begin_link_edit());
+        assert!(canvas.key_down("Backspace", mods(), None));
+        assert!(canvas.key_down("Escape", mods(), None));
+        assert_eq!(
+            canvas.scene.get(ids[0]).unwrap().link.as_deref(),
+            Some("https://example.com")
+        );
     }
 
     #[test]

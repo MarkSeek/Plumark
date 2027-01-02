@@ -768,6 +768,9 @@ const CANVAS_PROP_WIDTH_BASE: u64 = 6520;
 const CANVAS_PROP_WIDTH_END: u64 = 6523;
 const CANVAS_PROP_DASH_BASE: u64 = 6530;
 const CANVAS_PROP_DASH_END: u64 = 6533;
+/// Index-encoded fill-style buttons, in the order of `pl_canvas::FillStyle::ALL`.
+const CANVAS_PROP_FILL_STYLE_BASE: u64 = 6540;
+const CANVAS_PROP_FILL_STYLE_END: u64 = 6543;
 const CANVAS_PROP_CORNER_BASE: u64 = 6550;
 const CANVAS_PROP_CORNER_END: u64 = 6552;
 
@@ -801,10 +804,21 @@ pub fn canvas_prop_corner(index: usize) -> WidgetId {
 pub fn canvas_prop_corner_index(id: WidgetId) -> Option<usize> {
     parse_index(id, CANVAS_PROP_CORNER_BASE, CANVAS_PROP_CORNER_END)
 }
+pub fn canvas_prop_fill_style(index: usize) -> WidgetId {
+    WidgetId::new(CANVAS_PROP_FILL_STYLE_BASE + index as u64)
+}
+pub fn canvas_prop_fill_style_index(id: WidgetId) -> Option<usize> {
+    parse_index(id, CANVAS_PROP_FILL_STYLE_BASE, CANVAS_PROP_FILL_STYLE_END)
+}
 
 pub const CANVAS_PROP_OPACITY: WidgetId = WidgetId::new(6560);
 pub const CANVAS_PROP_BACK: WidgetId = WidgetId::new(6570);
-pub const CANVAS_PROP_FRONT: WidgetId = WidgetId::new(6571);
+pub const CANVAS_PROP_BACKWARD: WidgetId = WidgetId::new(6571);
+pub const CANVAS_PROP_FORWARD: WidgetId = WidgetId::new(6572);
+pub const CANVAS_PROP_FRONT: WidgetId = WidgetId::new(6573);
+pub const CANVAS_PROP_ACTION_DUPLICATE: WidgetId = WidgetId::new(6580);
+pub const CANVAS_PROP_ACTION_DELETE: WidgetId = WidgetId::new(6581);
+pub const CANVAS_PROP_ACTION_LINK: WidgetId = WidgetId::new(6582);
 
 #[cfg(test)]
 mod tests {
@@ -897,5 +911,11 @@ mod tests {
         assert_eq!(slash_item_index(slash_item(4)), Some(4));
         assert_eq!(slash_item_index(SLASH_MENU), None);
         assert_eq!(slash_item_index(EDITOR), None);
+        assert_eq!(
+            canvas_prop_fill_style_index(canvas_prop_fill_style(2)),
+            Some(2)
+        );
+        assert_eq!(canvas_prop_fill_style_index(CANVAS_PROP_ACTION_LINK), None);
+        assert_eq!(canvas_prop_fill_style_index(CANVAS_PROP_BACK), None);
     }
 }

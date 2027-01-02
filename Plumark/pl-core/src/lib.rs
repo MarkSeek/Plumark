@@ -93,7 +93,7 @@ pub const RELATED_DETAIL_ROW_HEIGHT: i32 = 20;
 /// Outline/task row height in a Related card, slightly taller than a link row to add vertical padding around content.
 pub const RELATED_OUTLINE_ROW_HEIGHT: i32 = 24;
 /// Height of the Canvas properties card shown at the top of the Related page in Canvas mode.
-pub const CANVAS_PROPERTIES_CARD_HEIGHT: i32 = 354;
+pub const CANVAS_PROPERTIES_CARD_HEIGHT: i32 = 468;
 
 /// Available chat body width = panel width - this value; shared by drawing and scroll estimation.
 pub const CHAT_TEXT_WIDTH_INSET: i32 = 76;

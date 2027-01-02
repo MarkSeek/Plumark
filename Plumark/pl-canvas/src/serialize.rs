@@ -4,7 +4,9 @@
 
 use serde_json::{json, Value};
 
-use crate::model::{CanvasElement, CanvasScene, ElementKind, ElementStyle, Point, StrokeStyle};
+use crate::model::{
+    CanvasElement, CanvasScene, ElementKind, ElementStyle, FillStyle, Point, StrokeStyle,
+};
 
 /// Fenced code block language tag used for embedded canvas scenes.
 pub const FENCE_LANG: &str = "canvas";
@@ -116,8 +118,15 @@ fn element_to_value(element: &CanvasElement) -> Value {
             StrokeStyle::Dotted => "dotted",
         }),
     );
+    obj.insert(
+        "fill_style".to_owned(),
+        json!(element.style.fill_style.tag()),
+    );
     obj.insert("roundness".to_owned(), json!(element.style.roundness));
     obj.insert("opacity".to_owned(), json!(element.style.opacity));
+    if let Some(link) = &element.link {
+        obj.insert("link".to_owned(), json!(link));
+    }
     match &element.kind {
         ElementKind::Rect { x, y, w, h }
         | ElementKind::Ellipse { x, y, w, h }
@@ -174,6 +183,11 @@ fn element_from_value(value: &Value) -> Result<CanvasElement, String> {
             Some("dotted") => StrokeStyle::Dotted,
             _ => StrokeStyle::Solid,
         },
+        fill_style: value
+            .get("fill_style")
+            .and_then(Value::as_str)
+            .map(FillStyle::from_tag)
+            .unwrap_or_default(),
         roundness: value
             .get("roundness")
             .and_then(Value::as_bool)
@@ -222,7 +236,14 @@ fn element_from_value(value: &Value) -> Result<CanvasElement, String> {
         },
         other => return Err(format!("unknown canvas element kind: {other}")),
     };
-    Ok(CanvasElement::new(id, kind, style))
+    let mut element = CanvasElement::new(id, kind, style);
+    element.link = value
+        .get("link")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|link| !link.is_empty())
+        .map(str::to_owned);
+    Ok(element)
 }
 
 #[cfg(test)]
@@ -236,10 +257,11 @@ mod tests {
             fill: Some(0xffffec99),
             stroke_width: 2.5,
             stroke_style: StrokeStyle::Dashed,
+            fill_style: FillStyle::CrossHatch,
             roundness: false,
             opacity: 75,
         };
-        scene.push(CanvasElement::new(
+        let mut first = CanvasElement::new(
             1,
             ElementKind::Rect {
                 x: 10.0,
@@ -248,7 +270,9 @@ mod tests {
                 h: 50.0,
             },
             style,
-        ));
+        );
+        first.link = Some("https://example.com".to_owned());
+        scene.push(first);
         scene.push(CanvasElement::new(
             2,
             ElementKind::Arrow {
@@ -286,6 +310,11 @@ mod tests {
         let parsed = from_json(&json).expect("parse serialized scene");
         assert_eq!(parsed.elements.len(), scene.elements.len());
         assert_eq!(parsed.elements[0].kind, scene.elements[0].kind);
+        assert_eq!(parsed.elements[0].style.fill_style, FillStyle::CrossHatch);
+        assert_eq!(
+            parsed.elements[0].link.as_deref(),
+            Some("https://example.com")
+        );
         assert_eq!(parsed.elements[3].style.fill, scene.elements[3].style.fill);
     }
 
