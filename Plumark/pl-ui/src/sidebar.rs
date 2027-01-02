@@ -265,6 +265,118 @@ fn truncate_to_width(
     ellipsize_text_measured(value, max_width, font_size, measurer)
 }
 
+/// Draw one file-tree row (hover/selection background, chevron, icon, label) at the given y
+/// and register its hit region; shared by the scrolling rows and the pinned sticky rows.
+/// The drop-target outline is only drawn for real rows, not for their pinned copies.
+fn draw_tree_row(
+    frame: &mut Frame,
+    rect: RectI,
+    viewport: RectI,
+    state: &AppState,
+    row: &pl_core::vault::TreeRow,
+    id: WidgetId,
+    y: i32,
+    show_drop_target: bool,
+) {
+    let row_rect = sidebar_row_rect(rect, y, pl_core::TREE_ROW_HEIGHT);
+    let selected = !row.is_dir
+        && state
+            .active_doc_path()
+            .is_some_and(|active| active == row.path.as_path());
+    let icon_color = if selected {
+        pl_theme::SELECTION_TEXT
+    } else {
+        pl_theme::ICON
+    };
+    let label_color = if selected {
+        pl_theme::SELECTION_TEXT
+    } else {
+        pl_theme::TEXT_SECONDARY
+    };
+
+    paint_hover_background(
+        frame,
+        row_rect,
+        state.is_hovered(id),
+        pl_theme::RADIUS,
+        pl_theme::HOVER,
+    );
+    if selected {
+        panel(frame, row_rect, pl_theme::SELECTION, pl_theme::RADIUS);
+    }
+    if show_drop_target && state.tree_drop_target() == Some(row.path.as_path()) {
+        outlined_panel(
+            frame,
+            row_rect,
+            4,
+            pl_theme::SELECTION_DIM,
+            pl_theme::ACCENT,
+        );
+    }
+    frame.hit_rect(id, row_rect);
+
+    let indent = (row.depth as i32 * 14).min(viewport.width / 3);
+    let chevron_x = rect.x + ROW_ICON_X + indent;
+    if row.is_dir {
+        chevron(
+            frame,
+            chevron_x,
+            y + 9,
+            pl_theme::ICON,
+            state.is_dir_expanded(&row.path),
+        );
+    }
+    let icon_x = chevron_x;
+    if !row.is_dir {
+        tree_file_icon(frame, icon_x, y + TREE_FILE_ICON_Y_OFFSET, icon_color);
+    }
+    let text_x = icon_x
+        + if row.is_dir {
+            GROUP_CHEVRON_TEXT_GAP
+        } else {
+            TREE_FILE_TEXT_GAP
+        };
+    let available = (viewport.right() - text_x - 4).max(0) as f32;
+    text(
+        frame,
+        text_x,
+        tree_text_baseline(y),
+        fit_label(&row.name, available, pl_theme::FONT_NAV),
+        pl_theme::FONT_NAV,
+        label_color,
+    );
+}
+
+/// Pinned ancestor rows at the top of the viewport ("sticky scroll", as in common file
+/// explorers): an opaque band is drawn first so rows scrolling underneath are hidden, then
+/// each pinned row is drawn in its stacking slot with its own hit region, so clicking it
+/// collapses that folder.
+fn draw_sticky_tree_rows(frame: &mut Frame, rect: RectI, viewport: RectI, state: &AppState) {
+    let sticky = state.sticky_tree_rows(viewport.height);
+    if sticky.is_empty() {
+        return;
+    }
+    let band = sidebar_row_rect(
+        rect,
+        viewport.y,
+        sticky.len() as i32 * pl_core::TREE_ROW_HEIGHT,
+    );
+    frame.rect(band, pl_theme::WINDOW);
+    for (slot, row) in sticky.iter().enumerate() {
+        let y = viewport.y + slot as i32 * pl_core::TREE_ROW_HEIGHT;
+        draw_tree_row(
+            frame,
+            rect,
+            viewport,
+            state,
+            row,
+            ids::tree_sticky(slot),
+            y,
+            false,
+        );
+    }
+}
+
 /// Draw the notes directory tree: the root row plus child rows expanded according to state, registering hit regions only within the viewport.
 fn draw_file_tree(
     frame: &mut Frame,
@@ -277,7 +389,6 @@ fn draw_file_tree(
     let content_height = rows.len() as i32 * pl_core::TREE_ROW_HEIGHT;
     let max_scroll = (content_height - viewport.height).max(0);
     let scroll = state.tree_scroll_y.clamp(0, max_scroll);
-    let active_path = state.active_doc_path();
 
     frame.push_clip(viewport);
     for (index, row) in rows.iter().enumerate() {
@@ -285,8 +396,6 @@ fn draw_file_tree(
         if y + pl_core::TREE_ROW_HEIGHT <= viewport.y || y >= viewport.bottom() {
             continue;
         }
-        let row_rect = sidebar_row_rect(rect, y, pl_core::TREE_ROW_HEIGHT);
-        let id = ids::tree_node(index);
         if state
             .tree_edit
             .as_ref()
@@ -294,71 +403,18 @@ fn draw_file_tree(
         {
             continue;
         }
-        let selected =
-            !row.is_dir && active_path.is_some() && active_path == Some(row.path.as_path());
-        let icon_color = if selected {
-            pl_theme::SELECTION_TEXT
-        } else {
-            pl_theme::ICON
-        };
-        let label_color = if selected {
-            pl_theme::SELECTION_TEXT
-        } else {
-            pl_theme::TEXT_SECONDARY
-        };
-
-        paint_hover_background(
+        draw_tree_row(
             frame,
-            row_rect,
-            state.is_hovered(id),
-            pl_theme::RADIUS,
-            pl_theme::HOVER,
-        );
-        if selected {
-            panel(frame, row_rect, pl_theme::SELECTION, pl_theme::RADIUS);
-        }
-        if state.tree_drop_target() == Some(row.path.as_path()) {
-            outlined_panel(
-                frame,
-                row_rect,
-                4,
-                pl_theme::SELECTION_DIM,
-                pl_theme::ACCENT,
-            );
-        }
-        frame.hit_rect(id, row_rect);
-
-        let indent = (row.depth as i32 * 14).min(viewport.width / 3);
-        let chevron_x = rect.x + ROW_ICON_X + indent;
-        if row.is_dir {
-            chevron(
-                frame,
-                chevron_x,
-                y + 9,
-                pl_theme::ICON,
-                state.is_dir_expanded(&row.path),
-            );
-        }
-        let icon_x = chevron_x;
-        if !row.is_dir {
-            tree_file_icon(frame, icon_x, y + TREE_FILE_ICON_Y_OFFSET, icon_color);
-        }
-        let text_x = icon_x
-            + if row.is_dir {
-                GROUP_CHEVRON_TEXT_GAP
-            } else {
-                TREE_FILE_TEXT_GAP
-            };
-        let available = (viewport.right() - text_x - 4).max(0) as f32;
-        text(
-            frame,
-            text_x,
-            tree_text_baseline(y),
-            fit_label(&row.name, available, pl_theme::FONT_NAV),
-            pl_theme::FONT_NAV,
-            label_color,
+            rect,
+            viewport,
+            state,
+            row,
+            ids::tree_node(index),
+            y,
+            true,
         );
     }
+    draw_sticky_tree_rows(frame, rect, viewport, state);
     if state.file_tree.is_empty() {
         text(
             frame,
@@ -1039,6 +1095,86 @@ mod tests {
         assert_eq!(scroll.rect.x, row.right());
         assert_eq!(scroll.rect.right(), rect.right());
         assert!(scroll.rect.width > 0);
+    }
+
+    #[test]
+    fn sticky_ancestor_rows_draw_over_top_of_tree_viewport() {
+        let node =
+            |name: &str, path: &str, is_dir: bool, children: Vec<pl_core::vault::FileNode>| {
+                pl_core::vault::FileNode {
+                    name: name.to_owned(),
+                    path: std::path::PathBuf::from(path),
+                    is_dir,
+                    children,
+                }
+            };
+        let mut state = AppState::default();
+        state.set_file_tree(
+            std::path::PathBuf::from("vault"),
+            vec![node(
+                "a",
+                "a",
+                true,
+                vec![node(
+                    "b",
+                    "a/b",
+                    true,
+                    vec![node("note.md", "a/b/note.md", false, Vec::new())]
+                        .into_iter()
+                        .chain((0..30).map(|index| {
+                            node(
+                                &format!("file-{index}.md"),
+                                &format!("a/b/file-{index}.md"),
+                                false,
+                                Vec::new(),
+                            )
+                        }))
+                        .collect(),
+                )],
+            )],
+        );
+        state.expand_tree_dir(std::path::PathBuf::from("a"));
+        state.expand_tree_dir(std::path::PathBuf::from("a/b"));
+        // Scroll so the file inside b is the first visible row: a and b stay pinned.
+        state.tree_scroll_y = 2 * pl_core::TREE_ROW_HEIGHT;
+
+        let rect = RectI::new(0, 0, 260, 647);
+        let viewport = tree_viewport(rect, &state);
+        let mut frame = Frame::new();
+        draw_file_tree(&mut frame, rect, &state, &mut rr_text::ApproxMeasurer);
+
+        let sticky_rects: Vec<RectI> = frame
+            .hits
+            .regions()
+            .iter()
+            .filter(|region| ids::tree_sticky_slot(region.id).is_some())
+            .map(|region| region.rect)
+            .collect();
+        assert_eq!(sticky_rects.len(), 2);
+        assert_eq!(sticky_rects[0].y, viewport.y);
+        assert_eq!(sticky_rects[1].y, viewport.y + pl_core::TREE_ROW_HEIGHT);
+        // Pinned rows win hit testing over rows scrolled underneath them.
+        assert_eq!(
+            frame
+                .hits
+                .hit_test(sticky_rects[0].x + 4, sticky_rects[0].y + 4),
+            Some(ids::tree_sticky(0))
+        );
+        // Each pinned folder row is drawn with its label inside its stacking slot.
+        for (slot, name) in ["a", "b"].iter().enumerate() {
+            let baseline = frame
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    rr_frame::DrawCommand::Text {
+                        text, baseline_y, ..
+                    } if text == name => Some(*baseline_y),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("pinned row {name} should be drawn"));
+            let slot_y = viewport.y + slot as i32 * pl_core::TREE_ROW_HEIGHT;
+            assert_eq!(baseline, tree_text_baseline(slot_y));
+        }
     }
 
     #[test]

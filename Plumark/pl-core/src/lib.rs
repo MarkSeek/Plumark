@@ -2706,6 +2706,44 @@ impl AppState {
         }
     }
 
+    /// Expand or collapse a folder by its path, regardless of its visible row index.
+    pub fn toggle_expanded_dir(&mut self, path: &Path) {
+        if !self.expanded_dirs.remove(path) {
+            self.expanded_dirs.insert(path.to_path_buf());
+        }
+    }
+
+    /// Ancestor folders of the first visible tree row, pinned ("sticky") at the top of the
+    /// viewport while scrolling, as in common file explorers: each ancestor sticks to the
+    /// next top slot once its own row has scrolled out of view, and clicking a pinned row
+    /// collapses that folder. At most `viewport rows - 1` rows stick so at least one
+    /// regular row always stays visible; the shallowest ancestors come first.
+    pub fn sticky_tree_rows(&self, viewport_height: i32) -> Vec<TreeRow> {
+        let rows = self.visible_tree_rows();
+        if rows.is_empty() || viewport_height < TREE_ROW_HEIGHT * 2 {
+            return Vec::new();
+        }
+        let content_height = rows.len() as i32 * TREE_ROW_HEIGHT;
+        let scroll = self
+            .tree_scroll_y
+            .clamp(0, (content_height - viewport_height).max(0));
+        let max_sticky = (viewport_height / TREE_ROW_HEIGHT - 1).max(0) as usize;
+        let first = (scroll / TREE_ROW_HEIGHT) as usize;
+        // Walk the rows above the viewport keeping the open folder chain: the remaining
+        // stack is exactly the ancestor chain of the first visible row.
+        let mut stack: Vec<TreeRow> = Vec::new();
+        for row in rows.iter().take(first) {
+            while stack.last().is_some_and(|top| top.depth >= row.depth) {
+                stack.pop();
+            }
+            if row.is_dir {
+                stack.push(row.clone());
+            }
+        }
+        stack.truncate(max_sticky);
+        stack
+    }
+
     /// Open a file in the tree: read its content from disk and reuse a tab with the same path.
     pub fn open_tree_file(&mut self, index: usize) {
         let Some(row) = self.visible_tree_rows().into_iter().nth(index) else {
@@ -6022,6 +6060,75 @@ mod tests {
             Some(root.join("daily/note.md").as_path())
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sticky_tree_rows_pin_ancestors_of_first_visible_row() {
+        let node = |name: &str, path: &str, is_dir: bool, children: Vec<FileNode>| FileNode {
+            name: name.to_owned(),
+            path: PathBuf::from(path),
+            is_dir,
+            children,
+        };
+        let tree = vec![node(
+            "a",
+            "a",
+            true,
+            vec![node(
+                "b",
+                "a/b",
+                true,
+                vec![node(
+                    "c",
+                    "a/b/c",
+                    true,
+                    vec![node("note.md", "a/b/c/note.md", false, Vec::new())]
+                        .into_iter()
+                        .chain((0..30).map(|index| {
+                            node(
+                                &format!("file-{index}.md"),
+                                &format!("a/b/c/file-{index}.md"),
+                                false,
+                                Vec::new(),
+                            )
+                        }))
+                        .collect(),
+                )],
+            )],
+        )];
+        let mut state = AppState::default();
+        state.set_file_tree(PathBuf::from("vault"), tree);
+        for path in ["a", "a/b", "a/b/c"] {
+            state.expand_tree_dir(PathBuf::from(path));
+        }
+        let row = TREE_ROW_HEIGHT;
+        let tall = row * 10;
+
+        // With the list top at the viewport top nothing is pinned.
+        state.tree_scroll_y = 0;
+        assert!(state.sticky_tree_rows(tall).is_empty());
+        // Folder "c" at the top keeps its ancestors a and b pinned, shallowest first.
+        state.tree_scroll_y = row * 2;
+        let sticky = state.sticky_tree_rows(tall);
+        let names: Vec<&str> = sticky.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b"]);
+        // A file inside c also keeps c itself pinned.
+        state.tree_scroll_y = row * 3;
+        let sticky = state.sticky_tree_rows(tall);
+        let names: Vec<&str> = sticky.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "c"]);
+        // The pinned area never fills the viewport: one regular row stays visible.
+        assert_eq!(state.sticky_tree_rows(row * 2).len(), 1);
+        // Overscroll clamps to the content height, matching the max-scroll sticky rows.
+        state.tree_scroll_y = i32::MAX;
+        let sticky_max = state.sticky_tree_rows(tall);
+        state.tree_scroll_y = state.tree_max_scroll(tall);
+        assert_eq!(state.sticky_tree_rows(tall), sticky_max);
+
+        // Clicking a pinned row collapses that folder by path, leaving the rest untouched.
+        state.toggle_expanded_dir(Path::new("a/b/c"));
+        assert!(!state.is_dir_expanded(Path::new("a/b/c")));
+        assert!(state.is_dir_expanded(Path::new("a/b")));
     }
 
     #[test]

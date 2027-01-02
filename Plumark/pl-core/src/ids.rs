@@ -150,6 +150,10 @@ const RELATED_DETAIL_END: u64 = 100_000;
 /// Id range for file-tree rows, in the same order as `AppState::visible_tree_rows`.
 const FILE_TREE_BASE: u64 = 700;
 const FILE_TREE_END: u64 = 900;
+/// Id range for the sticky (pinned) ancestor folder rows at the top of the file-tree viewport,
+/// indexed by stacking slot from the top; slots match `AppState::sticky_tree_rows` order.
+const TREE_STICKY_BASE: u64 = 445;
+const TREE_STICKY_END: u64 = 461;
 const CONTEXT_MENU_BASE: u64 = 600;
 pub const CONTEXT_MENU_UNDO: WidgetId = WidgetId::new(CONTEXT_MENU_BASE);
 pub const CONTEXT_MENU_REDO: WidgetId = WidgetId::new(CONTEXT_MENU_BASE + 1);
@@ -360,6 +364,11 @@ pub fn tree_node(index: usize) -> WidgetId {
     WidgetId::new(FILE_TREE_BASE + index as u64)
 }
 
+/// Sticky Id of the pinned ancestor folder row at the given stacking slot from the top.
+pub fn tree_sticky(slot: usize) -> WidgetId {
+    WidgetId::new(TREE_STICKY_BASE + slot as u64)
+}
+
 pub fn tab(index: usize) -> WidgetId {
     WidgetId::new(TAB_BASE + index as u64)
 }
@@ -511,6 +520,11 @@ pub fn sidebar_doc_index(id: WidgetId) -> Option<usize> {
 /// Parse a file-tree row index from a stable Id.
 pub fn tree_node_index(id: WidgetId) -> Option<usize> {
     parse_index(id, FILE_TREE_BASE, FILE_TREE_END)
+}
+
+/// Parse the sticky stacking slot from a stable sticky-row Id.
+pub fn tree_sticky_slot(id: WidgetId) -> Option<usize> {
+    parse_index(id, TREE_STICKY_BASE, TREE_STICKY_END)
 }
 
 /// Parse the index of a Vault row action button from a stable Id.
@@ -694,6 +708,8 @@ mod tests {
         assert_eq!(tab_close_index(tab_close(3)), Some(3));
         assert_eq!(tree_node_index(tree_node(12)), Some(12));
         assert_eq!(tree_node_index(EDITOR), None);
+        assert_eq!(tree_sticky_slot(tree_sticky(3)), Some(3));
+        assert_eq!(tree_sticky_slot(EDITOR), None);
         assert_eq!(tree_menu_index(TREE_MENU_DELETE), Some(3));
         assert_eq!(tree_menu_index(EDITOR), None);
         assert_eq!(vault_action_index(VAULT_NEW_FILE), Some(0));

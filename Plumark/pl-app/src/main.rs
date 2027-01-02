@@ -1825,6 +1825,10 @@ impl PlumarkApp {
                             return;
                         }
                     }
+                    if let Some(slot) = hit.and_then(ids::tree_sticky_slot) {
+                        self.handle_tree_sticky_click(slot);
+                        return;
+                    }
                     if let Some(index) = hit.and_then(ids::tree_node_index) {
                         let design_point = pl_view::viewport_to_design(&self.state, (x, y));
                         self.state.begin_tree_drag(index, design_point);
@@ -3709,6 +3713,20 @@ impl PlumarkApp {
         } else {
             self.state.open_tree_file(index);
         }
+    }
+
+    /// Click a pinned (sticky) ancestor row: expand/collapse that folder, like clicking the
+    /// row itself while it is scrolled into view.
+    fn handle_tree_sticky_click(&mut self, slot: usize) {
+        let viewport_height = pl_view::sidebar_tree_rect(&self.state).height;
+        let sticky = self.state.sticky_tree_rows(viewport_height);
+        let Some(row) = sticky.get(slot) else {
+            return;
+        };
+        let path = row.path.clone();
+        self.state.toggle_expanded_dir(&path);
+        let max_scroll = pl_view::sidebar_tree_max_scroll(&self.state);
+        self.state.clamp_tree_scroll(max_scroll);
     }
 
     /// Drag-and-drop: move the entry to the target folder and refresh the tree.
@@ -6190,6 +6208,55 @@ mod tests {
             }
         );
         assert!(app.state.window_maximized);
+    }
+
+    #[test]
+    fn clicking_sticky_tree_row_collapses_its_folder() {
+        let node =
+            |name: &str, path: &str, is_dir: bool, children: Vec<pl_core::vault::FileNode>| {
+                pl_core::vault::FileNode {
+                    name: name.to_owned(),
+                    path: PathBuf::from(path),
+                    is_dir,
+                    children,
+                }
+            };
+        let mut app = test_app();
+        app.state.set_file_tree(
+            PathBuf::from("vault"),
+            vec![node(
+                "a",
+                "a",
+                true,
+                vec![node(
+                    "b",
+                    "a/b",
+                    true,
+                    vec![node("note.md", "a/b/note.md", false, Vec::new())]
+                        .into_iter()
+                        .chain((0..30).map(|index| {
+                            node(
+                                &format!("file-{index}.md"),
+                                &format!("a/b/file-{index}.md"),
+                                false,
+                                Vec::new(),
+                            )
+                        }))
+                        .collect(),
+                )],
+            )],
+        );
+        app.state.expand_tree_dir(PathBuf::from("a"));
+        app.state.expand_tree_dir(PathBuf::from("a/b"));
+        app.state.resize(1112, 647);
+        // Scroll so the file inside b is the first visible row: a and b stay pinned.
+        app.state.tree_scroll_y = 2 * pl_core::TREE_ROW_HEIGHT;
+        let viewport_height = pl_view::sidebar_tree_rect(&app.state).height;
+        assert_eq!(app.state.sticky_tree_rows(viewport_height).len(), 2);
+
+        app.handle_tree_sticky_click(1);
+        assert!(!app.state.is_dir_expanded(Path::new("a/b")));
+        assert!(app.state.is_dir_expanded(Path::new("a")));
     }
 
     #[test]
